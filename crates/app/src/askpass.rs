@@ -249,8 +249,12 @@ pub fn centred_position(
 
 /// Places `window` in the middle of the monitor it opens on (S11).
 fn centre_on_monitor(event_loop: &ActiveEventLoop, window: &Window) {
-    let Some(monitor) = event_loop
-        .primary_monitor()
+    // The monitor this card opens on, not the primary one: on a multi-monitor desktop a
+    // prompt placed on the primary monitor can sit outside the user's view while `ssh`
+    // waits, which reads as a hang.
+    let Some(monitor) = window
+        .current_monitor()
+        .or_else(|| event_loop.primary_monitor())
         .or_else(|| event_loop.available_monitors().next())
     else {
         // No monitor to measure: the compositor places the card, which is what a Wayland
@@ -695,6 +699,19 @@ impl Askpass {
         self.last_key_text = None;
     }
 
+    /// Removes one character, and the last keystroke's text with it (S4).
+    ///
+    /// The text kept for IME de-duplication names a character the user just deleted, so
+    /// it is dropped here rather than at exit: `None` drops the `Zeroizing<String>`, which
+    /// wipes it. Returns whether the field changed.
+    fn on_backspace(&mut self) -> bool {
+        let changed = self.input.backspace();
+        if changed {
+            self.last_key_text = None;
+        }
+        changed
+    }
+
     /// Creates the only window this process has.
     fn open(&mut self, event_loop: &ActiveEventLoop) -> anyhow::Result<()> {
         let window = Arc::new(event_loop.create_window(CARD_WINDOW.attributes())?);
@@ -769,7 +786,7 @@ impl Askpass {
                 event_loop.exit();
             }
             Key::Named(NamedKey::Backspace) => {
-                if self.input.backspace() {
+                if self.on_backspace() {
                     self.request_redraw();
                 }
             }
@@ -1317,6 +1334,22 @@ mod tests {
             "a character past the bound is refused, never truncated"
         );
         assert_eq!(input.secret.len(), MAX_SECRET_BYTES - 1);
+    }
+
+    #[test]
+    fn a_backspace_drops_the_last_keystroke_too() {
+        // S4: the text kept for IME de-duplication names the character the user just
+        // deleted, so it must not outlive the removal.
+        let mut helper = Askpass::new("Password:", None, palette());
+        helper.input.push_char('a');
+        helper.last_key_text = Some((Zeroizing::new("a".to_owned()), Instant::now()));
+
+        assert!(helper.on_backspace(), "the field loses the character");
+        assert_eq!(helper.input.char_count(), 0, "nothing is left in the field");
+        assert!(
+            helper.last_key_text.is_none(),
+            "and the kept keystroke does not outlive it"
+        );
     }
 
     #[test]

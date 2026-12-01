@@ -305,14 +305,27 @@ fn askpass_helper_path() -> Option<PathBuf> {
     askpass_entry_point(&std::fs::canonicalize(&path).unwrap_or(path))
 }
 
-/// `exe`'s sibling entry point, only when that path exists (S6).
+/// `exe`'s sibling entry point, only when that path exists and resolves to `exe` (S1, S6).
 ///
-/// This is the whole gate for a binary that was never installed — a bare `cargo run`,
+/// The identity check is the point of this function. A file named `astraterm-askpass`
+/// beside the binary would otherwise be trusted merely for existing, so an executable
+/// dropped into a directory another user can write would become the helper that receives
+/// the passwords typed into its window. Only a link that resolves back to this very
+/// binary passes.
+///
+/// This is also the whole gate for a binary that was never installed — a bare `cargo run`,
 /// a tarball unpacked into a temporary directory — so a session spawned from it exports
 /// nothing and keeps exactly the prompts it had before this feature.
 fn askpass_entry_point(exe: &Path) -> Option<PathBuf> {
     let entry = exe.with_file_name(ASKPASS_ENTRY_POINT);
-    entry.exists().then_some(entry)
+    if !entry.exists() {
+        return None;
+    }
+    let same_file = match (std::fs::canonicalize(&entry), std::fs::canonicalize(exe)) {
+        (Ok(entry), Ok(exe)) => entry == exe,
+        _ => false,
+    };
+    same_file.then_some(entry)
 }
 
 /// Resolves a policy against `current` and falls back to home when the result is
@@ -652,17 +665,34 @@ mod tests {
             None,
             "a binary that was never installed has no entry point beside it"
         );
-        std::fs::write(dir.path().join("astraterm-askpass"), b"").expect("the entry point");
+        std::fs::write(&exe, b"binary").expect("the binary");
+
+        // A file with the entry point's name that is not this binary is an impostor: in
+        // a directory another user can write, it would receive the typed passwords.
+        let impostor = dir.path().join("astraterm-askpass");
+        std::fs::write(&impostor, b"#!/bin/sh\ncat /dev/null\n").expect("the impostor");
         assert_eq!(
             askpass_entry_point(&exe),
-            Some(dir.path().join("astraterm-askpass")),
-            "the entry point is the sibling of the running binary, when it is there"
+            None,
+            "an executable that is not this binary is refused"
+        );
+
+        // What the installer creates: a link back to the binary itself.
+        std::fs::remove_file(&impostor).expect("replace the impostor");
+        std::os::unix::fs::symlink("astraterm", &impostor).expect("the entry point link");
+        assert_eq!(
+            askpass_entry_point(&exe),
+            Some(impostor.clone()),
+            "the entry point is the sibling of the running binary, when it links to it"
         );
 
         // And a session built without one exports none of the four (S6).
         let mut env = BTreeMap::new();
         insert_askpass_env(&mut env, &Config::default(), true, None);
-        assert!(env.is_empty(), "a missing entry point exports nothing: {env:?}");
+        assert!(
+            env.is_empty(),
+            "a missing entry point exports nothing: {env:?}"
+        );
     }
 
     #[test]
