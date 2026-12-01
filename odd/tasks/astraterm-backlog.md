@@ -9,10 +9,13 @@ con specs `S#` y slices, como se hizo con `astraterm-terminal-capabilities.md`.
 
 ## Estado actual
 
-Rama `main`. **639 tests**, `cargo clippy --workspace --all-targets` sin advertencias,
-`cargo fmt --check` limpio.
+Rama `main`. **801 tests** (`cargo test --workspace`), `cargo clippy --workspace
+--all-targets` sin advertencias, `cargo fmt --check` limpio.
 
-Versión publicada: **1.2.3**. Cada release lleva su sección en `CHANGELOG.md` y el tag
+Versión en el árbol: **1.4.0** (la ventana askpass). Quedan pendientes de commitear el
+`pkgver` del PKGBUILD y el borrado del enlace en `uninstall.sh`, y después el tag `v1.4.0`
+sobre el último de esos commits, para que `git verify-tag v$pkgver` describa el árbol que
+el paquete compila. Cada release lleva su sección en `CHANGELOG.md` y el tag
 apunta al commit que la contiene; la instalación por versión
 (`./scripts/setup.sh --version vX.Y.Z`) verifica y no mueve el checkout, así que el
 camino limpio es un worktree. Ojo con `Cargo.lock`: la 1.2.2 salió con el lock
@@ -302,6 +305,35 @@ capturas.
 
 ### P2. Hallazgos no bloqueantes sin arreglar
 
+De la feature askpass (1.4.0), con sus linajes de revisión cerrados y aprobados
+(`review-310149c195be8642` sobre el rango commiteado y `review-b53e9a22ddb2a8f8` sobre el
+empaquetado). Ninguno bloquea; los cinco primeros son del código de la ventana:
+
+- **R3-003 (askpass)**: `argv[1]` **vacío** se acepta como `Entry::Prompt("")` y abre una
+  tarjeta en blanco que igual captura y devuelve un secreto; solo el argumento *ausente*
+  se rechaza. S1 dice que un prompt vacío debe ser error de uso. Dónde:
+  `crates/app/src/askpass.rs`, `entry_point`. Coste S.
+- **R3-002 (askpass)**: el tope de 256 bytes del "requesting program" se aplica a los bytes
+  crudos **antes** de `from_utf8_lossy`, así que tras sustituir bytes inválidos por U+FFFD
+  el texto mostrado puede llegar a 768 bytes. Dónde: `requester_from_cmdline`. Coste S.
+- **R1-003 (askpass)**: `requester` lee hasta 512 bytes del `cmdline` del padre en un
+  buffer temporal que se libera **sin limpiar**; si el primer argumento es corto, los
+  siguientes (que pueden traer credenciales) entran en memoria del helper y quedan en heap
+  liberado. Dónde: `read_head` / `requester`. Coste S.
+- **R1-004 (askpass)**: el `KeyEvent` de la plataforma lleva su propia copia del texto
+  tecleado y se libera sin limpiar; el helper limpia sus copias, no la de winit. Es
+  limitación del toolkit, no nuestra: documentarla, no perseguirla. Coste M si algún día se
+  quiere mitigar.
+- **R3-004 / S9 (askpass)**: no hay pin **a nivel de proceso** del protocolo: Enter escribe
+  el secreto más `\n` y sale 0, y Esc/cerrar no escriben nada y salen distinto de cero. Hoy
+  solo se prueba el camino sin display en `crates/app/tests/askpass_no_display.rs`, y
+  `write_secret` a nivel unitario. Requiere un compositor en el runner. Coste M.
+- **Tests de sesión dependientes del display**: cuatro tests de `crates/session` leen
+  `WAYLAND_DISPLAY`/`DISPLAY` del propio proceso a través de `session_spec`, así que pasan
+  aquí y fallarían en un runner sin display. Recuperar la independencia exige inyectar la
+  ruta del helper como parámetro hasta esos tests. Coste S.
+
+De features anteriores:
 - **R2-002 / R3-003**: el doc dice que un cuerpo vacío tras sanear se descarta, y el código
   envía una notificación con cuerpo vacío. O se corrige el código, o el doc.
 - **R2-001**: el comentario promete orden de stream entre eventos y notificaciones, y en un
