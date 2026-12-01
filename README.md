@@ -45,6 +45,10 @@ Rendering and desktop niceties that ship today:
 - **Kitty keyboard protocol** (on by default), opt-in ligatures (`font.ligatures`),
   opt-in images (kitty graphics, iTerm2 `OSC 1337`, sixel) and **desktop notifications**
   from `OSC 9`/`OSC 777` with a window attention hint.
+- **Password prompts in a window**: `sudo -A`, `ssh`, `ssh-add` and `git` ask through
+  `SSH_ASKPASS`/`SUDO_ASKPASS`/`GIT_ASKPASS`, which AstraTerm answers with one small
+  masked window instead of a terminal prompt. On by default; `[askpass]` in
+  `config.toml` turns it off or narrows it.
 
 Every option is documented with what it does and when to change it in
 [docs/CONFIGURATION.md](docs/CONFIGURATION.md#option-reference).
@@ -366,7 +370,10 @@ publishing** (see the comment at the top of the file).
 - **No shell string execution.** Commands are always launched with an argument
   vector; `sh -c` is never used to interpret a command.
 - **No secret logging.** Terminal output, clipboard contents and configuration
-  values are not written to logs.
+  values are not written to logs. The one secret AstraTerm handles — a passphrase
+  typed into the askpass window — lives in a zeroizing buffer, is written once to
+  the program that asked and never reaches a log, the clipboard, the environment or
+  a file; see [docs/SECURITY.md](docs/SECURITY.md).
 - **Bounded resources.** PTY output queues, input queues, scrollback, image
   payloads and the session count are bounded, so a noisy process cannot exhaust
   memory or starve other panes.

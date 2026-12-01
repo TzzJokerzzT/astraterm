@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **A window for password and passphrase prompts.** `astraterm --askpass <prompt>` is a
+  hidden mode of the same binary that speaks the `SSH_ASKPASS`/`SUDO_ASKPASS`/
+  `GIT_ASKPASS` protocol: one small masked window asks for the secret, writes it to the
+  program that asked and zeroizes the buffer. Every session AstraTerm spawns inherits
+  `SSH_ASKPASS`, `SSH_ASKPASS_REQUIRE` (default `force`), `SUDO_ASKPASS` and
+  `GIT_ASKPASS`; the new `[askpass]` table in `config.toml` turns it off or narrows it
+  per program. `sudo` needs `-A` to use it, as it always did for any askpass helper.
+  Without `WAYLAND_DISPLAY` or `DISPLAY` the helper refuses and `ssh`/`sudo` keep
+  their own prompt.
+
 ### Changed
 
 - **`scripts/setup.sh` installs the terminal by default.** One run now builds and

@@ -3324,10 +3324,12 @@ impl Application {
 }
 
 /// Applies the platform window identity (`app_id` on Wayland, `WM_CLASS` on X11).
-struct PlatformName;
+pub(crate) struct PlatformName;
 
 impl PlatformName {
-    fn apply(attributes: winit::window::WindowAttributes) -> winit::window::WindowAttributes {
+    pub(crate) fn apply(
+        attributes: winit::window::WindowAttributes,
+    ) -> winit::window::WindowAttributes {
         #[cfg(any(
             target_os = "linux",
             target_os = "dragonfly",
@@ -3352,7 +3354,7 @@ impl PlatformName {
 /// The PNG is embedded in the binary so the icon works from any installation
 /// directory; a decode failure is not fatal and simply leaves the window with the
 /// compositor-provided icon.
-fn window_icon() -> Option<winit::window::Icon> {
+pub(crate) fn window_icon() -> Option<winit::window::Icon> {
     const ICON_PNG: &[u8] = include_bytes!("../../../assets/icons/astraterm.png");
     let mut decoder = png::Decoder::new(std::io::Cursor::new(ICON_PNG));
     decoder.set_transformations(png::Transformations::normalize_to_color8());

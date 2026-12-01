@@ -4,6 +4,7 @@
 //! logging and hands control to the winit event loop.
 
 mod app;
+mod askpass;
 mod chrome;
 mod cli;
 mod copy_on_select;
@@ -23,8 +24,36 @@ use winit::event_loop::EventLoop;
 use app::{Application, UserEvent};
 use cli::Cli;
 
+/// Exit code of a usage error, so a caller can tell it from a cancelled prompt.
+const USAGE: i32 = 2;
+
 fn main() -> anyhow::Result<()> {
+    // The askpass protocols exec the helper with the prompt as `argv[1]`, so it is
+    // `argv[0]` — the `astraterm-askpass` entry point the installer creates next to the
+    // binary — that identifies this process as a helper, and it is decided before the
+    // CLI is parsed: `astraterm "Password:"` is not a valid argument vector for the
+    // terminal (S1). `--askpass` stays as the same mode behind an explicit flag, for
+    // tests and manual use.
+    match askpass::entry_point(std::env::args_os()) {
+        askpass::Entry::Terminal => {}
+        askpass::Entry::Prompt(prompt) => return askpass::run(&prompt),
+        askpass::Entry::NoPrompt => {
+            // The prompt is the whole request: an empty window would ask for nothing.
+            eprintln!("{}", askpass::MISSING_PROMPT);
+            std::process::exit(USAGE);
+        }
+    }
+
     let cli = Cli::parse();
+
+    // The askpass helper is a mode of this same binary but a process of its own: it
+    // reads no configuration, creates no session and never reaches the application or
+    // its event loop below (S1). Every other invocation starts AstraTerm exactly as
+    // before.
+    if let Some(prompt) = cli.askpass.as_deref() {
+        return askpass::run(prompt);
+    }
+
     init_tracing(cli.debug);
 
     // A real event loop with a proxy: PTY threads use it to wake the application

@@ -39,6 +39,9 @@ package() {
     cd "$pkgname-$pkgver"
 
     install -Dm755 target/release/astraterm "$pkgdir/usr/bin/astraterm"
+    # The askpass entry point: ssh, ssh-add, sudo -A and git exec the helper with the
+    # prompt as argv[1], so they need a program named astraterm-askpass.
+    ln -s astraterm "$pkgdir/usr/bin/astraterm-askpass"
     install -Dm644 packaging/desktop/astraterm.desktop \
         "$pkgdir/usr/share/applications/astraterm.desktop"
     install -Dm644 packaging/linux/config.toml "$pkgdir/etc/astraterm/config.toml"

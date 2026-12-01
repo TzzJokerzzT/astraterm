@@ -11,6 +11,11 @@ use clap::Parser;
     version,
     about = "AstraTerm is a native Rust terminal emulator with built-in tabs and splits",
     long_about = None,
+    // The helper mode itself stays hidden (see `askpass` below), but a user who
+    // wonders where the password window comes from has to find it here.
+    after_help = "Password and passphrase prompts open in a window: ssh, ssh-add, sudo -A and git\n\
+                  ask through the standard askpass protocol. See docs/INSTALL.md, section\n\
+                  Password prompts.",
     disable_help_subcommand = true
 )]
 pub struct Cli {
@@ -39,6 +44,15 @@ pub struct Cli {
     /// Open a new window even when another one is already running.
     #[arg(long = "new-window")]
     pub new_window: bool,
+
+    /// Ask for a password or passphrase and print it to stdout.
+    ///
+    /// This is the askpass protocol entry point, not a user-facing flag: `ssh`,
+    /// `ssh-add`, `sudo -A` and `git` run it through `SSH_ASKPASS`, `SUDO_ASKPASS` and
+    /// `GIT_ASKPASS`. It reads no configuration and starts no session; it shows one
+    /// window and exits as soon as it has the answer.
+    #[arg(long, value_name = "PROMPT", hide = true)]
+    pub askpass: Option<String>,
 
     /// Enable verbose logging (equivalent to RUST_LOG=astraterm=debug).
     #[arg(long)]
@@ -113,10 +127,49 @@ mod tests {
     }
 
     #[test]
+    fn askpass_prompt_is_kept_verbatim() {
+        // The prompt is the caller's wording and is shown exactly as received.
+        let cli = Cli::parse_from(["astraterm", "--askpass", "Password for user@host: "]);
+        assert_eq!(cli.askpass.as_deref(), Some("Password for user@host: "));
+        assert!(cli.working_directory.is_none());
+    }
+
+    #[test]
+    fn askpass_mode_is_hidden_from_help() {
+        // A helper mode: `ssh` and `sudo` invoke it, a user never types it.
+        for help in [
+            Cli::command().render_help().to_string(),
+            Cli::command().render_long_help().to_string(),
+        ] {
+            assert!(
+                !help.contains("--askpass"),
+                "the askpass mode must stay hidden: {help}"
+            );
+        }
+    }
+
+    #[test]
+    fn help_mentions_the_password_window_without_the_flag() {
+        // S8: the help explains where password prompts come from, while the helper
+        // argument itself stays out of the argument list (see the test above).
+        let help = Cli::command().render_help().to_string();
+        let lowered = help.to_lowercase();
+        assert!(
+            lowered.contains("password") && lowered.contains("window"),
+            "the help must explain the password window: {help}"
+        );
+        assert!(
+            !help.contains("--askpass"),
+            "the helper mode stays hidden: {help}"
+        );
+    }
+
+    #[test]
     fn defaults_are_empty() {
         let cli = Cli::parse_from(["astraterm"]);
         assert!(cli.working_directory.is_none());
         assert!(cli.command.is_empty());
         assert!(!cli.debug);
+        assert!(cli.askpass.is_none());
     }
 }
