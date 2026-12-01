@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.4.0] - 2026-12-01
+
+### Added
+
+- **A window for password and passphrase prompts.** `ssh`, `ssh-add`, `sudo -A` and
+  `git` ask through the `SSH_ASKPASS`/`SUDO_ASKPASS`/`GIT_ASKPASS` protocol, which
+  AstraTerm answers with an `astraterm-askpass` entry point next to the binary: one
+  floating masked card asks for the secret, writes it to the program that asked and
+  zeroizes the buffer. The card has no decorations, stays above other windows, and is
+  centred on the monitor it opens on. Every session AstraTerm spawns inherits the four
+  variables, and only when that entry point resolves to the same binary and the session
+  has a display; the new `[askpass]` table in `config.toml` turns it off or narrows it
+  per program. `sudo` needs `-A` to use it, as it always did for any askpass helper.
+  Without `WAYLAND_DISPLAY` or `DISPLAY` the helper refuses and `ssh`/`sudo` keep
+  their own prompt.
+
 ### Changed
 
 - **`scripts/setup.sh` installs the terminal by default.** One run now builds and

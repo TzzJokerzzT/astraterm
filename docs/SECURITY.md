@@ -16,6 +16,9 @@ input.
 | Image payloads (kitty graphics, iTerm2 `OSC 1337;File=`, sixel) | **untrusted** | Any program, file or remote host can emit them; decoded pixels are the largest allocation a program can ask for |
 | OSC 0/2 titles, bells, colour queries | untrusted | Titles and bells are displayed/reported; colour queries are answered with theme colours only; nothing from them is executed |
 | Status bar readings (`/proc/stat`, `/proc/meminfo`) | trusted, kernel-provided | Read locally, parsed with bounds, never logged; no process names or command lines are read |
+| The askpass prompt text (`argv` of `astraterm-askpass <prompt>`) | **untrusted** | Any process can invoke the helper with any prompt, including control or bidirectional characters; it is rendered verbatim and unbounded, exactly as received, and never executed or logged |
+| The requesting program image (`/proc/<ppid>/cmdline`) | **untrusted** | Only the head of the file is read (512 bytes) and only its first argument is displayed, capped at 256 bytes with control characters removed |
+| The secret typed into the askpass window | trusted input, in memory only | It never leaves the process except on stdout to the program that asked; no copy is stored, logged, echoed or put on the clipboard |
 | Clipboard contents pasted by the user | untrusted | Pasted text may contain control characters; it is sent as input, not evaluated by AstraTerm |
 | Configuration file (`config.toml`, theme files) | trusted, user-owned | It selects shell, argument vectors and environment; anyone who can write it can run code as the user |
 | SSH sessions | untrusted output, user-authorised command | The remote side runs commands with the user's account on that host |
@@ -61,6 +64,66 @@ content or environment variables into the configuration or the state directory.
 Workspace metadata stores only tab layout, working directory and profile name
 (`PaneMeta` in `crates/workspace/src/snapshot.rs`; its `label` field is present
 but always serialized as `None`).
+
+### The askpass window holds the secret for exactly one write
+
+`astraterm-askpass` is the same binary under its askpass entry-point name: a symlink the
+installer puts next to it, because the `SSH_ASKPASS`/`SUDO_ASKPASS`/`GIT_ASKPASS`
+protocols exec the helper with the prompt as `argv[1]`, and `argv[0]` is what decides the
+mode before the CLI is parsed (`crates/app/src/askpass.rs`; `astraterm --askpass
+<prompt>` is the same mode behind an explicit flag, for tests and manual use). It is the
+one place where AstraTerm touches a secret, and what it guarantees is narrow on purpose:
+
+- The field is a `Zeroizing<Vec<u8>>` reserved once at 4096 bytes, so it never
+  reallocates: no copy of an earlier prefix is left behind in freed heap. It is
+  zeroed on every exit the helper takes itself — cancel, a window or event-loop
+  failure, a failed write and the successful one — and the redacting `Debug`
+  prints only a character count. A removed character is wiped as it is removed,
+  before the field's length shrinks, so a mistyped and corrected secret does not
+  wait for that exit to disappear. A signal that kills the process (`SIGTERM`,
+  `SIGINT`) skips that cleanup; no in-process code can prevent it.
+- Text an input method commits reaches the field through a `Zeroizing<String>`:
+  the composed secret the platform hands over is wiped when the branch ends,
+  instead of being freed with the password inside its allocation. Its in-progress
+  composition (`Ime::Preedit`) is never displayed either, and it is wiped the same
+  way instead of being dropped as a plain `String`.
+- A `Ctrl` or `Super` chord and a genuine `Alt` press insert nothing, so a
+  habitual `Ctrl+A` cannot silently corrupt a secret the user cannot see. AltGr
+  composition still types its character, because a Spanish layout needs `@` and
+  `~` and the compositor reports the third level as `Alt`.
+- The field stops accepting characters at its bound instead of growing without
+  limit, and the bullet count comes from characters, never from bytes.
+- The secret is written to stdout once, followed by `\n`, and to nothing else: no
+  configuration key, no state file, no clipboard, no environment, no argv, no log
+  line. The helper installs no logger at all — `main` returns into it before
+  `tracing` is initialised, so a `warn!` inside the window cannot reach a file.
+- The field renders one `•` per character; the count comes from the characters,
+  never from the bytes, and the bytes are never formatted into a `String` for
+  display. The window sets the input-method purpose to `Password` so the platform
+  does not learn the value.
+- `Esc`, a window close, a terminating signal or a missing display all exit
+  non-zero with an empty stdout, so a caller can never mistake a cancel for a
+  password.
+- Any process can invoke the helper with any prompt text, which is the protocol's
+  own weakness, not something this window can fix: the prompt is rendered verbatim
+  and unbounded (it arrives in `argv`, like any program's text), it is treated as
+  untrusted display text and never executed or logged, and the window always
+  identifies itself as the askpass helper so a user can refuse. Only the requesting
+  program line is bounded and stripped of control characters, and only the head of
+  its `/proc` command line is read, so the rest of the caller's `argv` never enters
+  this process. The window needs `WAYLAND_DISPLAY` or `DISPLAY`; without one
+  it refuses rather than falling back to anything.
+- `SSH_ASKPASS_REQUIRE` is exported as configured, `force` by default, and `force`
+  is mandatory for OpenSSH: a helper that cannot run makes that prompt fail instead
+  of being asked in the terminal. `"prefer"` restores OpenSSH's own terminal
+  fallback; `"never"` keeps the helper out of it. That trade is deliberate — it is
+  what makes the window appear even when the command owns a terminal.
+- A session with no usable display exports **none** of the four variables, so
+  `ssh_require` cannot turn a headless session's prompt into a failed one: it keeps
+  exactly the prompts it had before this feature. It also exports none of them when
+  the `astraterm-askpass` entry point is not next to the binary — a `cargo run`, an
+  uninstalled tarball — because those protocols exec whatever path they are given,
+  and a path that cannot run the helper turns every prompt into a failure.
 
 ### `$TERM` is never silently custom
 
@@ -212,7 +275,9 @@ enables debug logs for the application crates). All call sites were reviewed:
 No call site logs PTY bytes, terminal snapshots, clipboard contents, pasted text,
 environment variables or SSH data. The clipboard service passes the payload to the
 `arboard` library, which talks to the compositor directly; it spawns no helper and
-never prints the content.
+never prints the content. The askpass helper (`crates/app/src/askpass.rs`) runs
+before `tracing` is initialised, installs no subscriber of its own and never
+formats the secret it holds.
 
 ### Child processes are terminated on shutdown
 
@@ -223,7 +288,10 @@ never prints the content.
   group** (`libc::kill(-pid, SIGKILL)`; the child is a session leader, so its
   process group id equals its pid). That also terminates grandchildren a shell may
   have spawned, which is what prevents orphans. It is the only `unsafe` block in
-  the workspace, is a few lines long, and cannot violate memory safety.
+  shipping code, is a few lines long, and cannot violate memory safety. The one
+  other is `#[cfg(test)]`-only: `MaskedInput::allocation` in
+  `crates/app/src/askpass.rs` reads the reserved tail of the secret buffer, which no
+  safe `Vec` API exposes, so the tests can prove a removed character was wiped.
 - The hard kill is **guarded by the child's identity**: `PtyHandle` records the
   kernel start time from `/proc/<pid>/stat` at spawn, and refuses to signal when
   the pid is gone, is a zombie, or now belongs to a different process. Without that
@@ -246,9 +314,17 @@ emulator.
 ## SSH posture
 
 - AstraTerm uses the **system OpenSSH client**; there is no embedded SSH
-  implementation, no key parsing, no password handling and no host-key policy of
-  its own. Host-key verification, `known_hosts`, agent and key selection are
-  entirely OpenSSH's.
+  implementation, no key parsing, no host-key policy of its own and no credential
+  store. Host-key verification, `known_hosts`, agent and key selection are
+  entirely OpenSSH's. The only secret AstraTerm itself handles is a passphrase or
+  password the user types into the askpass window, and it holds it for exactly one
+  write: see [The askpass window holds the secret for exactly one write](#the-askpass-window-holds-the-secret-for-exactly-one-write).
+- Sessions export `SSH_ASKPASS` and `SSH_ASKPASS_REQUIRE` (default `force`) so a
+  passphrase question becomes that window instead of a terminal prompt. It is
+  OpenSSH that decides when to ask; AstraTerm only supplies the path of the
+  `astraterm-askpass` entry point the installer created, and `[askpass] enabled =
+  false` removes all four variables. A session with no display, or one whose binary
+  has no entry point beside it, exports none of them either.
 - A profile runs SSH as an argument vector:
 
   ```toml

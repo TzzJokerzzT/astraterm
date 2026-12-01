@@ -9,6 +9,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use astraterm_config::palette::{Palette, Rgb};
 use astraterm_config::schema::{Config, TabBarPosition};
 use astraterm_config::themes::Theme;
 use astraterm_core::{
@@ -83,6 +84,92 @@ const FLOATING_PANE_STRIDE: u64 = 0x20_0000;
 /// paints exactly the identifiers it always did.
 pub fn floating_id_base(index: usize) -> u64 {
     FLOATING_ID_BASE + index as u64 * FLOATING_PANE_STRIDE
+}
+
+/// Corner radius of the application's floating-card chrome, in device pixels.
+///
+/// A card is drawn as a rounded theme background with the accent border around it, and
+/// the askpass window is a card of this application rather than a second terminal (S11),
+/// so its radius is defined here beside the floating terminal's own visuals instead of
+/// inside the helper. The floating terminal paints inside a window that already has a
+/// frame and a background of its own, so it keeps square corners; the askpass card is
+/// the whole window and has no frame to hide a square edge, which is why its corners are
+/// cut — with this one radius — on a translucent surface.
+pub const CARD_RADIUS: i32 = 10;
+
+/// Thickness of the accent border drawn around a floating card, in device pixels.
+pub const CARD_BORDER: u32 = 1;
+
+/// Paints `rect` as a floating card: the accent border ring around a rounded, opaque
+/// theme background.
+///
+/// The border is a filled rounded shape and the background is the same shape inset by
+/// [`CARD_BORDER`], so the ring follows the card's corners. A square ring drawn around a
+/// rounded fill would show its own corners outside the radius, and on a translucent
+/// surface those pixels would be visible as a stray nub.
+pub fn push_card(scene: &mut Scene, rect: Rect, palette: &Palette) {
+    if rect.is_empty() {
+        return;
+    }
+    push_rounded(scene, rect, CARD_RADIUS, palette.accent);
+    push_rounded(
+        scene,
+        rect.shrunk(CARD_BORDER),
+        CARD_RADIUS - CARD_BORDER as i32,
+        palette.background,
+    );
+}
+
+/// Fills `rect` with `color`, cutting its four corners to `radius` device pixels.
+///
+/// Quads are axis-aligned, so a corner is a stack of one-pixel stripes, each one inset
+/// by where the corner's circle crosses it, and the middle of the rectangle is a single
+/// quad. Nothing is painted outside the shape, which on a translucent window surface is
+/// what makes the corner transparent instead of a rectangle of background.
+fn push_rounded(scene: &mut Scene, rect: Rect, radius: i32, color: Rgb) {
+    if rect.is_empty() {
+        return;
+    }
+    let radius = radius
+        .min((rect.width / 2) as i32)
+        .min((rect.height / 2) as i32)
+        .max(0);
+    scene.push_quad(
+        Rect::new(
+            rect.x,
+            rect.y + radius,
+            rect.width,
+            rect.height.saturating_sub(2 * radius as u32),
+        ),
+        color,
+        1.0,
+    );
+    for row in 0..radius {
+        let inset = corner_inset(radius, row);
+        let width = rect.width.saturating_sub(2 * inset as u32);
+        scene.push_quad(
+            Rect::new(rect.x + inset, rect.y + row, width, 1),
+            color,
+            1.0,
+        );
+        scene.push_quad(
+            Rect::new(rect.x + inset, rect.bottom() - 1 - row, width, 1),
+            color,
+            1.0,
+        );
+    }
+}
+
+/// Horizontal inset of the stripe `row` rows inside a corner of radius `radius`.
+///
+/// The corner is the quarter of a circle of that radius tangent to the rectangle's two
+/// edges, so the stripe at `row` starts where the circle crosses that stripe's far edge.
+/// `row` is counted from the outside, and the innermost stripe reaches the radius itself.
+fn corner_inset(radius: i32, row: i32) -> i32 {
+    let radius = radius.max(1) as f32;
+    let far = radius - (row + 1) as f32;
+    let half = (radius * radius - far * far).max(0.0).sqrt();
+    (radius - half).round() as i32
 }
 
 /// Decides whether the cursor blink should toggle now, and when to check again.

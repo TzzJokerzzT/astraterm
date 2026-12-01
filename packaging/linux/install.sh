@@ -4,6 +4,8 @@
 # Installs a release build into the user's own XDG directories:
 #
 #   $XDG_BIN_HOME/astraterm                              -> the binary
+#   $XDG_BIN_HOME/astraterm-askpass                      -> the same binary, by its
+#                                                          askpass entry-point name
 #   $XDG_DATA_HOME/applications/astraterm.desktop        -> the desktop entry
 #   $XDG_DATA_HOME/icons/hicolor/<size>/apps/astraterm.png -> the icon, every size
 #
@@ -51,6 +53,13 @@ fi
 mkdir -p "$bin_dir"
 install -m 0755 "$binary_source" "$bin_dir/astraterm"
 printf 'installed %s\n' "$bin_dir/astraterm"
+
+# The askpass entry point: ssh, ssh-add, sudo -A and git exec the helper with the
+# prompt as argv[1], so what they run has to be a program named astraterm-askpass.
+# The link is relative and sits in the same directory, so it keeps working when the
+# whole tree is moved or $XDG_BIN_HOME is relocated.
+ln -sf astraterm "$bin_dir/astraterm-askpass"
+printf 'installed %s\n' "$bin_dir/astraterm-askpass"
 
 mkdir -p "$applications_dir"
 install -m 0644 "$desktop_source" "$applications_dir/astraterm.desktop"

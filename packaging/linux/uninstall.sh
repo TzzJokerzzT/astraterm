@@ -4,6 +4,7 @@
 # Removes exactly the files that ./install.sh creates, and nothing else:
 #
 #   $XDG_BIN_HOME/astraterm
+#   $XDG_BIN_HOME/astraterm-askpass   (the symlink install.sh creates)
 #   $XDG_DATA_HOME/applications/astraterm.desktop
 #   $XDG_DATA_HOME/icons/hicolor/<size>/apps/astraterm.png  (every installed size)
 #
@@ -36,6 +37,9 @@ remove_file() {
 }
 
 remove_file "$bin_dir/astraterm"
+# The askpass entry point is a symlink to the binary, so it goes with it: leaving it
+# behind would point `ssh` and `sudo -A` at a program that is no longer installed.
+remove_file "$bin_dir/astraterm-askpass"
 remove_file "$applications_dir/astraterm.desktop"
 for size in 32x32 48x48 64x64 128x128 256x256 512x512; do
     remove_file "$icons_root/$size/apps/astraterm.png"

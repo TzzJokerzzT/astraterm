@@ -21,6 +21,7 @@ pub struct Config {
     pub workspace: WorkspaceConfig,
     pub performance: PerformanceConfig,
     pub notifications: NotificationsConfig,
+    pub askpass: AskpassConfig,
     /// Action name to key chord, for example `new-tab = "ctrl+shift+t"`.
     pub keys: BTreeMap<String, String>,
     /// Named profiles. Nothing selects one implicitly: a session uses the global
@@ -38,6 +39,7 @@ impl Default for Config {
             workspace: WorkspaceConfig::default(),
             performance: PerformanceConfig::default(),
             notifications: NotificationsConfig::default(),
+            askpass: AskpassConfig::default(),
             keys: default_keybindings(),
             profiles: Vec::new(),
         }
@@ -558,6 +560,76 @@ pub fn should_notify(policy: NotificationPolicy, window_focused: bool) -> bool {
     }
 }
 
+/// When `ssh` may ask through the askpass helper, exported as
+/// `SSH_ASKPASS_REQUIRE`.
+///
+/// `force` is the default because the window is the point of the feature: without
+/// it `ssh` only reaches for the helper when the command has no terminal at all,
+/// and a command that owns a terminal — the usual case for a session spawned here —
+/// keeps reading the passphrase from the keyboard, so the window never appears.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SshAskpassRequire {
+    /// Always ask through the helper, even when the command has a terminal.
+    #[default]
+    Force,
+    /// Ask through the helper when it is available, terminal or not.
+    Prefer,
+    /// Never ask through the helper; the command prompts as it always did.
+    Never,
+}
+
+impl SshAskpassRequire {
+    pub fn label(self) -> &'static str {
+        match self {
+            SshAskpassRequire::Force => "force",
+            SshAskpassRequire::Prefer => "prefer",
+            SshAskpassRequire::Never => "never",
+        }
+    }
+
+    pub const ALL: [SshAskpassRequire; 3] = [
+        SshAskpassRequire::Force,
+        SshAskpassRequire::Prefer,
+        SshAskpassRequire::Never,
+    ];
+}
+
+/// `[askpass]` — the password window `sudo`, `ssh` and `git` ask through.
+///
+/// With `enabled` on, every session AstraTerm spawns inherits the askpass
+/// environment pointing at this binary, so a passphrase prompt opens a window
+/// instead of waiting for input in the terminal. Each switch drops only the
+/// variable its program reads: `sudo -A`, `ssh`/`ssh-add` and `git` are wired
+/// independently, and a profile's own `env` still wins over all of them.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AskpassConfig {
+    /// Set the askpass variables on every session AstraTerm spawns.
+    pub enabled: bool,
+    /// Value exported as `SSH_ASKPASS_REQUIRE`: `force` (default), `prefer` or
+    /// `never`.
+    ///
+    /// `force` is the default so the window appears even when the command owns a
+    /// terminal; see [`SshAskpassRequire`].
+    pub ssh_require: SshAskpassRequire,
+    /// Export `SUDO_ASKPASS`, which `sudo -A` reads.
+    pub sudo: bool,
+    /// Export `GIT_ASKPASS`, which `git` reads for credential prompts.
+    pub git: bool,
+}
+
+impl Default for AskpassConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            ssh_require: SshAskpassRequire::Force,
+            sudo: true,
+            git: true,
+        }
+    }
+}
+
 /// A named launch profile.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -632,6 +704,86 @@ mod tests {
         assert_eq!(config.notifications.on, NotificationPolicy::Always);
         let config: Config = toml::from_str("[notifications]\non = \"never\"\n").unwrap();
         assert_eq!(config.notifications.on, NotificationPolicy::Never);
+    }
+
+    #[test]
+    fn askpass_is_on_and_forces_the_window_by_default() {
+        let defaults = AskpassConfig::default();
+        assert!(
+            defaults.enabled,
+            "a session asks through the window unless the user opts out"
+        );
+        assert_eq!(
+            defaults.ssh_require,
+            SshAskpassRequire::Force,
+            "the window is the point of the feature, so it has to appear even when the \
+             command owns a terminal"
+        );
+        assert!(defaults.sudo, "`sudo -A` is wired by default");
+        assert!(defaults.git, "`git` is wired by default");
+        assert_eq!(Config::default().askpass, defaults);
+
+        // Absent table and an empty file both fall back to the documented defaults.
+        let config: Config = toml::from_str("[terminal]\nimages = true\n").unwrap();
+        assert_eq!(config.askpass, defaults);
+        let config: Config = toml::from_str("").unwrap();
+        assert_eq!(config.askpass, defaults);
+
+        // A present key overrides only itself.
+        let config: Config = toml::from_str(
+            "[askpass]\nenabled = false\nssh_require = \"prefer\"\nsudo = false\ngit = false\n",
+        )
+        .unwrap();
+        assert_eq!(
+            config.askpass,
+            AskpassConfig {
+                enabled: false,
+                ssh_require: SshAskpassRequire::Prefer,
+                sudo: false,
+                git: false,
+            }
+        );
+    }
+
+    #[test]
+    fn askpass_parses_every_accepted_ssh_require_value() {
+        for (text, expected) in [
+            ("force", SshAskpassRequire::Force),
+            ("prefer", SshAskpassRequire::Prefer),
+            ("never", SshAskpassRequire::Never),
+        ] {
+            let config: Config =
+                toml::from_str(&format!("[askpass]\nssh_require = \"{text}\"\n")).unwrap();
+            assert_eq!(config.askpass.ssh_require, expected, "{text}");
+            assert_eq!(expected.label(), text);
+        }
+        assert_eq!(
+            SshAskpassRequire::ALL.map(SshAskpassRequire::label),
+            ["force", "prefer", "never"],
+            "the exported value is exactly one of these three"
+        );
+    }
+
+    #[test]
+    fn an_unknown_ssh_require_value_is_rejected_by_the_loader() {
+        // Enum-valued, so a typo is an error the user has to fix rather than a warning
+        // about an ignored setting: the loader refuses the file the way it does for
+        // `bell` and `cursor`.
+        let error = crate::loader::parse_str("[askpass]\nssh_require = \"always\"\n", "test")
+            .expect_err("an unknown require mode is not a valid configuration");
+        let message = error.to_string();
+        assert!(
+            matches!(error, crate::loader::LoadError::Parse { .. }),
+            "a bad value is a parse error, not an io error: {message}"
+        );
+        assert!(
+            message.contains("ssh_require"),
+            "the error names the key: {message}"
+        );
+        assert!(
+            message.contains("force") && message.contains("prefer") && message.contains("never"),
+            "the error lists the accepted values: {message}"
+        );
     }
 
     #[test]
@@ -791,19 +943,31 @@ mod tests {
 
         // Absent key and absent table both keep the default.
         let config: Config = toml::from_str("[terminal]\ncopy_on_select = true\n").unwrap();
-        assert_eq!(config.terminal.copy_on_select_target, CopyOnSelectTarget::Clipboard);
+        assert_eq!(
+            config.terminal.copy_on_select_target,
+            CopyOnSelectTarget::Clipboard
+        );
         let config: Config = toml::from_str("[font]\nsize = 12.0\n").unwrap();
-        assert_eq!(config.terminal.copy_on_select_target, CopyOnSelectTarget::Clipboard);
+        assert_eq!(
+            config.terminal.copy_on_select_target,
+            CopyOnSelectTarget::Clipboard
+        );
     }
 
     #[test]
     fn copy_on_select_target_parses_both_accepted_values() {
         let config: Config =
             toml::from_str("[terminal]\ncopy_on_select_target = \"primary\"\n").unwrap();
-        assert_eq!(config.terminal.copy_on_select_target, CopyOnSelectTarget::Primary);
+        assert_eq!(
+            config.terminal.copy_on_select_target,
+            CopyOnSelectTarget::Primary
+        );
         let config: Config =
             toml::from_str("[terminal]\ncopy_on_select_target = \"clipboard\"\n").unwrap();
-        assert_eq!(config.terminal.copy_on_select_target, CopyOnSelectTarget::Clipboard);
+        assert_eq!(
+            config.terminal.copy_on_select_target,
+            CopyOnSelectTarget::Clipboard
+        );
     }
 
     #[test]
@@ -811,11 +975,9 @@ mod tests {
         // The key is enum-valued, so a typo is an error the user has to fix rather than a
         // warning about an ignored setting: the loader refuses the file the way it does
         // for `cursor`.
-        let error = crate::loader::parse_str(
-            "[terminal]\ncopy_on_select_target = \"mouse\"\n",
-            "test",
-        )
-        .expect_err("an unknown target is not a valid configuration");
+        let error =
+            crate::loader::parse_str("[terminal]\ncopy_on_select_target = \"mouse\"\n", "test")
+                .expect_err("an unknown target is not a valid configuration");
         let message = error.to_string();
         assert!(
             matches!(error, crate::loader::LoadError::Parse { .. }),

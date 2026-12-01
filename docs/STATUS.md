@@ -1,7 +1,7 @@
 # Status
 
-**Usable: a real terminal with native tabs and splits.** Version **1.3.0**. The
-whole stack is implemented and covered by **755 automated tests**
+**Usable: a real terminal with native tabs and splits.** Version **1.4.0**. The
+whole stack is implemented and covered by **801 automated tests**
 (`cargo test --workspace`) plus manual verification on Wayland/Hyprland with
 Neovim, zsh and the Omarchy prompt:
 
@@ -21,7 +21,14 @@ Neovim, zsh and the Omarchy prompt:
 Build, run and packaging instructions live in the [README](../README.md); this
 page records the state and the numbers.
 
-## What 1.1 to 1.3 added
+## What 1.1 to 1.4 added
+
+- **A window for password and passphrase prompts (1.4.0).** `ssh`, `ssh-add`,
+  `sudo -A` and `git` ask through the askpass protocol, and AstraTerm answers with an
+  `astraterm-askpass` entry point next to the binary: one floating masked card, no
+  decorations, above other windows, centred on the monitor it opens on. Every session
+  inherits the four variables only when that entry point resolves to the same binary and
+  the session has a display; `[askpass]` turns it off or narrows it per program.
 
 - **A native clipboard, images included (1.2.2).** Copy and paste go through the
   `arboard` library — the Wayland data-control protocol with an X11 fallback —

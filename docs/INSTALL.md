@@ -220,6 +220,56 @@ Any monospaced font works today: set it with `[font] family` in
 family = "JetBrains Mono"
 ```
 
+## Password prompts
+
+AstraTerm answers password and passphrase questions with its own window instead of
+waiting for input in the terminal. `sudo`, `ssh`, `ssh-add` and `git` ask through the
+standard askpass protocol: those programs exec the helper with the prompt as their
+given argument — `astraterm-askpass "Password:"` — where `astraterm-askpass` is a
+symlink to the binary that the installer puts next to it. One small window asks for the
+secret, and the helper writes the answer to its own stdout, which the calling program
+reads. Nothing is stored afterwards.
+
+It is on by default. Every session AstraTerm spawns inherits
+`SSH_ASKPASS`, `SSH_ASKPASS_REQUIRE`, `SUDO_ASKPASS` and `GIT_ASKPASS` pointing at that
+`astraterm-askpass` entry point — and only when it exists: a binary that was never
+installed has no entry point beside it, so it exports none of the four and keeps the
+prompts it had before. `[askpass]` in `config.toml` turns it off or narrows it:
+
+```toml
+[askpass]
+enabled = true          # false: export none of the four variables
+ssh_require = "force"   # "force" | "prefer" | "never" — force shows the window even
+                        # when the command owns a terminal, and makes it the only way
+sudo = true             # export SUDO_ASKPASS
+git = true              # export GIT_ASKPASS
+```
+
+Three details that are not obvious:
+
+- **`sudo` needs `-A`.** OpenSSH and `git` consult the helper on their own, but `sudo`
+  only does so with `sudo -A`, or when it has no terminal to prompt on. Plain `sudo` in
+  a terminal keeps using the terminal; if you want the window every time, use
+  `sudo -A` or an alias for it. The setup script and this repository never rewrite your
+  `sudo`.
+- **`force` gives no fallback.** With `ssh_require = "force"`, the default, OpenSSH
+  treats the helper as mandatory: if it cannot run — its window cannot be created, it
+  fails, there is no display — that password or passphrase prompt fails instead of
+  being asked in the terminal. That is the price of the window appearing even when the
+  command owns a terminal. `ssh_require = "prefer"` restores OpenSSH's own terminal
+  fallback for exactly those cases, and `"never"` leaves the helper out of it entirely.
+- **Without a display the window refuses, and AstraTerm exports nothing.** If neither
+  `WAYLAND_DISPLAY` nor `DISPLAY` is set (a plain TTY session, a `systemd` unit), the
+  helper prints one line to stderr and exits non-zero. A session AstraTerm spawns from
+  such an environment exports none of the four variables at all, so `ssh`, `ssh-add`,
+  `sudo -A` and `git` keep exactly the prompts they had before this feature, whatever
+  `ssh_require` says. Pick `"prefer"` if you want the window where it can run and the
+  terminal where it cannot.
+
+The window is one field: `enter` confirms, `esc` cancels, the input is masked with one
+`•` per character, and it names the program that asked (read from
+`/proc/<ppid>/cmdline`, for display only). A cancelled window answers nothing.
+
 ## Clipboard and notifications
 
 The clipboard needs nothing at runtime: copy and paste go through the `arboard`
