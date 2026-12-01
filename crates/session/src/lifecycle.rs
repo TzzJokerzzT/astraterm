@@ -192,6 +192,12 @@ fn build_spec(
         "ASTRATERM_VERSION".to_owned(),
         env!("CARGO_PKG_VERSION").to_owned(),
     );
+    insert_askpass_env(
+        &mut env,
+        config,
+        session_has_display(),
+        askpass_helper_path().as_deref(),
+    );
     if let Some(profile) = profile {
         for (key, value) in &profile.env {
             env.insert(key.clone(), value.clone());
@@ -232,6 +238,83 @@ fn build_spec(
     }
 }
 
+/// Adds the askpass variables a session inherits to `env`.
+///
+/// The helper is the `astraterm-askpass` entry point next to this binary (S1), so
+/// `ssh`, `ssh-add`, `sudo -A` and `git` re-exec it as `<path>/astraterm-askpass
+/// <prompt>` and one window asks for the secret instead of the terminal. A profile's
+/// own `env` is merged after this, so it still wins over every key set here.
+///
+/// `has_display` is the caller's reading of `WAYLAND_DISPLAY`/`DISPLAY`: with no usable
+/// display the helper cannot open its window, and `ssh_require = "force"` would make
+/// that a failed prompt instead of a terminal one, so a headless session exports none
+/// of the four variables and keeps exactly the prompts it had before this feature (S7).
+/// `helper` is the entry point [`askpass_helper_path`] found to exist: those protocols
+/// exec the value they are given, so a path that is not there is worse than no helper
+/// at all (S6).
+fn insert_askpass_env(
+    env: &mut BTreeMap<String, String>,
+    config: &Config,
+    has_display: bool,
+    helper: Option<&Path>,
+) {
+    if !has_display || !config.askpass.enabled {
+        return;
+    }
+    let Some(helper) = helper else {
+        // No entry point to run: export none of them and let the spawn proceed. A
+        // path that cannot run would make `sudo`/`ssh` fail where they would otherwise
+        // have prompted normally, which is what a binary that was never installed
+        // would do.
+        return;
+    };
+    let helper = helper.to_string_lossy().into_owned();
+    env.insert("SSH_ASKPASS".to_owned(), helper.clone());
+    if config.askpass.sudo {
+        env.insert("SUDO_ASKPASS".to_owned(), helper.clone());
+    }
+    if config.askpass.git {
+        env.insert("GIT_ASKPASS".to_owned(), helper.clone());
+    }
+    env.insert(
+        "SSH_ASKPASS_REQUIRE".to_owned(),
+        config.askpass.ssh_require.label().to_owned(),
+    );
+}
+
+/// Whether this process has a display the askpass window can be created on (S7).
+///
+/// An empty value is not a display: a variable exported with nothing in it would
+/// produce a helper that cannot run, which is exactly the failure this gate removes.
+fn session_has_display() -> bool {
+    ["WAYLAND_DISPLAY", "DISPLAY"]
+        .iter()
+        .any(|name| std::env::var_os(name).is_some_and(|value| !value.is_empty()))
+}
+
+/// The entry point the installer puts next to the binary (S1).
+const ASKPASS_ENTRY_POINT: &str = "astraterm-askpass";
+
+/// Absolute path of the askpass entry point next to the running binary (S1).
+///
+/// `current_exe` is canonicalised when that succeeds, so a symlinked launcher still
+/// finds the entry point next to the real binary; the unresolved path is used when it
+/// does not.
+fn askpass_helper_path() -> Option<PathBuf> {
+    let path = std::env::current_exe().ok()?;
+    askpass_entry_point(&std::fs::canonicalize(&path).unwrap_or(path))
+}
+
+/// `exe`'s sibling entry point, only when that path exists (S6).
+///
+/// This is the whole gate for a binary that was never installed — a bare `cargo run`,
+/// a tarball unpacked into a temporary directory — so a session spawned from it exports
+/// nothing and keeps exactly the prompts it had before this feature.
+fn askpass_entry_point(exe: &Path) -> Option<PathBuf> {
+    let entry = exe.with_file_name(ASKPASS_ENTRY_POINT);
+    entry.exists().then_some(entry)
+}
+
 /// Resolves a policy against `current` and falls back to home when the result is
 /// not an existing directory.
 fn resolve_directory(policy: &WorkingDirectory, current: Option<&Path>) -> Option<PathBuf> {
@@ -248,6 +331,18 @@ fn resolve_directory(policy: &WorkingDirectory, current: Option<&Path>) -> Optio
 mod tests {
     use super::*;
     use std::collections::BTreeMap;
+
+    /// The askpass variables a session inherits, built with an entry point that exists.
+    fn askpass_env(config: &Config) -> BTreeMap<String, String> {
+        let mut env = BTreeMap::new();
+        insert_askpass_env(
+            &mut env,
+            config,
+            true,
+            Some(Path::new("/opt/astraterm/astraterm-askpass")),
+        );
+        env
+    }
 
     /// Shape a new pane paints when no program has asked for one.
     fn default_painted_shape(config: &Config) -> astraterm_terminal::CursorVisual {
@@ -524,6 +619,129 @@ mod tests {
         assert!(
             spec.pty.args.is_empty(),
             "startup commands must not become argv"
+        );
+    }
+
+    #[test]
+    fn a_session_inherits_the_askpass_environment_by_default() {
+        // S6: `enabled` defaults on, so every session spawned here asks through the
+        // window and points at the `astraterm-askpass` entry point (S1).
+        let env = askpass_env(&Config::default());
+        for key in ["SSH_ASKPASS", "SUDO_ASKPASS", "GIT_ASKPASS"] {
+            assert_eq!(
+                env.get(key).map(String::as_str),
+                Some("/opt/astraterm/astraterm-askpass"),
+                "{key} points at the askpass entry point"
+            );
+        }
+        assert_eq!(
+            env.get("SSH_ASKPASS_REQUIRE").map(String::as_str),
+            Some("force"),
+            "force is the default, so the window appears even with a terminal"
+        );
+    }
+
+    #[test]
+    fn the_helper_is_the_sibling_entry_point_and_only_when_it_exists() {
+        // S1, S6: the protocols exec the value they are given, so the path has to be
+        // the entry point next to the binary and it has to exist.
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let exe = dir.path().join("astraterm");
+        assert_eq!(
+            askpass_entry_point(&exe),
+            None,
+            "a binary that was never installed has no entry point beside it"
+        );
+        std::fs::write(dir.path().join("astraterm-askpass"), b"").expect("the entry point");
+        assert_eq!(
+            askpass_entry_point(&exe),
+            Some(dir.path().join("astraterm-askpass")),
+            "the entry point is the sibling of the running binary, when it is there"
+        );
+
+        // And a session built without one exports none of the four (S6).
+        let mut env = BTreeMap::new();
+        insert_askpass_env(&mut env, &Config::default(), true, None);
+        assert!(env.is_empty(), "a missing entry point exports nothing: {env:?}");
+    }
+
+    #[test]
+    fn a_session_without_a_display_exports_no_askpass_variable() {
+        // S7: with no display the helper cannot run, and `ssh_require = "force"`
+        // would turn that into a failed prompt, so none of the four is exported.
+        let mut env = BTreeMap::new();
+        insert_askpass_env(
+            &mut env,
+            &Config::default(),
+            false,
+            Some(Path::new("/opt/astraterm/astraterm-askpass")),
+        );
+        assert!(env.is_empty(), "nothing is exported: {env:?}");
+    }
+
+    #[test]
+    fn the_askpass_switches_drop_only_the_variable_they_gate() {
+        let mut config = Config::default();
+        config.askpass.sudo = false;
+        let env = askpass_env(&config);
+        assert!(env.contains_key("SSH_ASKPASS"));
+        assert!(env.contains_key("SSH_ASKPASS_REQUIRE"));
+        assert!(!env.contains_key("SUDO_ASKPASS"));
+        assert!(env.contains_key("GIT_ASKPASS"));
+
+        let mut config = Config::default();
+        config.askpass.git = false;
+        let env = askpass_env(&config);
+        assert!(!env.contains_key("GIT_ASKPASS"));
+        assert!(env.contains_key("SUDO_ASKPASS"));
+
+        // The configured mode is the value exported.
+        let mut config = Config::default();
+        config.askpass.ssh_require = astraterm_config::SshAskpassRequire::Never;
+        assert_eq!(
+            askpass_env(&config)
+                .get("SSH_ASKPASS_REQUIRE")
+                .map(String::as_str),
+            Some("never")
+        );
+    }
+
+    #[test]
+    fn a_disabled_askpass_table_exports_nothing() {
+        // S6: with `enabled = false` the environment is exactly what it was before
+        // the feature.
+        let mut config = Config::default();
+        config.askpass.enabled = false;
+        let env = askpass_env(&config);
+        for key in [
+            "SSH_ASKPASS",
+            "SUDO_ASKPASS",
+            "GIT_ASKPASS",
+            "SSH_ASKPASS_REQUIRE",
+        ] {
+            assert!(!env.contains_key(key), "{key} must not be exported");
+        }
+        let spec = session_spec(&config, None, None, None, 80, 24, (8, 16));
+        assert_eq!(
+            spec.pty.env.get("TERM").map(String::as_str),
+            Some(config.terminal.term.as_str())
+        );
+        assert_eq!(spec.pty.env.get("ASTRATERM").map(String::as_str), Some("1"));
+    }
+
+    #[test]
+    fn a_profile_environment_still_wins_over_askpass() {
+        // S6: a profile's own `env` is merged last, so one of these keys set by the
+        // user is the value the child sees.
+        let config = Config::default();
+        let mut profile = Profile::new("legacy");
+        profile
+            .env
+            .insert("SSH_ASKPASS".to_owned(), "/usr/bin/ssh-askpass".to_owned());
+        let spec = session_spec(&config, Some(&profile), None, None, 80, 24, (8, 16));
+        assert_eq!(
+            spec.pty.env.get("SSH_ASKPASS").map(String::as_str),
+            Some("/usr/bin/ssh-askpass")
         );
     }
 

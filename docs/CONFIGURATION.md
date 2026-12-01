@@ -307,6 +307,39 @@ bar still reports the message. See `docs/SECURITY.md`.
 on = "unfocused"
 ```
 
+### `[askpass]`
+
+A password or passphrase prompt opens as a window instead of waiting for input in
+the terminal. AstraTerm points `SSH_ASKPASS`, `SUDO_ASKPASS` and `GIT_ASKPASS` at
+its own binary, so `ssh`, `ssh-add`, `sudo -A` and `git` re-exec it and the window
+asks; the secret travels to that program over stdout, never through the terminal,
+the environment, a file or a log line.
+
+| Key | Type | Default | Accepted values | Effect |
+|---|---|---|---|---|
+| `enabled` | bool | `true` | `true`, `false` | Sets the askpass variables on every session AstraTerm spawns. `false` exports none of them and leaves the child environment exactly as it was before the feature. Read when a session is created, so it needs a new session. |
+| `ssh_require` | string | `"force"` | `"force"`, `"prefer"`, `"never"` (lowercase exactly; anything else is a parse error) | Value exported as `SSH_ASKPASS_REQUIRE`, which tells `ssh` and `ssh-add` when to use the helper. `force` asks through the window even when the command owns a terminal, which is the usual case in a session spawned here — without it the passphrase prompt stays in the terminal and the window never appears. `prefer` lets the command decide, `never` disables the helper so the command prompts exactly as it did before. Needs a new session. |
+| `sudo` | bool | `true` | `true`, `false` | Exports `SUDO_ASKPASS`, which `sudo -A` reads. Plain `sudo` ignores it: `-A` is what asks the helper. Needs a new session. |
+| `git` | bool | `true` | `true`, `false` | Exports `GIT_ASKPASS`, which `git` runs for a credential prompt. Needs a new session. |
+
+The variables are exported only when the running binary's own absolute path can be
+resolved. When it cannot, none of them is set and the session starts normally: a
+path that does not exist would make `sudo` and `ssh` try to exec a missing helper
+and fail where they would otherwise have prompted. A profile's own `env` is merged
+last and still wins, so `env = { GIT_ASKPASS = "/usr/bin/git-askpass" }` in a
+`[[profiles]]` table keeps that program for the profile's sessions. Without a
+usable display (neither `WAYLAND_DISPLAY` nor `DISPLAY`) the helper prints nothing
+to stdout, explains why on stderr and exits non-zero, so the command falls back to
+its own prompt. See `docs/SECURITY.md`.
+
+```toml
+[askpass]
+enabled = true          # set the askpass variables on every session
+ssh_require = "force"   # "force" (default), "prefer" or "never"
+sudo = true             # export SUDO_ASKPASS for `sudo -A`
+git = true              # export GIT_ASKPASS
+```
+
 ### `[keys]`
 
 A table that maps an **action name** to one or more chords.
@@ -616,6 +649,12 @@ max_fps_when_idle = 1       # idle redraws per second; 0 is no cap
 
 [notifications]
 on = "unfocused"            # unfocused | always | never
+
+[askpass]
+enabled = true              # set the askpass variables on every session
+ssh_require = "force"       # "force" (default), "prefer" or "never"
+sudo = true                 # export SUDO_ASKPASS for `sudo -A`
+git = true                  # export GIT_ASKPASS
 
 [keys]
 # Only the bindings that differ from the defaults; every other action keeps its
