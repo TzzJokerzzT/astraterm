@@ -43,7 +43,8 @@ Rendering and desktop niceties that ship today:
   its own shell; hiding it keeps the session alive and shows a `float hidden` marker in
   the status bar.
 - **Kitty keyboard protocol** (on by default), opt-in ligatures (`font.ligatures`),
-  opt-in images (kitty graphics, iTerm2 `OSC 1337`, sixel) and **desktop notifications**
+  opt-in images (kitty graphics with full placement and control, iTerm2 `OSC 1337`,
+  sixel) and **desktop notifications**
   from `OSC 9`/`OSC 777` with a window attention hint.
 - **Password prompts in a window**: `sudo -A`, `ssh`, `ssh-add` and `git` ask through
   `SSH_ASKPASS`/`SUDO_ASKPASS`/`GIT_ASKPASS`, which AstraTerm answers with one small
@@ -361,8 +362,9 @@ publishing** (see the comment at the top of the file).
   off, captured sequences are dropped without decoding a byte. With it on, a
   payload is capped at 8 MiB, a decoded image at 4096 pixels per axis and
   2048×2048 pixels (16 MiB of RGBA), the declared size is checked before the
-  pixel buffer is sized, the per-session store holds at most 64 MiB, and nothing
-  is ever fetched from the network or written to a path a payload names.
+  pixel buffer is sized, the per-session store holds at most 64 MiB and at most
+  256 registered images, and nothing is ever fetched from the network or written
+  to a path a payload names.
 - **SSH goes through the system OpenSSH client.** AstraTerm starts `ssh` with an
   argument vector, never a shell string, never disables host-key checking and
   **never stores SSH passwords or private keys** in its configuration. SSH
@@ -394,11 +396,16 @@ publishing** (see the comment at the top of the file).
   more than 64 lines, because the movement can no longer be measured.
 - Ligatures are opt-in (`font.ligatures`, off by default) and images are opt-in
   (`terminal.images`, off by default because the payload is untrusted input).
-- Image protocols cover kitty graphics (single chunk and chunked, PNG or raw
-  RGB/RGBA), iTerm2 `OSC 1337;File=` and sixel, including HLS palettes. Kitty
-  formats other than PNG and raw frames, kitty control messages other than
-  `a=T`/`a=t`, and iTerm2 `inline=0` (save the file instead of showing it) are
-  refused rather than approximated.
+- Image protocols cover kitty graphics — `a=T` transmits and displays, `a=t`
+  transmits without drawing, `a=p` places an image already sent, `a=q` answers
+  whether a payload would load and `a=d` deletes — with chunked transfers (only the
+  first chunk names the image, as the protocol requires), placement geometry
+  (`c`/`r` scale to a cell box keeping the aspect ratio, `x`/`y`/`w`/`h` pick the
+  source rectangle, `X`/`Y` offset inside the cell), `z` to put an image above or
+  below the text, plus iTerm2 `OSC 1337;File=` and sixel including HLS palettes.
+  Animation, Unicode placeholders, the file and shared-memory transports, zlib
+  compression, indexed-colour formats and the delete selectors other than `a` and
+  `i` are refused rather than approximated.
 - Desktop notifications use `notify-send`; without libnotify the terminal still shows
   them in the status bar.
 - The audible bell (`[terminal] bell = "audible"`) degrades to the visual answer

@@ -74,9 +74,14 @@ page records the state and the numbers.
 - **Mouse granularity (1.3.0).** Double click selects a word using
   `terminal.word_delimiters`, triple click the line, and `Alt`+drag selects a
   rectangle whose copy keeps the rectangle's padding.
-- **Image protocols (1.1.x, 1.3.0).** Kitty graphics sent in chunks (`m=1`) are
-  reassembled and drawn, an image survives a resize instead of vanishing, and
-  sixel `HLS` palettes are decoded with the same fidelity as RGB and grayscale.
+- **Image protocols (1.1.x, 1.3.0, 1.5.0).** Kitty graphics are reassembled from
+  chunks (`m=1`) and drawn, an image survives a resize instead of vanishing, sixel
+  `HLS` palettes are decoded with the same fidelity as RGB and grayscale, and 1.5.0
+  completes the placement side: transmissions that do not draw (`a=t`), placing an
+  image already sent (`a=p`), queries answered over the PTY (`a=q`), deletion
+  (`a=d`), a cell box that scales instead of cropping, a source rectangle, layers
+  above and below the text, and each image anchored to the cell its program asked
+  for — including inside a synchronized-output block.
 
 Measured on the development machine (Intel UHD 630, Wayland, 2494×1396 window):
 about 1 % idle CPU with one pane and roughly 129 MB RSS in a debug build. The
