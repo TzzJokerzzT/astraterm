@@ -83,6 +83,53 @@ const FALLBACK_GRID: (u16, u16) = (80, 24);
 /// spawn a helper process, so a remote host could freeze the window.
 const NOTIFICATION_MIN_INTERVAL: Duration = Duration::from_millis(250);
 
+/// winit's button names mapped onto the encoder's (S12: the press and the motion that
+/// follows it must name the same button).
+fn input_button(button: MouseButton) -> input::MouseButton {
+    match button {
+        MouseButton::Left => input::MouseButton::Left,
+        MouseButton::Middle => input::MouseButton::Middle,
+        MouseButton::Right => input::MouseButton::Right,
+        _ => input::MouseButton::None,
+    }
+}
+
+/// Whether a motion event belongs to the application instead of the UI (S12).
+///
+/// `?1003` (any motion) reports every cell the pointer enters, `?1002` (drag) only while a
+/// button is down, and `?1000` (click only) never. `Shift` keeps the pointer for the
+/// selection exactly as it does for a press (S12.4).
+fn motion_report(modes: ModeFlags, held: Option<input::MouseButton>, shifted: bool) -> bool {
+    if shifted || !modes.mouse_reporting() {
+        return false;
+    }
+    modes.mouse_motion || (modes.mouse_drag && held.is_some())
+}
+
+/// The cell the application was last told the pointer is over (S12.3).
+///
+/// A pixel-level `CursorMoved` is not a cell-level event: remembering the last cell sent
+/// turns a drag into one event per cell crossed instead of one per frame, which is what
+/// keeps a motion-reporting program from saturating its PTY.
+#[derive(Clone, Copy, Debug, Default)]
+struct MotionCell(Option<(PaneId, u16, u16)>);
+
+impl MotionCell {
+    /// Records `cell` and answers whether it differs from the one already reported.
+    fn changed(&mut self, cell: (PaneId, u16, u16)) -> bool {
+        if self.0 == Some(cell) {
+            return false;
+        }
+        self.0 = Some(cell);
+        true
+    }
+
+    /// Drops the remembered cell, so the next motion is delivered even if it stays put.
+    fn forget(&mut self) {
+        self.0 = None;
+    }
+}
+
 /// Whether a session may deliver a notification at `now`.
 fn notification_due(last: Option<&Instant>, now: Instant) -> bool {
     last.is_none_or(|last| now.duration_since(*last) >= NOTIFICATION_MIN_INTERVAL)
@@ -234,6 +281,11 @@ pub struct Application {
     started: bool,
     /// Last known pointer position, in device pixels.
     cursor: Option<(f64, f64)>,
+    /// Button held down right now, so a motion event names the button the drag belongs
+    /// to (S12). Cleared by the release that ends the gesture.
+    mouse_held: Option<input::MouseButton>,
+    /// Cell the application was last told the pointer is over (S12.3).
+    mouse_cell: MotionCell,
     /// When the cursor blink should toggle next.
     blink_deadline: Option<Instant>,
     /// CPU/RAM/clock readings for the status bar, sampled at most once per second.
@@ -340,6 +392,8 @@ impl Application {
             quitting: false,
             started: false,
             cursor: None,
+            mouse_held: None,
+            mouse_cell: MotionCell::default(),
             blink_deadline: None,
             system: SystemMonitor::new(),
             system_deadline: None,
@@ -2966,6 +3020,19 @@ impl Application {
         state: ElementState,
         button: MouseButton,
     ) {
+        // The held button is tracked before every early return below: the release that
+        // ends a gesture has to clear it even when the event itself goes to the UI or to
+        // a `Shift` selection, or a stale button would make the next motion look like a
+        // drag the application never started (S12).
+        match state {
+            ElementState::Pressed => {
+                self.mouse_held = Some(input_button(button));
+                // A new gesture reports its first cell even when that cell is the one the
+                // previous motion already announced.
+                self.mouse_cell.forget();
+            }
+            ElementState::Released => self.mouse_held = None,
+        }
         let Some((x, y)) = self.cursor else { return };
         let Some(ui) = self.windows.get(&window_id) else {
             return;
@@ -3011,12 +3078,7 @@ impl Application {
             } else {
                 MouseKind::Release
             };
-            let button = match button {
-                MouseButton::Left => input::MouseButton::Left,
-                MouseButton::Middle => input::MouseButton::Middle,
-                MouseButton::Right => input::MouseButton::Right,
-                _ => input::MouseButton::None,
-            };
+            let button = input_button(button);
             let event = MouseEvent {
                 kind,
                 button,
@@ -3274,6 +3336,62 @@ impl Application {
             }
             DragState::None => {}
         }
+
+        // S12: the application hears about the cell the pointer entered, with the button
+        // the drag is holding. The local drag states above only run when the application
+        // did not ask for the mouse, so this never competes with a selection.
+        self.report_motion(window_id, x, y);
+    }
+
+    /// Forwards the cell under the pointer to the application when it asked for motion
+    /// (S12).
+    ///
+    /// Reads the same modes the press does, and `Shift` keeps the pointer for the
+    /// selection exactly as it does there (S12.4). The pane is resolved without focusing
+    /// it: moving the pointer across a split must not change which pane the keys reach.
+    fn report_motion(&mut self, window_id: WinitWindowId, x: f64, y: f64) {
+        let Some((pane, column, row)) = self.windows.get(&window_id).and_then(|ui| {
+            // An open dialog owns the pointer, the same way the press handler lets it.
+            if matches!(ui.overlay, Overlay::Confirm(_) | Overlay::Settings(_)) {
+                return None;
+            }
+            let pane = ui.pane_at(x, y)?;
+            let (column, row) = ui.cell_at(pane, x, y)?;
+            Some((pane, column, row))
+        }) else {
+            return;
+        };
+        let Some(modes) = self
+            .sessions
+            .for_pane(pane)
+            .map(|session| session.engine.modes())
+        else {
+            return;
+        };
+        if !motion_report(modes, self.mouse_held, self.mods.shift_key()) {
+            return;
+        }
+        let event = MouseEvent {
+            kind: MouseKind::Motion,
+            button: self.mouse_held.unwrap_or(input::MouseButton::None),
+            column,
+            row,
+            ctrl: self.mods.control_key(),
+            alt: self.mods.alt_key(),
+            shift: self.mods.shift_key(),
+        };
+        let bytes = encode_mouse(event, modes);
+        if bytes.is_empty() {
+            return;
+        }
+        // S12.3: one event per cell. The encoder runs first, so a cell whose event would
+        // have been empty is not remembered as sent.
+        if !self.mouse_cell.changed((pane, column, row)) {
+            return;
+        }
+        if let Some(session) = self.sessions.for_pane_mut(pane) {
+            session.write(&bytes);
+        }
     }
 
     fn handle_wheel(&mut self, window_id: WinitWindowId, delta: MouseScrollDelta) {
@@ -3510,6 +3628,10 @@ impl ApplicationHandler<UserEvent> for Application {
                     self.resend_ime_area(window_id);
                 } else {
                     self.focused_windows.remove(&window_id);
+                    // A release delivered to whatever took the focus never reaches this
+                    // window, so the button it was holding is no longer something a
+                    // motion event may claim (S12).
+                    self.mouse_held = None;
                     self.report_focus(window_id, false);
                 }
             }
@@ -3527,7 +3649,12 @@ impl ApplicationHandler<UserEvent> for Application {
                 self.handle_mouse_input(window_id, state, button);
             }
             WindowEvent::MouseWheel { delta, .. } => self.handle_wheel(window_id, delta),
-            WindowEvent::CursorLeft { .. } => self.cursor = None,
+            WindowEvent::CursorLeft { .. } => {
+                self.cursor = None;
+                // The pointer is out of the window, so the cell it left is not something
+                // the application can still be considered to be hovering (S12.3).
+                self.mouse_cell.forget();
+            }
             WindowEvent::RedrawRequested => {
                 // S10: the idle budget is a gap between frames, so a frame records when
                 // it started rather than when it finished.
@@ -4000,5 +4127,110 @@ mod clipboard_target_tests {
         assert_eq!(MIDDLE_CLICK_PASTE_SELECTION, ClipboardSelection::Primary);
         assert_eq!(EXPLICIT_CLIPBOARD, ClipboardSelection::Clipboard);
         assert_ne!(EXPLICIT_CLIPBOARD, MIDDLE_CLICK_PASTE_SELECTION);
+    }
+}
+
+#[cfg(test)]
+mod motion_report_tests {
+    use astraterm_core::PaneId;
+    use astraterm_terminal::input;
+    use astraterm_terminal::snapshot::ModeFlags;
+
+    use super::{MotionCell, motion_report};
+
+    /// The modes a program sets with `CSI ? 1003 h`.
+    fn any_motion() -> ModeFlags {
+        ModeFlags {
+            mouse_motion: true,
+            sgr_mouse: true,
+            ..ModeFlags::default()
+        }
+    }
+
+    /// The modes a program sets with `CSI ? 1002 h`.
+    fn drag() -> ModeFlags {
+        ModeFlags {
+            mouse_drag: true,
+            sgr_mouse: true,
+            ..ModeFlags::default()
+        }
+    }
+
+    /// The modes a program sets with `CSI ? 1000 h`.
+    fn click_only() -> ModeFlags {
+        ModeFlags {
+            mouse_click: true,
+            sgr_mouse: true,
+            ..ModeFlags::default()
+        }
+    }
+
+    #[test]
+    fn motion_is_reported_when_the_application_asks_for_any_motion() {
+        assert!(
+            motion_report(any_motion(), None, false),
+            "`?1003` asks for the pointer with no button down as well"
+        );
+        assert!(
+            motion_report(any_motion(), Some(input::MouseButton::Left), false),
+            "and while a button is held"
+        );
+    }
+
+    #[test]
+    fn motion_is_not_reported_in_click_only_mode() {
+        assert!(!motion_report(click_only(), None, false));
+        assert!(
+            !motion_report(click_only(), Some(input::MouseButton::Left), false),
+            "`?1000` wants clicks, and a drag is not one"
+        );
+    }
+
+    #[test]
+    fn motion_is_reported_while_dragging_in_drag_mode() {
+        assert!(
+            motion_report(drag(), Some(input::MouseButton::Left), false),
+            "`?1002` reports the drag the pressed button turned into"
+        );
+        assert!(
+            !motion_report(drag(), None, false),
+            "with no button down there is no drag to report"
+        );
+    }
+
+    #[test]
+    fn shift_keeps_the_mouse_for_selection() {
+        assert!(!motion_report(any_motion(), None, true));
+        assert!(
+            !motion_report(any_motion(), Some(input::MouseButton::Left), true),
+            "the escape works for the drag exactly as it does for the press"
+        );
+        assert!(!motion_report(drag(), Some(input::MouseButton::Left), true));
+    }
+
+    #[test]
+    fn the_same_cell_is_reported_once() {
+        let pane = PaneId::from_raw(1);
+        let mut cell = MotionCell::default();
+        assert!(cell.changed((pane, 3, 4)), "the first motion is delivered");
+        assert!(
+            !cell.changed((pane, 3, 4)),
+            "a second pixel inside the same cell is dropped"
+        );
+        assert!(!cell.changed((pane, 3, 4)));
+        assert!(cell.changed((pane, 4, 4)), "the next cell is delivered");
+        assert!(
+            cell.changed((pane, 3, 4)),
+            "coming back is a new cell for the application"
+        );
+        assert!(
+            cell.changed((PaneId::from_raw(2), 3, 4)),
+            "the same cell of another pane belongs to another program"
+        );
+        cell.forget();
+        assert!(
+            cell.changed((PaneId::from_raw(2), 3, 4)),
+            "a press forgets the cell, so the first motion of the gesture is always sent"
+        );
     }
 }
