@@ -70,9 +70,66 @@ pub struct DecodedImage {
     pub height: u32,
     /// `width * height * 4` bytes.
     pub rgba: Vec<u8>,
+    /// `i=` of the kitty transfer that produced it; `None` for iTerm2 and sixel,
+    /// which have no image identity to reuse.
+    pub image_id: Option<u32>,
+    /// Whether the transfer also asks for the image to be drawn, which is what
+    /// separates kitty's `a=T` from `a=t` (S9.1).
+    ///
+    /// A transfer that does not draw leaves the image registered for a later `a=p`,
+    /// so this must survive decoding: the decoder's caller is what decides whether to
+    /// anchor a placement.
+    pub display: bool,
+    /// Placement fields of the same kitty header, for the anchoring slice.
+    pub hints: PlacementHints,
+}
+
+/// Where a kitty sender asked for an image to be drawn (`c`, `r`, `x`, `y`, `w`,
+/// `h`, `X`, `Y`, `z`, `p`).
+///
+/// The two pairs are easy to confuse and mean different things (S9.5): lowercase
+/// `x`/`y` (with `w`/`h`) select the part of the image to draw, while capital `X`/`Y`
+/// slide the drawing inside its anchor cell.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PlacementHints {
+    /// `c=`: width in cells, `None` when absent or `0` (automatic).
+    pub columns: Option<u32>,
+    /// `r=`: height in cells, `None` when absent or `0` (automatic).
+    pub rows: Option<u32>,
+    /// `x=`: first pixel column of the source rectangle (S9.5).
+    pub x: u32,
+    /// `y=`: first pixel row of the source rectangle (S9.5).
+    pub y: u32,
+    /// `w=`: width of the source rectangle in pixels, `None` when absent or `0`.
+    pub width: Option<u32>,
+    /// `h=`: height of the source rectangle in pixels, `None` when absent or `0`.
+    pub height: Option<u32>,
+    /// `X=`: pixel offset of the drawing inside the anchor cell (S9.5).
+    pub offset_x: u32,
+    /// `Y=`: pixel offset of the drawing inside the anchor cell (S9.5).
+    pub offset_y: u32,
+    /// `z=`: layer. Negative puts the image under the text.
+    pub z: i32,
+    /// `p=`: placement id, what a later `a=d` names.
+    pub placement_id: Option<u32>,
 }
 
 impl DecodedImage {
+    /// An image with no kitty identity or placement hints.
+    ///
+    /// The PNG, iTerm2 and sixel decoders produce pixels and nothing else;
+    /// [`ImageDecoder`] stamps the kitty fields on the way out.
+    fn plain(width: u32, height: u32, rgba: Vec<u8>) -> Self {
+        Self {
+            width,
+            height,
+            rgba,
+            image_id: None,
+            display: true,
+            hints: PlacementHints::default(),
+        }
+    }
+
     /// RGBA of one pixel, or `None` when the coordinates are outside the image.
     pub fn pixel(&self, x: u32, y: u32) -> Option<[u8; 4]> {
         if x >= self.width || y >= self.height {
@@ -83,6 +140,64 @@ impl DecodedImage {
             .get(offset..offset + 4)
             .map(|px| [px[0], px[1], px[2], px[3]])
     }
+}
+
+/// What one image sequence produced.
+///
+/// A kitty `a=p` carries no pixels — it asks for an image that already arrived to
+/// be drawn again — while a transfer produces the pixels to draw (S3.8). `None` in
+/// the decoder's result keeps its own meaning, "chunk in flight", so the cases
+/// never share a value.
+///
+/// `a=q` and `a=d` are the two control actions this slice attends (S5): neither
+/// touches a pixel, one asks about an image and the other removes some. They are
+/// values of their own rather than errors because the caller still has to act on
+/// them: the query is answered and the deletion is applied (S5.1, S5.2).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Decoded {
+    /// A complete transfer: the pixels, and whether they are also drawn.
+    ///
+    /// [`DecodedImage::display`] is what separates `a=T` from `a=t`; the caller keeps
+    /// or places the image accordingly (S9.1).
+    Image(DecodedImage),
+    /// A placement for the image `image_id` names, with no pixels of its own.
+    Placement {
+        image_id: u32,
+        hints: PlacementHints,
+    },
+    /// `a=q`: report whether the payload the sender attached would load.
+    ///
+    /// Carries no pixels: the payload is decoded and thrown away, because a query
+    /// never stores an image. The answer is built from `image_id`, whether the
+    /// decode succeeded, and a fixed word, and from nothing else (S5.6).
+    Query {
+        /// `i=`: the id the sender named. It is echoed back, never looked up.
+        image_id: u32,
+        /// `q=`: how much silence the sender asked for. `0` answers always, `1`
+        /// answers only a failed load and `2` answers nothing (S5.3).
+        quiet: u8,
+        /// Whether the attached payload decoded. This is what a client's "does
+        /// this terminal speak the graphics protocol?" probe is really asking.
+        loaded: bool,
+    },
+    /// `a=d`: remove the images [`DeleteSelector`] names (S5.2).
+    Delete(DeleteSelector),
+}
+
+/// Which images a kitty `a=d` asks to remove (S5.7).
+///
+/// Only two selectors are implemented. Every other one kitty defines — by
+/// placement id, by cell, by pixel offset, by layer — needs a matching rule
+/// against the anchoring model that this slice does not define, so the decoder
+/// refuses those sequences with [`DecodeError::Unsupported`] instead of deleting
+/// something the sender did not mean.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DeleteSelector {
+    /// `d=a`: every registered image, in every part of the buffer (S5.8).
+    All,
+    /// `d=i`, or a bare `a=d` with an `i=`: the image that id names and no other
+    /// (S5.9).
+    Image(u32),
 }
 
 /// Why a payload was not decoded.
@@ -134,20 +249,24 @@ impl fmt::Display for DecodeError {
 
 impl std::error::Error for DecodeError {}
 
-/// Decodes one captured image sequence into RGBA.
+/// Decodes one captured image sequence.
 ///
 /// This is the one-message entry point: it keeps no state, so it cannot
 /// reassemble a kitty chunked transfer. Use [`ImageDecoder`] for a stream, which
 /// is what the application does.
 ///
+/// `Ok(None)` still means the message only opened a chunked transfer; the buffer
+/// that would finish it does not outlive the call. Every other message produces
+/// [`Decoded::Image`] or [`Decoded::Placement`].
+///
 /// The payload length is checked first, then the protocol decides. Nothing is
 /// allocated from a dimension the payload merely declares: every decoder checks
 /// the width and height against `limits` before it sizes a pixel buffer.
-pub fn decode(message: &ImageMessage, limits: &DecodeLimits) -> Result<DecodedImage, DecodeError> {
-    match ImageDecoder::new().decode(message, limits)? {
-        Some(image) => Ok(image),
-        None => Err(DecodeError::Malformed("incomplete kitty chunked transfer")),
-    }
+pub fn decode(
+    message: &ImageMessage,
+    limits: &DecodeLimits,
+) -> Result<Option<Decoded>, DecodeError> {
+    ImageDecoder::new().decode(message, limits)
 }
 
 /// Largest number of kitty chunked transfers [`ImageDecoder`] holds at once.
@@ -156,6 +275,9 @@ pub const MAX_IN_FLIGHT_TRANSFERS: usize = 4;
 /// The `key=value` fields of one kitty APC header.
 #[derive(Clone, Copy, Debug)]
 struct KittyHeader {
+    /// `a=`: carry pixels, place an image that already arrived, query one or
+    /// delete some.
+    action: KittyAction,
     /// `f=`: 100 is PNG, 24 raw RGB, 32 raw RGBA.
     format: u32,
     /// `s=`: pixels per row, required by the raw formats.
@@ -167,6 +289,39 @@ struct KittyHeader {
     /// `m=`: `Some(true)` when more chunks follow. `None` means the sender left
     /// the field out, which kitty reads as "this is the last chunk".
     more: Option<bool>,
+    /// `a=T` draws the image and `a=t` only registers it (S9.1). No `a=` at all keeps
+    /// the behaviour every image had before the distinction was read: the payload is
+    /// transferred and drawn.
+    display: bool,
+    /// `q=`: quiet level of a query, `0` when the sender named none (S5.3).
+    quiet: u8,
+    /// `d=`: which images an `a=d` selects. `None` when the sender named none, and
+    /// then the `i=` decides (S5.9).
+    delete: Option<DeleteField>,
+    /// `c=`, `r=`, `x=`, `y=`, `z=` and `p=`, carried to the anchoring model.
+    hints: PlacementHints,
+}
+
+/// The `d=` value of an `a=d`, at the granularity this slice selects with.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DeleteField {
+    /// `d=a`: everything.
+    All,
+    /// `d=i`: the `i=` the same header names.
+    Image,
+}
+
+/// What an `a=` field asks for, limited to the actions this decoder implements.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum KittyAction {
+    /// `a=T`, `a=t`, or no `a=` at all: the payload carries the pixels.
+    Transfer,
+    /// `a=p`: draw the image an earlier transfer registered.
+    Placement,
+    /// `a=q`: report the state of one image and draw nothing (S5.1).
+    Query,
+    /// `a=d`: remove one image or all of them and draw nothing (S5.2).
+    Delete,
 }
 
 /// One kitty transfer being reassembled from `m=1` chunks.
@@ -182,6 +337,11 @@ struct KittyTransfer {
     height: Option<u32>,
     /// Base64 text of every chunk so far, in arrival order.
     data: Vec<u8>,
+    /// Whether the transfer also draws, from the first chunk's `a=` (S9.1).
+    display: bool,
+    /// Placement fields of the first chunk. Chunks after the first repeat only
+    /// `m` and `i`, so the first one is the only place they appear.
+    hints: PlacementHints,
 }
 
 /// Decodes a stream of image sequences, keeping the kitty chunked-transfer state.
@@ -220,13 +380,15 @@ impl ImageDecoder {
     /// Decodes one captured sequence, reassembling kitty chunks across calls.
     ///
     /// `Ok(None)` means "accepted, but the transfer is not complete yet": a
-    /// `m=1` chunk is neither an image nor an error. Every other case returns the
-    /// same image or error the equivalent single-message [`decode`] would.
+    /// `m=1` chunk is neither an image nor an error. A transfer produces
+    /// [`Decoded::Image`] and a kitty `a=p` produces [`Decoded::Placement`]; a
+    /// refusal is the same error the equivalent single-message [`decode`] would
+    /// give.
     pub fn decode(
         &mut self,
         message: &ImageMessage,
         limits: &DecodeLimits,
-    ) -> Result<Option<DecodedImage>, DecodeError> {
+    ) -> Result<Option<Decoded>, DecodeError> {
         if message.payload.is_empty() {
             return Err(DecodeError::Empty);
         }
@@ -235,8 +397,12 @@ impl ImageDecoder {
         }
         match message.protocol {
             ImageProtocol::Kitty => self.decode_kitty(&message.payload, limits),
-            ImageProtocol::Iterm2 => decode_iterm2(&message.payload, limits).map(Some),
-            ImageProtocol::Sixel => decode_sixel(&message.payload, limits).map(Some),
+            ImageProtocol::Iterm2 => {
+                decode_iterm2(&message.payload, limits).map(|image| Some(Decoded::Image(image)))
+            }
+            ImageProtocol::Sixel => {
+                decode_sixel(&message.payload, limits).map(|image| Some(Decoded::Image(image)))
+            }
         }
     }
 
@@ -261,23 +427,69 @@ impl ImageDecoder {
         self.dropped
     }
 
-    /// Handles one kitty APC, returning an image only when it completes a transfer.
+    /// Handles one kitty APC, returning pixels or a placement.
     fn decode_kitty(
         &mut self,
         payload: &[u8],
         limits: &DecodeLimits,
-    ) -> Result<Option<DecodedImage>, DecodeError> {
+    ) -> Result<Option<Decoded>, DecodeError> {
         let (header, data) = match split_once(payload, b';') {
             Some((header, data)) => (header, data),
             None => (payload, &[][..]),
         };
         let header = parse_kitty_header(header)?;
 
-        if header.more == Some(true) {
-            // A chunk is useless without the id that groups it with the rest.
-            let id = header.id.ok_or(DecodeError::Malformed(
-                "kitty chunked transfer without an image id",
+        // Neither control action carries pixels, so both are decided before any of
+        // the transfer machinery runs.
+        match header.action {
+            KittyAction::Query => {
+                let image_id = header
+                    .id
+                    .ok_or(DecodeError::Malformed("kitty query without an image id"))?;
+                // A query asks "would you be able to load this?", so the payload is
+                // decoded and thrown away: the answer reports whether it loads,
+                // never whether an image with that id is already stored (S5.1).
+                // Every client that wants to know if this terminal speaks kitty
+                // sends exactly this probe, and answering it wrongly is
+                // indistinguishable from not supporting the protocol at all.
+                let loaded = decode_kitty_data(&header, data, limits).is_ok();
+                return Ok(Some(Decoded::Query {
+                    image_id,
+                    quiet: header.quiet,
+                    loaded,
+                }));
+            }
+            KittyAction::Delete => {
+                return Ok(Some(Decoded::Delete(header.delete_selector()?)));
+            }
+            KittyAction::Transfer | KittyAction::Placement => {}
+        }
+
+        // `a=p` draws an image that already arrived: it names the id and the
+        // geometry and carries no pixels, so the payload is never decoded (S3.2).
+        // Without an id it names nothing, and no state is created for it (S3.9).
+        if header.action == KittyAction::Placement {
+            let image_id = header.id.ok_or(DecodeError::Malformed(
+                "kitty placement without an image id",
             ))?;
+            return Ok(Some(Decoded::Placement {
+                image_id,
+                hints: header.hints,
+            }));
+        }
+
+        if header.more == Some(true) {
+            // Only the first chunk of a transfer carries `i=`: every later chunk
+            // carries `m` and optionally `q` and nothing else, and the protocol makes
+            // the sender finish a transfer before any other graphics command. The id
+            // therefore comes from the transfer already in flight. Requiring it on
+            // every chunk refused every real transfer.
+            let id = match header.id {
+                Some(id) => id,
+                None => self.transfers.last().map(|transfer| transfer.id).ok_or(
+                    DecodeError::Malformed("kitty chunked transfer without an image id"),
+                )?,
+            };
             if data.is_empty() {
                 return Err(DecodeError::Empty);
             }
@@ -289,18 +501,35 @@ impl ImageDecoder {
         // holds, or is a complete single-chunk image. Kitty lets the sender spell
         // `m=0` out even when there is only one chunk, so an explicit last-chunk
         // flag without state is just an image, not a mistake.
-        if let Some(id) = header.id
-            && let Some(index) = self.position(id)
-        {
+        //
+        // A terminator that names no image belongs to the transfer in flight: that is
+        // how a sender spells it (`_Gq=2,m=0`). A message with **no** `m` at all is a
+        // whole image of its own and is never spliced into a stray transfer.
+        let closing = match header.id {
+            Some(id) => self.position(id),
+            None if header.more == Some(false) => {
+                (!self.transfers.is_empty()).then(|| self.transfers.len() - 1)
+            }
+            None => None,
+        };
+        if let Some(index) = closing {
             let mut transfer = self.transfers.remove(index);
             if transfer.data.len() + data.len() > limits.max_input_bytes {
                 return Err(too_large(limits));
             }
             transfer.data.extend_from_slice(data);
-            return finish_transfer(&transfer, limits).map(Some);
+            let mut image = finish_transfer(&transfer, limits)?;
+            image.image_id = Some(transfer.id);
+            image.display = transfer.display;
+            image.hints = transfer.hints;
+            return Ok(Some(Decoded::Image(image)));
         }
 
-        decode_kitty_data(&header, data, limits).map(Some)
+        let mut image = decode_kitty_data(&header, data, limits)?;
+        image.image_id = header.id;
+        image.display = header.display;
+        image.hints = header.hints;
+        Ok(Some(Decoded::Image(image)))
     }
 
     /// Appends one `m=1` chunk, keeping the in-flight bounds (S1.3).
@@ -334,6 +563,8 @@ impl ImageDecoder {
                 width: header.width,
                 height: header.height,
                 data: data.to_vec(),
+                display: header.display,
+                hints: header.hints,
             }),
         }
         Ok(())
@@ -385,11 +616,16 @@ fn finish_transfer(
     limits: &DecodeLimits,
 ) -> Result<DecodedImage, DecodeError> {
     let header = KittyHeader {
+        action: KittyAction::Transfer,
         format: transfer.format,
         width: transfer.width,
         height: transfer.height,
         id: Some(transfer.id),
         more: None,
+        quiet: 0,
+        delete: None,
+        display: transfer.display,
+        hints: transfer.hints,
     };
     decode_kitty_data(&header, &transfer.data, limits)
 }
@@ -518,11 +754,7 @@ fn decode_png(bytes: &[u8], limits: &DecodeLimits) -> Result<DecodedImage, Decod
     let source = &buffer[..frame.buffer_size()];
     let (color, depth) = reader.output_color_type();
     let rgba = png_to_rgba(source, pixels, color, depth)?;
-    Ok(DecodedImage {
-        width: frame.width,
-        height: frame.height,
-        rgba,
-    })
+    Ok(DecodedImage::plain(frame.width, frame.height, rgba))
 }
 
 /// Expands the decoder's output into tightly packed RGBA.
@@ -644,12 +876,20 @@ fn decode_kitty_data(
 /// the state [`ImageDecoder`] holds.
 fn parse_kitty_header(header: &[u8]) -> Result<KittyHeader, DecodeError> {
     let mut parsed = KittyHeader {
+        action: KittyAction::Transfer,
         format: 32,
         width: None,
         height: None,
         id: None,
         more: None,
+        quiet: 0,
+        delete: None,
+        display: true,
+        hints: PlacementHints::default(),
     };
+    // `d=` is parsed wherever it appears, because a header may put its fields in
+    // any order, and validated once the whole header is known.
+    let mut saw_selector = false;
     for field in header.split(|&byte| byte == b',') {
         if field.is_empty() {
             continue;
@@ -668,23 +908,149 @@ fn parse_kitty_header(header: &[u8]) -> Result<KittyHeader, DecodeError> {
             b"f" => parsed.format = parse_kitty_number(value, "kitty format")?,
             b"s" => parsed.width = Some(parse_kitty_dimension(value)?),
             b"v" => parsed.height = Some(parse_kitty_dimension(value)?),
-            // `a=T`/`a=t` transfer the image; every other action (query, put,
-            // delete) is a no-image message this slice does not implement.
-            b"a" if value == b"T" || value == b"t" => {}
+            // `a=T` transfers and draws, `a=t` only transfers (S9.1), `a=p` places
+            // one that already arrived, `a=q` asks about one and `a=d` deletes some;
+            // every other action (animation, frame control) is a message this slice
+            // does not implement (S5.4, S6.1).
+            b"a" if value == b"T" => {}
+            b"a" if value == b"t" => parsed.display = false,
+            b"a" if value == b"p" => parsed.action = KittyAction::Placement,
+            b"a" if value == b"q" => parsed.action = KittyAction::Query,
+            b"a" if value == b"d" => parsed.action = KittyAction::Delete,
             b"a" => return Err(DecodeError::Unsupported),
-            // Display hints (`c`, `r`, `x`, `y`, `X`, `Y`, `z`, `p`, `q`, `C`) and
-            // the placement id (`I`) affect placement or are no-ops for a pure
-            // decoder.
-            _ => {}
+            // `d=` selects what an `a=d` deletes (S5.7). Only `a` (everything) and
+            // `i` (the image `i=` names) are implemented, in either case: kitty writes
+            // the same two selectors in lowercase and uppercase, and this terminal
+            // always frees the data, so the case only names the targets (S9.6).
+            // Selecting by placement, cell, offset or layer needs a matching rule this
+            // slice does not define, so those values are refused.
+            b"d" => match value {
+                b"a" | b"A" => {
+                    parsed.delete = Some(DeleteField::All);
+                    saw_selector = true;
+                }
+                b"i" | b"I" => {
+                    parsed.delete = Some(DeleteField::Image);
+                    saw_selector = true;
+                }
+                _ => return Err(DecodeError::Unsupported),
+            },
+            // Only the direct transport is read. `t=f` (a file), `t=t` (a temporary
+            // file) and `t=s` (shared memory) would make the image path open
+            // something, which it never does (S5.4, `docs/SECURITY.md`).
+            b"t" if value == b"d" => {}
+            b"t" => return Err(DecodeError::Unsupported),
+            // A Unicode placeholder is a run of grid cells, not an anchored image
+            // (S6.2), so it is refused rather than drawn at the cursor.
+            b"U" => match value {
+                b"0" => {}
+                b"1" => return Err(DecodeError::Unsupported),
+                _ => return Err(DecodeError::Malformed("kitty U")),
+            },
+            // Placement fields (S4). `c=0` and `r=0` mean "automatic", so they are
+            // kept as `None` rather than as a zero-cell box.
+            b"c" => parsed.hints.columns = parse_kitty_optional(value, "kitty c")?,
+            b"r" => parsed.hints.rows = parse_kitty_optional(value, "kitty r")?,
+            // Source rectangle of the placement (S9.5): which pixels of the image to
+            // draw, in image coordinates. `w=0` and `h=0` mean "the rest of the
+            // image", like the automatic `c=`/`r=` of S4.1.
+            b"x" => parsed.hints.x = parse_kitty_number(value, "kitty x")?,
+            b"y" => parsed.hints.y = parse_kitty_number(value, "kitty y")?,
+            b"w" => parsed.hints.width = parse_kitty_optional(value, "kitty w")?,
+            b"h" => parsed.hints.height = parse_kitty_optional(value, "kitty h")?,
+            // Capital `X=`/`Y=` are the pixel offset of the drawing inside its anchor
+            // cell (S9.5), a different thing from lowercase `x=`/`y=` above.
+            b"X" => parsed.hints.offset_x = parse_kitty_number(value, "kitty X")?,
+            b"Y" => parsed.hints.offset_y = parse_kitty_number(value, "kitty Y")?,
+            b"p" => parsed.hints.placement_id = parse_kitty_optional(value, "kitty p")?,
+            // `z` is the only signed field: a negative value puts the image under
+            // the text.
+            b"z" => parsed.hints.z = parse_kitty_signed(value, "kitty z")?,
+            // Animation and frame-source fields: validated so a bad value is caught
+            // here, then dropped, because no slice reads them yet (S6.1).
+            b"C" => parse_kitty_dropped(value, "kitty C")?,
+            b"I" => parse_kitty_dropped(value, "kitty I")?,
+            b"S" => parse_kitty_dropped(value, "kitty S")?,
+            b"O" => parse_kitty_dropped(value, "kitty O")?,
+            b"H" => parse_kitty_dropped(value, "kitty H")?,
+            b"V" => parse_kitty_dropped(value, "kitty V")?,
+            // `q` is the quiet level of a query: 0 answers, 1 answers errors
+            // only, 2 answers nothing.
+            b"q" => {
+                parsed.quiet = match value {
+                    b"0" => 0,
+                    b"1" => 1,
+                    b"2" => 2,
+                    _ => return Err(DecodeError::Malformed("kitty q")),
+                }
+            }
+            // Any other key is a field this decoder does not understand, and the
+            // sequence may well mean something else entirely.
+            _ => return Err(DecodeError::Unsupported),
         }
     }
+    // `d=` only means anything to `a=d`. A transfer or a placement that carries one
+    // is refused, which is what it was before `a=d` existed, so nothing that used to
+    // be refused is now drawn.
+    if saw_selector && parsed.action != KittyAction::Delete {
+        return Err(DecodeError::Unsupported);
+    }
     Ok(parsed)
+}
+
+impl KittyHeader {
+    /// Which images an `a=d` deletes (S5.7, S5.9).
+    ///
+    /// With no `d=`, the `i=` decides: a header that names an image deletes that
+    /// image and nothing else, which is the deliberate deviation from kitty — the
+    /// destructive "delete everything" stays behind the explicit `d=a`.
+    fn delete_selector(&self) -> Result<DeleteSelector, DecodeError> {
+        match (self.delete, self.id) {
+            (Some(DeleteField::All), _) => Ok(DeleteSelector::All),
+            (Some(DeleteField::Image), Some(id)) => Ok(DeleteSelector::Image(id)),
+            (Some(DeleteField::Image), None) => {
+                Err(DecodeError::Malformed("kitty delete without an image id"))
+            }
+            (None, Some(id)) => Ok(DeleteSelector::Image(id)),
+            (None, None) => Ok(DeleteSelector::All),
+        }
+    }
 }
 
 fn parse_kitty_number(value: &[u8], reason: &'static str) -> Result<u32, DecodeError> {
     parse_number(value)
         .map(|(value, _)| value)
         .map_err(|_| DecodeError::Malformed(reason))
+}
+
+/// Parses a field the decoder validates but does not keep.
+///
+/// The alternative — the catch-all this replaced — accepted any value for a key
+/// it knew, so `c=wide` produced an image placed at a size nobody asked for.
+fn parse_kitty_dropped(value: &[u8], reason: &'static str) -> Result<(), DecodeError> {
+    parse_kitty_number(value, reason).map(|_| ())
+}
+
+/// Parses a field where `0` means "automatic" rather than zero (`c=`, `r=`, `p=`).
+fn parse_kitty_optional(value: &[u8], reason: &'static str) -> Result<Option<u32>, DecodeError> {
+    match parse_kitty_number(value, reason)? {
+        0 => Ok(None),
+        number => Ok(Some(number)),
+    }
+}
+
+/// Parses a field that may carry a sign, which only `z=` does.
+fn parse_kitty_signed(value: &[u8], reason: &'static str) -> Result<i32, DecodeError> {
+    let (negative, digits) = match value.first() {
+        Some(b'-') => (true, &value[1..]),
+        Some(b'+') => (false, &value[1..]),
+        _ => (false, value),
+    };
+    let magnitude = parse_kitty_number(digits, reason)?;
+    let Ok(magnitude) = i32::try_from(magnitude) else {
+        return Err(DecodeError::Malformed(reason));
+    };
+    Ok(if negative { -magnitude } else { magnitude })
 }
 
 fn parse_kitty_dimension(value: &[u8]) -> Result<u32, DecodeError> {
@@ -715,11 +1081,7 @@ fn raw_to_rgba(
             }
         }
     }
-    Ok(DecodedImage {
-        width,
-        height,
-        rgba,
-    })
+    Ok(DecodedImage::plain(width, height, rgba))
 }
 
 // --- sixel -------------------------------------------------------------------
@@ -783,11 +1145,7 @@ fn decode_sixel(payload: &[u8], limits: &DecodeLimits) -> Result<DecodedImage, D
         let offset = (y as usize * stride + x as usize) * 4;
         rgba[offset..offset + 4].copy_from_slice(&color);
     })?;
-    Ok(DecodedImage {
-        width,
-        height,
-        rgba,
-    })
+    Ok(DecodedImage::plain(width, height, rgba))
 }
 
 /// Runs the sixel state machine, reporting every painted pixel to `paint`.
@@ -1093,6 +1451,23 @@ mod tests {
         ImageMessage {
             protocol,
             payload: payload.into(),
+            offset: 0,
+        }
+    }
+
+    /// The image a single-message decode produced, failing the test otherwise.
+    fn decoded_image(message: &ImageMessage, limits: &DecodeLimits) -> DecodedImage {
+        match decode(message, limits).expect("payload decodes") {
+            Some(Decoded::Image(image)) => image,
+            other => panic!("expected a decoded image, got {other:?}"),
+        }
+    }
+
+    /// The image a decoder call produced, for the callers that expect one.
+    fn expect_image(decoded: Decoded) -> DecodedImage {
+        match decoded {
+            Decoded::Image(image) => image,
+            other => panic!("expected an image, got {other:?}"),
         }
     }
 
@@ -1173,11 +1548,10 @@ mod tests {
             0, 0, 255, 255, // blue
             10, 20, 30, 40, // translucent
         ];
-        let image = decode(
+        let image = decoded_image(
             &iterm2_png(&png_bytes(2, 2, &rgba)),
             &DecodeLimits::default(),
-        )
-        .unwrap();
+        );
         assert_eq!((image.width, image.height), (2, 2));
         assert_eq!(image.rgba, rgba);
         assert_eq!(image.pixel(0, 0), Some([255, 0, 0, 255]));
@@ -1200,11 +1574,10 @@ mod tests {
     #[test]
     fn iterm2_inline_image_decodes_to_the_expected_pixels() {
         let rgba = [1, 2, 3, 255, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
-        let image = decode(
+        let image = decoded_image(
             &iterm2_png(&png_bytes(2, 2, &rgba)),
             &DecodeLimits::default(),
-        )
-        .unwrap();
+        );
         assert_eq!((image.width, image.height), (2, 2));
         assert_eq!(image.pixel(0, 0), Some([1, 2, 3, 255]));
         assert_eq!(image.pixel(1, 0), Some([4, 5, 6, 7]));
@@ -1215,11 +1588,10 @@ mod tests {
     #[test]
     fn kitty_single_chunk_png_decodes_to_the_expected_pixels() {
         let rgba = [9, 8, 7, 255, 6, 5, 4, 3, 2, 1, 0, 255, 100, 110, 120, 130];
-        let image = decode(
+        let image = decoded_image(
             &kitty_png(&png_bytes(2, 2, &rgba)),
             &DecodeLimits::default(),
-        )
-        .unwrap();
+        );
         assert_eq!((image.width, image.height), (2, 2));
         assert_eq!(image.pixel(0, 0), Some([9, 8, 7, 255]));
         assert_eq!(image.pixel(1, 1), Some([100, 110, 120, 130]));
@@ -1245,10 +1617,12 @@ mod tests {
             None,
             "an m=1 chunk is not an image yet"
         );
-        let image = decoder
-            .decode(&message(ImageProtocol::Kitty, last), &limits)
-            .unwrap()
-            .expect("the final chunk completes the transfer");
+        let image = expect_image(
+            decoder
+                .decode(&message(ImageProtocol::Kitty, last), &limits)
+                .unwrap()
+                .expect("the final chunk completes the transfer"),
+        );
         // `f=`, `s=` and `v=` came from the first chunk, which the last one does
         // not repeat.
         assert_eq!((image.width, image.height), (1, 2));
@@ -1260,11 +1634,10 @@ mod tests {
     fn kitty_raw_rgb_is_expanded_to_rgba() {
         let mut payload = b"f=24,s=2,v=1;".to_vec();
         payload.extend_from_slice(&b64_encode(&[1, 2, 3, 4, 5, 6]));
-        let image = decode(
+        let image = decoded_image(
             &message(ImageProtocol::Kitty, payload),
             &DecodeLimits::default(),
-        )
-        .unwrap();
+        );
         assert_eq!((image.width, image.height), (2, 1));
         assert_eq!(image.pixel(0, 0), Some([1, 2, 3, 255]));
         assert_eq!(image.pixel(1, 0), Some([4, 5, 6, 255]));
@@ -1274,11 +1647,10 @@ mod tests {
     fn kitty_raw_rgba_keeps_the_alpha_channel() {
         let mut payload = b"f=32,s=1,v=2;".to_vec();
         payload.extend_from_slice(&b64_encode(&[1, 2, 3, 4, 5, 6, 7, 8]));
-        let image = decode(
+        let image = decoded_image(
             &message(ImageProtocol::Kitty, payload),
             &DecodeLimits::default(),
-        )
-        .unwrap();
+        );
         assert_eq!((image.width, image.height), (1, 2));
         assert_eq!(image.pixel(0, 0), Some([1, 2, 3, 4]));
         assert_eq!(image.pixel(0, 1), Some([5, 6, 7, 8]));
@@ -1289,11 +1661,10 @@ mod tests {
         // Red across the first four columns, `$` back to column 0, blue over rows
         // 0 and 1, `-` to the next band and red again on columns 0 and 1.
         let payload = b"#0;2;100;0;0#0!4@$#1;2;0;0;100#1!4B-#0!2@".to_vec();
-        let image = decode(
+        let image = decoded_image(
             &message(ImageProtocol::Sixel, payload),
             &DecodeLimits::default(),
-        )
-        .unwrap();
+        );
         assert_eq!((image.width, image.height), (4, 7));
         assert_eq!(
             image.pixel(0, 0),
@@ -1334,6 +1705,10 @@ mod tests {
             &message(ImageProtocol::Sixel, definitions.to_vec()),
             &DecodeLimits::default(),
         )
+        .map(|decoded| match decoded {
+            Some(Decoded::Image(image)) => image,
+            other => panic!("expected a sixel image, got {other:?}"),
+        })
     }
 
     #[test]
@@ -1453,8 +1828,68 @@ mod tests {
     ) -> Vec<DecodedImage> {
         messages
             .iter()
-            .filter_map(|message| decoder.decode(message, limits).expect("chunk accepted"))
+            .filter_map(
+                |message| match decoder.decode(message, limits).expect("chunk accepted") {
+                    Some(Decoded::Image(image)) => Some(image),
+                    None => None,
+                    Some(other) => panic!("expected an image, got {other:?}"),
+                },
+            )
             .collect()
+    }
+
+    #[test]
+    fn a_chunk_stream_names_the_image_only_in_its_first_chunk() {
+        // S1.1 and how a real sender spells a chunked transfer: the first chunk
+        // carries the whole header, every later chunk carries `m` and optionally `q`
+        // and nothing else, and the last one says `m=0`. Requiring `i=` on every
+        // chunk — which the fixtures used to do — refused every transfer a client
+        // actually sends, so the image never arrived and nothing was drawn.
+        let rgba = [1, 2, 3, 255, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
+        let png = png_bytes(2, 2, &rgba);
+        let limits = DecodeLimits::default();
+        let whole = match decode(&kitty_png(&png), &limits).unwrap() {
+            Some(Decoded::Image(image)) => image,
+            other => panic!("expected an image, got {other:?}"),
+        };
+
+        let encoded = b64_encode(&png);
+        let (head, rest) = encoded.split_at(8);
+        let with_header = |header: &[u8], body: &[u8]| {
+            let mut payload = header.to_vec();
+            payload.extend_from_slice(body);
+            message(ImageProtocol::Kitty, payload)
+        };
+
+        let mut decoder = ImageDecoder::new();
+        assert_eq!(
+            decoder
+                .decode(&with_header(b"f=100,i=9,m=1;", head), &limits)
+                .unwrap(),
+            None,
+            "the first chunk only starts the transfer"
+        );
+        assert_eq!(
+            decoder
+                .decode(&with_header(b"q=2,m=1;", &rest[..6]), &limits)
+                .unwrap(),
+            None,
+            "a continuation chunk names no image"
+        );
+        let image = match decoder
+            .decode(&with_header(b"q=2,m=0;", &rest[6..]), &limits)
+            .unwrap()
+        {
+            Some(Decoded::Image(image)) => image,
+            other => panic!("expected the finished image, got {other:?}"),
+        };
+        assert_eq!(image.rgba, whole.rgba, "the chunks reassembled in order");
+        assert_eq!(
+            image.image_id,
+            Some(9),
+            "the id comes from the first chunk and reaches the image"
+        );
+        assert_eq!(decoder.pending_transfers(), 0, "the transfer is closed");
     }
 
     #[test]
@@ -1462,7 +1897,10 @@ mod tests {
         let rgba = [1, 2, 3, 255, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
         let png = png_bytes(2, 2, &rgba);
         let limits = DecodeLimits::default();
-        let whole = decode(&kitty_png(&png), &limits).unwrap();
+        // The same `i=` as the chunked messages below: the identity of the image is
+        // part of the result now (T3a), so comparing the pixels and the refusals
+        // means comparing two images that name the same id.
+        let whole = decoded_image(&kitty_png_with_header(b"f=100,i=1", &png), &limits);
 
         let mut decoder = ImageDecoder::new();
         let messages = chunked("f=100", 1, &b64_encode(&png), 2);
@@ -1484,7 +1922,7 @@ mod tests {
         let rgba = [3, 1, 4, 255, 1, 5, 9, 2, 6, 5, 3, 5, 9, 7, 9, 200];
         let png = png_bytes(2, 2, &rgba);
         let limits = DecodeLimits::default();
-        let whole = decode(&kitty_png(&png), &limits).unwrap();
+        let whole = decoded_image(&kitty_png_with_header(b"f=100,i=2", &png), &limits);
 
         let mut decoder = ImageDecoder::new();
         let messages = chunked("f=100", 2, &b64_encode(&png), 3);
@@ -1512,14 +1950,18 @@ mod tests {
         assert_eq!(decoder.decode(&chunks_b[0], &limits).unwrap(), None);
         assert_eq!(decoder.pending_transfers(), 2, "both ids are in flight");
 
-        let first = decoder
-            .decode(&chunks_a[1], &limits)
-            .unwrap()
-            .expect("A finished");
-        let second = decoder
-            .decode(&chunks_b[1], &limits)
-            .unwrap()
-            .expect("B finished");
+        let first = expect_image(
+            decoder
+                .decode(&chunks_a[1], &limits)
+                .unwrap()
+                .expect("A finished"),
+        );
+        let second = expect_image(
+            decoder
+                .decode(&chunks_b[1], &limits)
+                .unwrap()
+                .expect("B finished"),
+        );
         assert_eq!((first.width, first.height), (2, 2));
         assert_eq!(first.pixel(0, 0), Some([1, 2, 3, 255]));
         assert_eq!(first.pixel(1, 1), Some([12, 13, 14, 15]));
@@ -1555,10 +1997,12 @@ mod tests {
         let mut decoder = ImageDecoder::new();
         let raw = [1u8, 2, 3, 4, 5, 6, 7, 8];
         let message = kitty_chunk("f=32,s=2,v=1", Some(7), Some(false), &b64_encode(&raw));
-        let image = decoder
-            .decode(&message, &limits)
-            .unwrap()
-            .expect("an image, not a chunk");
+        let image = expect_image(
+            decoder
+                .decode(&message, &limits)
+                .unwrap()
+                .expect("an image, not a chunk"),
+        );
         assert_eq!((image.width, image.height), (2, 1));
         assert_eq!(decoder.pending_transfers(), 0);
     }
@@ -1611,10 +2055,12 @@ mod tests {
         assert_eq!(decoder.pending_transfers(), MAX_IN_FLIGHT_TRANSFERS);
         assert_eq!(decoder.dropped(), 0);
 
-        let image = decoder
-            .decode(&chunks[0][1], &limits)
-            .unwrap()
-            .expect("the continued transfer finishes");
+        let image = expect_image(
+            decoder
+                .decode(&chunks[0][1], &limits)
+                .unwrap()
+                .expect("the continued transfer finishes"),
+        );
         assert_eq!((image.width, image.height), (2, 1));
         assert_eq!(decoder.dropped(), 0, "no sibling transfer was evicted");
         assert_eq!(decoder.pending_transfers(), 3);
@@ -1656,10 +2102,12 @@ mod tests {
         );
         for (offset, final_chunk) in finals[1..].iter().enumerate() {
             let id = offset as u8 + 2;
-            let image = decoder
-                .decode(final_chunk, &limits)
-                .unwrap()
-                .unwrap_or_else(|| panic!("id {id} must still finish"));
+            let image = expect_image(
+                decoder
+                    .decode(final_chunk, &limits)
+                    .unwrap()
+                    .unwrap_or_else(|| panic!("id {id} must still finish")),
+            );
             assert_eq!((image.width, image.height), (2, 1));
             assert_eq!(image.pixel(0, 0), Some([id, 2, 3, 4]));
             assert_eq!(image.pixel(1, 0), Some([5, 6, 7, 8]));
@@ -1718,10 +2166,12 @@ mod tests {
             decoder.decode(&body(1, false, b"AAAA"), &limits),
             Err(DecodeError::Malformed(_))
         ));
-        let image = decoder
-            .decode(&body(2, false, &encoded[100..]), &limits)
-            .unwrap()
-            .expect("id 2 finished");
+        let image = expect_image(
+            decoder
+                .decode(&body(2, false, &encoded[100..]), &limits)
+                .unwrap()
+                .expect("id 2 finished"),
+        );
         assert_eq!((image.width, image.height), (5, 5));
         assert_eq!(image.pixel(0, 0), Some([0, 1, 2, 3]));
         assert_eq!(image.pixel(4, 4), Some([96, 97, 98, 99]));
@@ -1740,10 +2190,12 @@ mod tests {
         assert_eq!(decoder.decode(&stray[0], &limits).unwrap(), None);
         assert!(decoder.pending_bytes() > 0);
 
-        let image = decoder
-            .decode(&kitty_png(&png), &limits)
-            .unwrap()
-            .expect("a single-chunk image");
+        let image = expect_image(
+            decoder
+                .decode(&kitty_png(&png), &limits)
+                .unwrap()
+                .expect("a single-chunk image"),
+        );
         assert_eq!(image.pixel(0, 0), Some([7, 8, 9, 255]));
         assert_eq!(image.pixel(1, 1), Some([9, 10, 11, 12]));
         assert_eq!(
@@ -1752,5 +2204,336 @@ mod tests {
             "the stray chunk is still in flight, untouched"
         );
         assert!(decoder.pending_bytes() > 0);
+    }
+
+    /// A single-chunk kitty transfer whose header is `header` instead of the bare
+    /// `f=100`, so a test can add fields and prove what they do.
+    fn kitty_png_with_header(header: &[u8], png: &[u8]) -> ImageMessage {
+        let mut payload = header.to_vec();
+        payload.push(b';');
+        payload.extend_from_slice(&b64_encode(png));
+        message(ImageProtocol::Kitty, payload)
+    }
+
+    #[test]
+    fn kitty_unknown_header_key_is_refused() {
+        // S2.1: a key outside the allowlist used to be swallowed by a catch-all, so
+        // a sequence nobody understands was drawn as if it were a plain transfer.
+        let png = png_bytes(1, 1, &[1, 2, 3, 4]);
+        assert_eq!(
+            decode(
+                &kitty_png_with_header(b"f=100,zzz=1", &png),
+                &DecodeLimits::default()
+            ),
+            Err(DecodeError::Unsupported)
+        );
+    }
+
+    #[test]
+    fn a_kitty_placement_without_an_image_id_is_malformed() {
+        // S3.9: `a=p` names an image it does not carry, so `i=` is mandatory and a
+        // payload without it says which field is missing instead of `Unsupported`.
+        assert_eq!(
+            decode(
+                &message(ImageProtocol::Kitty, b"a=p;".to_vec()),
+                &DecodeLimits::default()
+            ),
+            Err(DecodeError::Malformed(
+                "kitty placement without an image id"
+            ))
+        );
+    }
+
+    #[test]
+    fn a_kitty_placement_returns_the_image_id_and_hints_without_pixels() {
+        // S3.8: `a=p` is neither an error nor an image. It names the id and the
+        // geometry, so the caller adds a placement without decoding any data.
+        assert_eq!(
+            decode(
+                &message(
+                    ImageProtocol::Kitty,
+                    b"a=p,i=7,c=2,r=1,x=3,y=4,z=5,p=6".to_vec()
+                ),
+                &DecodeLimits::default()
+            ),
+            Ok(Some(Decoded::Placement {
+                image_id: 7,
+                hints: PlacementHints {
+                    columns: Some(2),
+                    rows: Some(1),
+                    x: 3,
+                    y: 4,
+                    width: None,
+                    height: None,
+                    offset_x: 0,
+                    offset_y: 0,
+                    z: 5,
+                    placement_id: Some(6),
+                },
+            }))
+        );
+    }
+
+    #[test]
+    fn kitty_placement_hints_reach_the_decoded_image() {
+        // T3a: the hints stop dying in the parser. `c=0` and `r=0` mean "automatic"
+        // in the protocol, so they arrive as `None`, not as a zero-cell box.
+        let png = png_bytes(1, 1, &[1, 2, 3, 4]);
+        let image = decoded_image(
+            &kitty_png_with_header(b"f=100,i=9,p=4,c=3,r=0,x=1,y=2,z=-2", &png),
+            &DecodeLimits::default(),
+        );
+        assert_eq!(image.image_id, Some(9));
+        assert_eq!(image.hints.columns, Some(3));
+        assert_eq!(image.hints.rows, None, "r=0 means automatic");
+        assert_eq!((image.hints.x, image.hints.y), (1, 2));
+        assert_eq!(image.hints.z, -2);
+        assert_eq!(image.hints.placement_id, Some(4));
+    }
+
+    #[test]
+    fn a_transfer_decodes_whether_it_draws() {
+        // S9.1: `a=T` transmits and draws, `a=t` only transmits. The distinction has
+        // to survive the decoder, because the caller is what draws.
+        let png = png_bytes(1, 1, &[1, 2, 3, 4]);
+        for (header, display) in [
+            (&b"f=100,a=T"[..], true),
+            (&b"f=100,a=t"[..], false),
+            (&b"f=100"[..], true),
+        ] {
+            let image = decoded_image(
+                &kitty_png_with_header(header, &png),
+                &DecodeLimits::default(),
+            );
+            assert_eq!(image.display, display, "{header:?}");
+        }
+
+        // A chunked transfer carries the action on its first chunk, like its other
+        // header fields.
+        let body = b64_encode(&png);
+        let (head, tail) = body.split_at(body.len() / 2);
+        let first = message(
+            ImageProtocol::Kitty,
+            [b"a=t,f=100,i=7,m=1;".as_slice(), head].concat(),
+        );
+        let mut decoder = ImageDecoder::new();
+        assert_eq!(decoder.decode(&first, &DecodeLimits::default()), Ok(None));
+        let rest = message(
+            ImageProtocol::Kitty,
+            [b"i=7,m=0;".as_slice(), tail].concat(),
+        );
+        let Some(Decoded::Image(image)) = decoder
+            .decode(&rest, &DecodeLimits::default())
+            .expect("the transfer completes")
+        else {
+            panic!("the final chunk produces an image");
+        };
+        assert!(!image.display, "the first chunk decided it");
+    }
+
+    #[test]
+    fn kitty_source_rectangle_and_cell_offset_reach_the_image() {
+        // S9.5: `x=`, `y=`, `w=` and `h=` are the source rectangle and `X=`/`Y=` the
+        // offset inside the cell. They used to be either dropped or swapped.
+        let png = png_bytes(1, 1, &[1, 2, 3, 4]);
+        let image = decoded_image(
+            &kitty_png_with_header(b"f=100,i=9,x=3,y=4,w=5,h=6,X=7,Y=8", &png),
+            &DecodeLimits::default(),
+        );
+        assert_eq!((image.hints.x, image.hints.y), (3, 4));
+        assert_eq!((image.hints.width, image.hints.height), (Some(5), Some(6)));
+        assert_eq!((image.hints.offset_x, image.hints.offset_y), (7, 8));
+    }
+
+    #[test]
+    fn a_protocol_without_placement_hints_carries_none() {
+        // The iTerm2 decoder knows nothing about kitty's fields; it must not invent
+        // them, and an image with no `i=` has no identity to reuse.
+        let rgba = [1, 2, 3, 255, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
+        let image = decoded_image(
+            &iterm2_png(&png_bytes(2, 2, &rgba)),
+            &DecodeLimits::default(),
+        );
+        assert_eq!(image.image_id, None);
+        assert_eq!(image.hints, PlacementHints::default());
+    }
+
+    #[test]
+    fn kitty_placement_hints_are_accepted_and_change_nothing() {
+        // S2.2: the fields the protocol lets a sender add to a plain transfer are
+        // parsed and then ignored until there is a placement model (S3, S4).
+        let rgba = [1, 2, 3, 255, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
+        let png = png_bytes(2, 2, &rgba);
+        let plain = decoded_image(&kitty_png(&png), &DecodeLimits::default());
+        let hinted = decoded_image(
+            &kitty_png_with_header(
+                b"f=100,i=5,p=7,c=3,r=2,x=1,y=2,X=0,Y=1,z=-1,q=1,C=1,U=0",
+                &png,
+            ),
+            &DecodeLimits::default(),
+        );
+        assert_eq!((hinted.width, hinted.height), (plain.width, plain.height));
+        assert_eq!(hinted.pixel(0, 0), Some([1, 2, 3, 255]));
+        assert_eq!(hinted.pixel(1, 1), plain.pixel(1, 1));
+    }
+
+    #[test]
+    fn kitty_known_key_with_a_bad_value_is_malformed_with_its_own_reason() {
+        // S2.3: a known key that does not parse is a malformed payload, not an
+        // unsupported feature, and the reason names the key that failed.
+        let png = png_bytes(1, 1, &[1, 2, 3, 4]);
+        for (header, reason) in [
+            (&b"f=100,c=wide"[..], "kitty c"),
+            (&b"f=100,r="[..], "kitty r"),
+            (&b"f=100,z=near"[..], "kitty z"),
+            (&b"f=100,q=9"[..], "kitty q"),
+        ] {
+            assert_eq!(
+                decode(
+                    &kitty_png_with_header(header, &png),
+                    &DecodeLimits::default()
+                ),
+                Err(DecodeError::Malformed(reason)),
+                "{header:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_query_returns_the_image_id_and_the_quiet_level() {
+        // S5.1: `a=q` asks the terminal for the state of one image and carries no
+        // pixels, so it is neither an image nor a placement. `q=` is the quiet level
+        // the caller answers with, and an absent one is level 0 (always answer).
+        assert_eq!(
+            decode(
+                &message(ImageProtocol::Kitty, b"a=q,i=5".to_vec()),
+                &DecodeLimits::default()
+            ),
+            Ok(Some(Decoded::Query {
+                image_id: 5,
+                quiet: 0,
+                loaded: false
+            }))
+        );
+        for (header, quiet) in [
+            (&b"a=q,i=5,q=1"[..], 1u8),
+            (&b"a=q,q=2,i=5"[..], 2),
+            (&b"a=q,i=5,q=0"[..], 0),
+        ] {
+            assert_eq!(
+                decode(
+                    &message(ImageProtocol::Kitty, header.to_vec()),
+                    &DecodeLimits::default()
+                ),
+                Ok(Some(Decoded::Query {
+                    image_id: 5,
+                    quiet,
+                    loaded: false
+                })),
+                "{header:?}"
+            );
+        }
+        // A query names the image it asks about, so without `i=` there is nothing to
+        // answer and the payload says which field is missing.
+        assert_eq!(
+            decode(
+                &message(ImageProtocol::Kitty, b"a=q,q=1".to_vec()),
+                &DecodeLimits::default()
+            ),
+            Err(DecodeError::Malformed("kitty query without an image id"))
+        );
+        // The `q=` of a query is the one already whitelisted: 0, 1 or 2.
+        assert_eq!(
+            decode(
+                &message(ImageProtocol::Kitty, b"a=q,i=5,q=3".to_vec()),
+                &DecodeLimits::default()
+            ),
+            Err(DecodeError::Malformed("kitty q"))
+        );
+    }
+
+    #[test]
+    fn a_delete_without_a_selector_deletes_the_named_image_only() {
+        // S5.9: this is a deliberate deviation from kitty, whose bare `a=d` deletes
+        // everything. Here the destructive case has to be spelled out, so `a=d,i=5`
+        // deletes image 5 and only an explicit `d=a` deletes the whole registry.
+        for (header, selector) in [
+            (&b"a=d,i=5"[..], DeleteSelector::Image(5)),
+            (&b"a=d,i=5,d=i"[..], DeleteSelector::Image(5)),
+            (&b"a=d,i=5,d=I"[..], DeleteSelector::Image(5)),
+            (&b"a=d,d=a"[..], DeleteSelector::All),
+            (&b"a=d,d=A"[..], DeleteSelector::All),
+            (&b"a=d,i=5,d=a"[..], DeleteSelector::All),
+            (&b"a=d"[..], DeleteSelector::All),
+        ] {
+            assert_eq!(
+                decode(
+                    &message(ImageProtocol::Kitty, header.to_vec()),
+                    &DecodeLimits::default()
+                ),
+                Ok(Some(Decoded::Delete(selector))),
+                "{header:?}"
+            );
+        }
+        // `d=i` selects by id, so the id it selects by is mandatory.
+        assert_eq!(
+            decode(
+                &message(ImageProtocol::Kitty, b"a=d,d=i".to_vec()),
+                &DecodeLimits::default()
+            ),
+            Err(DecodeError::Malformed("kitty delete without an image id"))
+        );
+    }
+
+    #[test]
+    fn a_delete_with_an_unsupported_selector_is_refused() {
+        // S5.7: selecting by placement, cell, offset or layer needs a matching rule
+        // this slice does not define, so those selectors are refused instead of
+        // deleting something nobody asked for. `d=` belongs to `a=d`, so anywhere else
+        // it is refused exactly as it was before this slice.
+        for header in [
+            &b"a=d,d=p"[..],
+            &b"a=d,d=c"[..],
+            &b"a=d,d=x"[..],
+            &b"a=d,d=y"[..],
+            &b"a=d,d=z"[..],
+            &b"a=d,d=w"[..],
+        ] {
+            assert_eq!(
+                decode(
+                    &message(ImageProtocol::Kitty, header.to_vec()),
+                    &DecodeLimits::default()
+                ),
+                Err(DecodeError::Unsupported),
+                "{header:?}"
+            );
+        }
+        let png = png_bytes(1, 1, &[1, 2, 3, 4]);
+        assert_eq!(
+            decode(
+                &kitty_png_with_header(b"f=100,d=a", &png),
+                &DecodeLimits::default()
+            ),
+            Err(DecodeError::Unsupported),
+            "a transfer carries no delete selector"
+        );
+    }
+
+    #[test]
+    fn kitty_transport_and_unicode_placeholder_are_refused() {
+        // S2.1 and S6.2: only the direct transport is read, and a Unicode
+        // placeholder is not an anchored image. Both were silently swallowed and
+        // the payload decoded as if it were a direct transfer.
+        let png = png_bytes(1, 1, &[1, 2, 3, 4]);
+        for header in [&b"f=100,t=f"[..], &b"f=100,t=s"[..], &b"f=100,U=1"[..]] {
+            assert_eq!(
+                decode(
+                    &kitty_png_with_header(header, &png),
+                    &DecodeLimits::default()
+                ),
+                Err(DecodeError::Unsupported),
+                "{header:?}"
+            );
+        }
     }
 }

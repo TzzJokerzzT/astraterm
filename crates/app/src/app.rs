@@ -628,6 +628,11 @@ impl Application {
     /// without being decoded. A refused payload is a dropped image, never a panic.
     fn intake_images(&mut self) {
         let enabled = self.config.config().terminal.images;
+        // Answers to kitty queries are collected here and written after the loop, for
+        // the same reason `pump` collects the PTY replies it finds: the writer is the
+        // session manager's, which is the one component that already writes into a
+        // child's process. Nothing else may open that path (S5.6).
+        let mut replies: Vec<(SessionId, Vec<u8>)> = Vec::new();
         for session in self.sessions.iter_mut() {
             let pane = session.pane;
             let id = session.id;
@@ -650,7 +655,31 @@ impl Application {
                 .images
                 .entry(id)
                 .or_insert_with(|| SessionImages::new(id, top_line));
+            let refused_before = images.dropped_replies();
             images.intake(&mut session.engine, metrics, enabled);
+            // A program that asks more often than the queue accepts is answered only
+            // the first few times; the rest are counted instead of queueing without
+            // limit, and reported here rather than silently dropped (S5.6).
+            let refused = images.dropped_replies() - refused_before;
+            if refused > 0 {
+                tracing::debug!(
+                    session = ?id,
+                    refused,
+                    total = images.dropped_replies(),
+                    "kitty query answers exceeded the reply queue and were dropped"
+                );
+            }
+            // The queue is bounded by `intake` itself and every element is one whole
+            // APC sequence, so they go out one per write and in stream order (S5.5).
+            for reply in images.take_replies() {
+                replies.push((id, reply));
+            }
+        }
+        // `Session::write_urgent`, the same path `pump` uses for protocol replies: it
+        // queues one `Input::Data` per answer and waits a bounded time for room, so a
+        // full input queue costs a counted drop instead of a stalled event loop.
+        for (id, reply) in replies {
+            self.sessions.reply(id, &reply);
         }
         // A closed session must not keep its decoded pixels alive. Session ids are
         // never reused, so a stale entry can never become live again. The map is

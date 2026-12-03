@@ -116,10 +116,21 @@ impl ImageProtocol {
 /// terminator: what follows `G` for kitty, what follows `File=` for iTerm2, and
 /// the sixel data that follows `q`. It is raw and untrusted; the decoders are a
 /// later slice.
+///
+/// `offset` is the displacement of the sequence inside the passthrough the scanner
+/// has produced since it was created — text of earlier calls included, so the
+/// value says where the program drew in the stream and not where the read happened
+/// to start (S11.2). It is therefore the same however the stream is cut into
+/// chunks. The engine feeds the parser up to that point, samples the cursor there
+/// and only then consumes the sequence (S11.3). A sequence's own bytes are never
+/// copied to the passthrough, so the count of passthrough bytes produced before it
+/// is exactly its displacement.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ImageMessage {
     pub protocol: ImageProtocol,
     pub payload: Vec<u8>,
+    /// Bytes of `passthrough` produced by this scanner before the sequence.
+    pub offset: usize,
 }
 
 impl ImageMessage {
@@ -209,6 +220,12 @@ pub struct ImageScanner {
     esc_pending: bool,
     /// Discards accumulated during the current call.
     dropped: usize,
+    /// Bytes of `passthrough` this scanner has produced since it was created, which
+    /// is the base every [`ImageMessage::offset`] is measured against. Kept here so
+    /// the displacement is a property of the stream and not of the chunking: a
+    /// sequence that completes in the second call still reports the bytes the first
+    /// one flushed before it.
+    emitted: usize,
 }
 
 impl ImageScanner {
@@ -236,6 +253,7 @@ impl ImageScanner {
             };
         }
         out.dropped = self.dropped;
+        self.emitted += out.passthrough.len();
         out
     }
 
@@ -538,7 +556,13 @@ impl ImageScanner {
             self.dropped += 1;
             return;
         }
-        out.messages.push(ImageMessage { protocol, payload });
+        out.messages.push(ImageMessage {
+            protocol,
+            payload,
+            // Text already handed to the parser in earlier calls plus the text this
+            // call flushed before the sequence (S11.2).
+            offset: self.emitted + out.passthrough.len(),
+        });
     }
 }
 
@@ -601,12 +625,30 @@ fn next_delimiter(bytes: &[u8], bel_terminates: bool) -> usize {
 
 // --- Anchoring model ---------------------------------------------------------
 
+/// The part of an image a placement draws, in image pixels (S9.5).
+///
+/// Kitty spells it with lowercase `x`, `y`, `w` and `h`, which name a rectangle of
+/// the decoded picture and not an offset in the grid: that is what capital `X`/`Y`
+/// are for, and the two used to be swapped.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SourceRect {
+    /// First column of the image the placement shows.
+    pub x: u32,
+    /// First row of the image the placement shows.
+    pub y: u32,
+    /// `w=`: pixels of the image to show, `None` for the rest of the row.
+    pub width: Option<u32>,
+    /// `h=`: pixels of the image to show, `None` for the rest of the column.
+    pub height: Option<u32>,
+}
+
 /// Where a decoded image sits in the buffer.
 ///
 /// Pure data: the renderer slice turns `anchor_line` plus the column grid into
 /// texture coordinates. `anchor_line` is a buffer line, so it survives scrolling;
 /// `remove_before` and `retain_anchored` are how the store follows the grid life
-/// cycle.
+/// cycle. The bytes it costs belong to the image ([`StoredImage::bytes`]), never to
+/// the placement that draws it (S3.6).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ImagePlacement {
     pub protocol: ImageProtocol,
@@ -614,33 +656,113 @@ pub struct ImagePlacement {
     pub anchor_line: i32,
     /// Column of the anchor, in cells.
     pub column: u16,
-    /// Width of the image, in cells.
+    /// Width of the cell box the image is drawn in, in cells.
+    ///
+    /// Kitty's `c=` when the sender named one, otherwise the width the pixels imply
+    /// (`ceil(px / cell)`), which is the only case that existed before `c=` (S4.1).
+    /// When only `r=` was named, this follows the image's aspect ratio instead
+    /// (S9.4).
     pub cols: u16,
-    /// Height of the image, in cells.
+    /// Height of the cell box the image is drawn in, in cells.
+    ///
+    /// Kitty's `r=` when the sender named one, otherwise deduced from the image's
+    /// aspect ratio when only `c=` was named, or the height the pixels imply when the
+    /// sender named neither (S4.1, S9.4).
     pub rows: u16,
-    /// Bytes this image accounts for against the store budget.
-    pub bytes: usize,
+    /// Which part of the decoded image the placement shows, from kitty's lowercase
+    /// `x=`, `y=`, `w=` and `h=` (S9.5).
+    ///
+    /// The texture coordinates come from here and from nothing else; the cell box
+    /// only decides where the result lands.
+    pub source: SourceRect,
+    /// Pixel offset of the drawing inside the anchor cell, from kitty's capital `X=`
+    /// and `Y=`.
+    ///
+    /// It moves the drawn rectangle and never the source window, so it slides the
+    /// picture inside its cell instead of starting it further into the image (S9.5).
+    /// Zero for every placement that names neither.
+    pub origin: (u32, u32),
+    /// Whether the sender named a cell box with `c=`/`r=`.
+    ///
+    /// A named box is a scale target: the image is fitted into it and centred, which
+    /// is what the protocol asks for (S9.4). The automatic box is not: it is the size
+    /// the placement always had, and it stretches the image to whole cells exactly as
+    /// it did before `c=`/`r=` were read, which is the compatibility guarantee of
+    /// S9.7.
+    pub scaled: bool,
+    /// Layer of the placement, from kitty's `z=`.
+    ///
+    /// `0` (and the `z` no sender sent) is the layer under the text, which is where
+    /// every image was drawn before `z` existed; a positive value lifts the image
+    /// over the glyphs and a negative one keeps it under them, further back the more
+    /// negative it is (S4.5).
+    pub z: i32,
 }
 
-/// Anchored images with a byte budget and oldest-first eviction.
+/// One image registered with the store: its identity, the decoded bytes it
+/// accounts for, and every placement that draws it.
+///
+/// `bytes` is counted once per image (S3.7) and `placements` is in arrival order
+/// (S3.10). `placements` may be empty: an image a sender transmitted with `a=t` is
+/// registered but draws nowhere until an `a=p` places it, and it stays registered
+/// until a delete or the budget removes it (S9.1, S9.2).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StoredImage {
+    /// Registration order key: unique per registration and never reused.
+    ///
+    /// The caller that holds the pixels pairs them with the registry by this key, so
+    /// it survives an eviction that removed an entry in the middle rather than at the
+    /// front — which is what preferring unplaced images for eviction can do (S9.3).
+    pub serial: u64,
+    /// The kitty `i=` the image arrived under, or `None` when the protocol gave it
+    /// no identity (iTerm2 and sixel). It is the key a later `a=p` placement, an
+    /// `a=T` replacement or an `a=d` deletion names.
+    pub image_id: Option<u32>,
+    /// Decoded bytes this image accounts for against the store budget.
+    pub bytes: usize,
+    /// Every placement that draws it, oldest first. Empty for an image that was
+    /// registered without being drawn.
+    pub placements: Vec<ImagePlacement>,
+}
+
+/// Largest number of images one [`ImageStore`] registers at once.
+///
+/// The byte budget alone cannot bound the registry: the struct that holds a 1x1
+/// image costs far more than the four bytes of its pixels, so a program that sent
+/// tiny images could register millions of them inside a budget that claims to
+/// bound memory. A count is the only thing that binds the count (S3.5).
+///
+/// 256 images is far past what any real program places at once and still leaves
+/// the 64 MiB budget as the bound that bites first for normal-size images.
+pub const MAX_IMAGES: usize = 256;
+
+/// Registered images with a byte budget and oldest-first eviction.
 ///
 /// Decoded images are the largest untrusted allocation in the process (S5.2), so
-/// the store keeps a hard budget: the oldest placement is evicted until a new one
-/// fits. A placement larger than the whole budget never fits, so it is refused
-/// instead of flushing everything else.
+/// the store keeps a hard budget: images are evicted until a new one fits. An image
+/// larger than the whole budget never fits, so it is refused instead of flushing
+/// everything else. An image that draws nothing is evicted first (S9.3), because it
+/// is the one worth least to the person looking at the screen; when every image is
+/// drawn, the oldest goes first, as it always did.
 #[derive(Clone, Debug)]
 pub struct ImageStore {
-    placements: Vec<ImagePlacement>,
+    /// Registered images, oldest first. `placements` may be empty for an image that
+    /// was transmitted without being drawn (S9.2).
+    images: Vec<StoredImage>,
     bytes: usize,
     budget: usize,
+    /// Next registration key, handed out by [`ImageStore::insert`] and
+    /// [`ImageStore::store`] and never reused.
+    next_serial: u64,
 }
 
 impl ImageStore {
     pub fn new(budget: usize) -> Self {
         Self {
-            placements: Vec::new(),
+            images: Vec::new(),
             bytes: 0,
             budget,
+            next_serial: 0,
         }
     }
 
@@ -654,34 +776,139 @@ impl ImageStore {
         self.bytes
     }
 
+    /// Number of registered images, not of placements.
     pub fn len(&self) -> usize {
-        self.placements.len()
+        self.images.len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.placements.is_empty()
+        self.images.is_empty()
     }
 
-    /// Placements, oldest first.
-    pub fn placements(&self) -> &[ImagePlacement] {
-        &self.placements
+    /// Registered images, oldest first.
+    pub fn images(&self) -> &[StoredImage] {
+        &self.images
     }
 
-    /// Inserts a placement, evicting the oldest ones until it fits.
+    /// Registers an image with its first placement, making room for it.
     ///
-    /// Returns `false` when the placement alone exceeds the budget; the store is
-    /// then left untouched.
-    pub fn insert(&mut self, placement: ImagePlacement) -> bool {
-        if placement.bytes > self.budget {
+    /// `bytes` is the cost of the image, counted once however many placements it
+    /// ends up with (S3.7). Returns `false` when the image alone exceeds the
+    /// budget; the store is then left untouched.
+    pub fn insert(
+        &mut self,
+        image_id: Option<u32>,
+        bytes: usize,
+        placement: ImagePlacement,
+    ) -> bool {
+        if bytes > self.budget {
             return false;
         }
-        self.placements.push(placement);
-        self.bytes += placement.bytes;
-        while self.bytes > self.budget {
-            let evicted = self.placements.remove(0);
+        self.push(image_id, bytes, vec![placement]);
+        true
+    }
+
+    /// Registers an image without a placement, for a kitty `a=t` transfer (S9.1).
+    ///
+    /// The image draws nowhere yet: an `a=p` that names its `i=` adds the placement,
+    /// and until then it costs budget but no anchor. It is kept until a delete or the
+    /// budget removes it; the rules that follow the grid cannot lose it, because it
+    /// has no anchor to lose (S9.2). `bytes` is the cost of the image, counted once
+    /// however many placements it ends up with (S3.7).
+    ///
+    /// Returns `false` when the image alone exceeds the budget; the store is then
+    /// left untouched. An `image_id` the registry already holds is a data update and
+    /// keeps its placements, exactly like [`ImageStore::replace`].
+    pub fn store(&mut self, image_id: Option<u32>, bytes: usize) -> bool {
+        if let Some(id) = image_id
+            && self.position(id).is_some()
+        {
+            return self.replace(id, bytes);
+        }
+        if bytes > self.budget {
+            return false;
+        }
+        self.push(image_id, bytes, Vec::new());
+        true
+    }
+
+    /// Appends one registration and makes room for it.
+    fn push(&mut self, image_id: Option<u32>, bytes: usize, placements: Vec<ImagePlacement>) {
+        let serial = self.next_serial;
+        self.next_serial += 1;
+        self.images.push(StoredImage {
+            serial,
+            image_id,
+            bytes,
+            placements,
+        });
+        self.bytes += bytes;
+        self.evict();
+    }
+
+    /// Drops images until the registry is inside both bounds.
+    ///
+    /// S9.3: an image that draws nothing is evicted before any image that does. It is
+    /// the one the user cannot see, so it is worth less than the oldest picture on
+    /// screen; among equals the oldest goes first, which is the rule that existed
+    /// before unplaced images did.
+    fn evict(&mut self) {
+        while self.bytes > self.budget || self.images.len() > MAX_IMAGES {
+            let victim = self
+                .images
+                .iter()
+                .position(|image| image.placements.is_empty())
+                .unwrap_or(0);
+            let evicted = self.images.remove(victim);
             self.bytes -= evicted.bytes;
         }
+    }
+
+    /// Changes the bytes of the image `image_id` names, for an `a=T` that
+    /// retransmits it (S3.3).
+    ///
+    /// The placements do not move. When the new size makes the total exceed the
+    /// budget, images are evicted exactly as on [`ImageStore::insert`].
+    /// Returns `false` when no image carries that id, or when the bytes alone
+    /// exceed the budget; the store is then left untouched.
+    pub fn replace(&mut self, image_id: u32, bytes: usize) -> bool {
+        if bytes > self.budget {
+            return false;
+        }
+        let Some(index) = self.position(image_id) else {
+            return false;
+        };
+        let previous = self.images[index].bytes;
+        self.images[index].bytes = bytes;
+        self.bytes = self.bytes - previous + bytes;
+        self.evict();
         true
+    }
+
+    /// Adds a placement to the image `image_id` names, for `a=p` (S3.2).
+    ///
+    /// The bytes are already counted for the image, so another placement costs no
+    /// budget (S3.7). Returns `false` when the registry holds no such image;
+    /// nothing changes then (S3.4).
+    pub fn place(&mut self, image_id: u32, placement: ImagePlacement) -> bool {
+        let Some(index) = self.position(image_id) else {
+            return false;
+        };
+        self.images[index].placements.push(placement);
+        true
+    }
+
+    /// Drops the image `image_id` names and returns how many placements went with
+    /// it, or `0` when it was not registered.
+    ///
+    /// Its bytes are released with it. Kitty's `a=d` is the only caller (S5.2).
+    pub fn remove_image(&mut self, image_id: u32) -> usize {
+        let Some(index) = self.position(image_id) else {
+            return 0;
+        };
+        let removed = self.images.remove(index);
+        self.bytes -= removed.bytes;
+        removed.placements.len()
     }
 
     /// Drops every placement anchored above `line`, which is what scrollback
@@ -690,26 +917,54 @@ impl ImageStore {
         self.retain_anchored(|placement| placement.anchor_line >= line);
     }
 
-    /// Drops every placement. Used when the application enters the alternate
-    /// screen, where buffer lines are not the ones the images were anchored to.
+    /// Moves every placement of every image by `delta` lines.
+    ///
+    /// New scrollback above the screen renumbers every buffer line by the same
+    /// amount, so the anchors move together; images, pixels and the budget are
+    /// untouched.
+    pub fn shift_anchors(&mut self, delta: i32) {
+        for image in &mut self.images {
+            for placement in &mut image.placements {
+                placement.anchor_line += delta;
+            }
+        }
+    }
+
+    /// Drops every image, drawn or not.
+    ///
+    /// Kitty's `a=d,d=a` deletes the whole registry with it (S5.8), and so does
+    /// turning images off for the session. The alternate screen does **not** use it:
+    /// that rule loses anchors, and an image with no anchor survives it (S9.2).
     pub fn clear(&mut self) {
-        self.placements.clear();
+        self.images.clear();
         self.bytes = 0;
     }
 
     /// Keeps only the placements the predicate accepts, recomputing the byte
-    /// total. Resizing uses this to drop the anchors whose buffer line the reflow
+    /// total. An image left with no placement is dropped with it, because it lost the
+    /// anchor that made it worth keeping (S3.6). An image that already had none is
+    /// kept: it has no anchor to lose, and only a delete or the budget may remove it
+    /// (S9.2). Resizing uses this to drop the anchors whose buffer line the reflow
     /// removed.
     pub fn retain_anchored<F>(&mut self, mut keep: F)
     where
         F: FnMut(&ImagePlacement) -> bool,
     {
-        self.placements.retain(|placement| keep(placement));
-        self.bytes = self
-            .placements
+        self.images.retain_mut(|image| {
+            if image.placements.is_empty() {
+                return true;
+            }
+            image.placements.retain(|placement| keep(placement));
+            !image.placements.is_empty()
+        });
+        self.bytes = self.images.iter().map(|image| image.bytes).sum();
+    }
+
+    /// Index of the image `image_id` names.
+    fn position(&self, image_id: u32) -> Option<usize> {
+        self.images
             .iter()
-            .map(|placement| placement.bytes)
-            .sum();
+            .position(|image| image.image_id == Some(image_id))
     }
 }
 
@@ -718,6 +973,195 @@ impl Default for ImageStore {
     /// still bounding the untrusted allocation.
     fn default() -> Self {
         Self::new(64 * 1024 * 1024)
+    }
+}
+
+#[cfg(test)]
+mod store_tests {
+    use super::{ImagePlacement, ImageProtocol, ImageStore, MAX_IMAGES, SourceRect};
+
+    fn placement(anchor_line: i32) -> ImagePlacement {
+        ImagePlacement {
+            protocol: ImageProtocol::Kitty,
+            anchor_line,
+            column: 0,
+            cols: 4,
+            rows: 2,
+            source: SourceRect::default(),
+            origin: (0, 0),
+            scaled: false,
+            z: 0,
+        }
+    }
+
+    #[test]
+    fn the_registry_keeps_at_most_the_maximum_number_of_images() {
+        // S3.5: the byte budget alone cannot bound the registry, because the struct
+        // that holds a 1x1 image costs far more than its four pixels. Without the
+        // count, a program could register millions of tiny images inside a budget
+        // that claims to bound memory, and the fault would land in the allocator
+        // rather than in the budget.
+        let mut store = ImageStore::new(usize::MAX);
+        for id in 0..(MAX_IMAGES as u32 + 1) {
+            assert!(store.insert(Some(id), 4, placement(id as i32)));
+        }
+        assert_eq!(store.len(), MAX_IMAGES, "the count bounds the registry");
+        assert_eq!(
+            store.images()[0].image_id,
+            Some(1),
+            "the oldest image went first, like any other eviction"
+        );
+
+        // A placement costs no registry slot: only images do (S3.7).
+        assert!(store.place(MAX_IMAGES as u32, placement(0)));
+        assert_eq!(store.len(), MAX_IMAGES);
+    }
+
+    #[test]
+    fn two_placements_of_one_image_cost_one_image_of_budget() {
+        // S3.7: the budget counts pixels once per image. Three placements of one
+        // 64-byte image cost 64 bytes, not 192, so they never evict each other.
+        let mut store = ImageStore::new(128);
+        assert!(store.insert(Some(7), 64, placement(1)));
+        assert!(store.place(7, placement(2)));
+        assert!(store.place(7, placement(3)));
+        assert_eq!(store.total_bytes(), 64);
+        assert_eq!(store.len(), 1, "one registered image");
+        assert_eq!(store.images()[0].placements.len(), 3);
+    }
+
+    #[test]
+    fn eviction_takes_the_oldest_image_and_all_its_placements() {
+        let mut store = ImageStore::new(100);
+        assert!(store.insert(Some(1), 40, placement(1)));
+        assert!(store.place(1, placement(2)));
+        assert!(store.insert(Some(2), 40, placement(3)));
+
+        // A third image overflows the budget: the oldest goes with both of its
+        // placements, and the byte total drops by its single image cost.
+        assert!(store.insert(Some(3), 40, placement(4)));
+        let ids: Vec<Option<u32>> = store.images().iter().map(|image| image.image_id).collect();
+        assert_eq!(ids, vec![Some(2), Some(3)]);
+        assert_eq!(store.total_bytes(), 80);
+    }
+
+    #[test]
+    fn an_image_that_cannot_fit_alone_is_refused_and_the_store_is_untouched() {
+        let mut store = ImageStore::new(10);
+        assert!(store.insert(None, 4, placement(1)));
+        assert!(!store.insert(None, 11, placement(2)));
+        assert_eq!(store.len(), 1);
+        assert_eq!(store.total_bytes(), 4);
+        assert_eq!(store.images()[0].placements, vec![placement(1)]);
+    }
+
+    #[test]
+    fn a_placement_for_an_unknown_image_changes_nothing() {
+        let mut store = ImageStore::new(10);
+        assert!(store.insert(Some(1), 4, placement(1)));
+        assert!(!store.place(2, placement(2)));
+        assert_eq!(store.len(), 1);
+        assert_eq!(store.total_bytes(), 4);
+        assert_eq!(store.images()[0].placements, vec![placement(1)]);
+    }
+
+    #[test]
+    fn replacing_the_bytes_evicts_from_the_front_when_the_total_grows() {
+        let mut store = ImageStore::new(20);
+        assert!(store.insert(Some(1), 4, placement(1)));
+        assert!(store.insert(Some(2), 8, placement(2)));
+        // 4 + 18 exceeds 20, so the oldest image makes room for the growth.
+        assert!(store.replace(2, 18));
+        assert_eq!(store.len(), 1);
+        assert_eq!(store.images()[0].image_id, Some(2));
+        assert_eq!(store.total_bytes(), 18);
+        assert!(!store.replace(3, 10), "nothing carries that id");
+        assert!(!store.replace(2, 21), "the image alone exceeds the budget");
+        assert_eq!(
+            store.total_bytes(),
+            18,
+            "a refused replacement changes nothing"
+        );
+    }
+
+    #[test]
+    fn remove_image_reports_its_placements_and_frees_its_bytes() {
+        let mut store = ImageStore::new(100);
+        assert!(store.insert(Some(1), 4, placement(1)));
+        assert!(store.place(1, placement(2)));
+        assert!(store.insert(Some(2), 8, placement(3)));
+
+        assert_eq!(store.remove_image(1), 2);
+        assert_eq!(store.len(), 1);
+        assert_eq!(store.total_bytes(), 8);
+        assert_eq!(store.remove_image(1), 0, "it is already gone");
+    }
+
+    #[test]
+    fn retain_anchored_drops_an_image_that_loses_every_placement() {
+        let mut store = ImageStore::new(100);
+        assert!(store.insert(Some(1), 4, placement(1)));
+        assert!(store.place(1, placement(5)));
+        assert!(store.insert(Some(2), 8, placement(2)));
+
+        store.retain_anchored(|placement| placement.anchor_line >= 2);
+        let ids: Vec<Option<u32>> = store.images().iter().map(|image| image.image_id).collect();
+        assert_eq!(
+            ids,
+            vec![Some(1), Some(2)],
+            "image 1 keeps its second placement"
+        );
+        assert_eq!(store.total_bytes(), 12, "bytes follow the surviving images");
+        assert_eq!(store.images()[0].placements, vec![placement(5)]);
+    }
+
+    #[test]
+    fn an_image_registered_without_a_placement_survives_the_grid_rules() {
+        // S9.2: an image `a=t` transmitted draws nowhere, so it has no anchor to
+        // lose and the rules that drop anchors must leave it registered.
+        let mut store = ImageStore::new(100);
+        assert!(store.store(Some(1), 4));
+        assert_eq!(store.len(), 1);
+        assert!(store.images()[0].placements.is_empty());
+
+        store.remove_before(10);
+        store.retain_anchored(|_| false);
+        assert_eq!(store.len(), 1, "there is no anchor to lose");
+        assert_eq!(store.total_bytes(), 4);
+
+        // One that *has* a placement and loses it still goes with it.
+        assert!(store.store(Some(2), 4));
+        assert!(store.place(2, placement(1)));
+        store.retain_anchored(|_| false);
+        assert_eq!(store.len(), 1);
+        assert_eq!(store.images()[0].image_id, Some(1));
+    }
+
+    #[test]
+    fn an_image_without_placements_cannot_exceed_the_budget_alone() {
+        // The budget is checked before the registration exists, exactly as for an
+        // image that draws (S3.7).
+        let mut store = ImageStore::new(10);
+        assert!(!store.store(Some(1), 11));
+        assert!(store.is_empty());
+        assert_eq!(store.total_bytes(), 0);
+    }
+
+    #[test]
+    fn eviction_removes_images_that_draw_nothing_before_older_ones() {
+        // S9.3: what is not on screen is worth less than what is, so making room
+        // takes the unplaced image even though it is newer than an anchored one.
+        let mut store = ImageStore::new(8);
+        assert!(store.insert(Some(1), 4, placement(1)), "oldest, drawn");
+        assert!(store.store(Some(2), 4), "newer, draws nowhere");
+
+        assert!(store.insert(Some(3), 4, placement(3)));
+        let ids: Vec<Option<u32>> = store.images().iter().map(|image| image.image_id).collect();
+        assert_eq!(
+            ids,
+            vec![Some(1), Some(3)],
+            "the unplaced image made room; the older drawn one stayed"
+        );
     }
 }
 
@@ -884,5 +1328,63 @@ link\x1b]8;;\x1b\\\x1b]1337;SetMark\x07\x1b]52;c;YWJj\x07text";
             "the scanner must resync at the hold bound instead of swallowing what follows: the \
              byte past the budget is the first byte of text again, not part of the sequence"
         );
+    }
+}
+
+#[cfg(test)]
+mod displacement_tests {
+    use super::{ImageMessage, ImageScanner};
+
+    /// Every message the scanner reports for `stream` fed in pieces of `piece`
+    /// bytes; `piece` larger than the stream means a single call.
+    fn scan_in_pieces(stream: &[u8], piece: usize) -> Vec<ImageMessage> {
+        let mut scanner = ImageScanner::new();
+        let mut messages = Vec::new();
+        for chunk in stream.chunks(piece.max(1)) {
+            messages.extend(scanner.scan(chunk).messages);
+        }
+        messages
+    }
+
+    #[test]
+    fn the_displacement_is_the_same_however_the_stream_is_cut() {
+        // S11.2: the displacement is a property of the stream, not of the read that
+        // happened to complete the sequence. A per-call value would report 0 for a
+        // sequence split across chunks while the single-call scan reports the text
+        // flushed before it — the difference that made this test necessary.
+        let first_text = b"prompt$ \x1b[2;3Htext before ";
+        let middle = b"more text";
+        let trailer = b"tail";
+
+        let mut stream = Vec::new();
+        stream.extend_from_slice(first_text);
+        stream.extend_from_slice(b"\x1b_Ga=t,f=32,s=1,v=1,i=1;AAAA\x1b\\");
+        stream.extend_from_slice(middle);
+        stream.extend_from_slice(b"\x1b]1337;File=inline=1:aGk=\x07");
+        stream.extend_from_slice(trailer);
+
+        let whole = scan_in_pieces(&stream, stream.len());
+        assert_eq!(whole.len(), 2, "one kitty sequence and one iTerm2 sequence");
+        let kitty = b"a=t,f=32,s=1,v=1,i=1;AAAA".to_vec();
+        assert_eq!(whole[0].payload, kitty);
+        assert_eq!(
+            whole[0].offset,
+            first_text.len(),
+            "the displacement counts the text flushed before the sequence"
+        );
+        assert_eq!(whole[1].payload, b"inline=1:aGk=".to_vec());
+        assert_eq!(
+            whole[1].offset,
+            first_text.len() + middle.len(),
+            "and the sequence bytes themselves are never part of it"
+        );
+
+        for piece in 1..=stream.len() {
+            assert_eq!(
+                scan_in_pieces(&stream, piece),
+                whole,
+                "cutting the stream every {piece} bytes must not move the sequences"
+            );
+        }
     }
 }

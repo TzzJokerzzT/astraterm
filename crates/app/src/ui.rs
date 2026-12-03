@@ -22,8 +22,10 @@ use astraterm_renderer::paint::{self, ImageItem, ImagePixels, PaintOptions, Scen
 use astraterm_session::SessionManager;
 use astraterm_settings_ui::panel::{PanelStyle, SettingsPanel};
 use astraterm_terminal::TerminalEngine;
-use astraterm_terminal::image::{ImagePlacement, ImageStore};
-use astraterm_terminal::image_decode::{DecodeLimits, ImageDecoder};
+use astraterm_terminal::image::{ImagePlacement, ImageProtocol, ImageStore, SourceRect};
+use astraterm_terminal::image_decode::{
+    DecodeLimits, Decoded, DeleteSelector, ImageDecoder, PlacementHints,
+};
 use astraterm_terminal::snapshot::{CellSnapshot, RowSnapshot, Snapshot};
 use astraterm_workspace::tree::SplitId;
 use astraterm_workspace::{LayoutConfig, Pane, Tab, WindowState};
@@ -1462,7 +1464,9 @@ impl WindowUi {
     /// Queues the images anchored to one pane into the scene.
     ///
     /// The origin, padding and border match `paint::paint_pane`, so an image lands
-    /// on the cells it was anchored to instead of a pixel-shifted copy of them.
+    /// on the cells it was anchored to instead of a pixel-shifted copy of them. Each
+    /// image goes to the layer its `z` names, and each layer is queued in ascending
+    /// `z` so the renderer's two passes draw them back to front (S4.5, S4.6).
     fn compose_images(
         &self,
         scene: &mut Scene,
@@ -1486,10 +1490,21 @@ impl WindowUi {
             cols: snapshot.cols,
             display_offset: snapshot.display_offset,
         };
+        let mut layered: Vec<(i32, ImageItem)> = Vec::new();
         for (placement, id, pixels) in images.items() {
             if let Some(item) = image_item(placement, id, pixels, grid) {
-                scene.push_image(item);
+                layered.push((placement.z, item));
             }
+        }
+        // The lower layer first: the scene keeps one list with the upper layer at its
+        // end, so a later layer cannot split an earlier one in two (see
+        // [`Scene::above_start`]).
+        let (below, above) = split_image_layers(layered);
+        for item in below {
+            scene.push_image(item);
+        }
+        for item in above {
+            scene.push_image_above(item);
         }
     }
 
@@ -2107,6 +2122,84 @@ fn clamp_cells(value: f32) -> u16 {
     value.min(u16::MAX as f32) as u16
 }
 
+/// Cells a placement asked for with `c=`/`r=`, or the automatic count when it named
+/// none (S4.1).
+///
+/// `c=0` and `r=0` never reach here as `Some`: the decoder normalises them to the
+/// automatic size. A cell count of zero still cannot be drawn, so the box is at least
+/// one cell and at most what `u16` can name — the same clamp the automatic path uses.
+fn hint_cells(named: Option<u32>, automatic: u16) -> u16 {
+    match named {
+        Some(cells) => cells.clamp(1, u16::MAX as u32) as u16,
+        None => automatic,
+    }
+}
+
+/// Cell box of one placement, from kitty's `c=`/`r=` and the image's own pixels.
+///
+/// With both named, the box is exactly what the sender asked for. With one named,
+/// the other one follows the image's aspect ratio, so naming only the width never
+/// distorts the picture (S9.4). With neither, the box is the automatic one, which is
+/// the size every placement had before `c=`/`r=` were read (S9.7).
+fn placement_cells(hints: PlacementHints, pixels: (u32, u32), metrics: CellMetrics) -> (u16, u16) {
+    let (natural_cols, natural_rows) = image_cells(pixels, metrics);
+    let cell_width = metrics.width.max(1.0);
+    let cell_height = metrics.height.max(1) as f32;
+    let width = pixels.0.max(1) as f32;
+    let height = pixels.1.max(1) as f32;
+    match (hints.columns, hints.rows) {
+        (None, None) => (natural_cols, natural_rows),
+        (Some(columns), Some(rows)) => (
+            hint_cells(Some(columns), natural_cols),
+            hint_cells(Some(rows), natural_rows),
+        ),
+        (Some(columns), None) => {
+            let columns = hint_cells(Some(columns), natural_cols);
+            let box_width = columns as f32 * cell_width;
+            let rows = (box_width * height / width / cell_height).ceil().max(1.0);
+            (columns, clamp_cells(rows))
+        }
+        (None, Some(rows)) => {
+            let rows = hint_cells(Some(rows), natural_rows);
+            let box_height = rows as f32 * cell_height;
+            let columns = (box_height * width / height / cell_width).ceil().max(1.0);
+            (clamp_cells(columns), rows)
+        }
+    }
+}
+
+/// The placement one kitty header asks for at `anchor_line`/`column`.
+///
+/// One place builds the geometry for both a transfer that draws (`a=T`) and a later
+/// placement (`a=p`), so the two cannot disagree about what a field means (S9.1,
+/// S9.5).
+fn placement_from_hints(
+    protocol: ImageProtocol,
+    anchor_line: i32,
+    column: usize,
+    hints: PlacementHints,
+    pixels: (u32, u32),
+    metrics: CellMetrics,
+) -> ImagePlacement {
+    let (cols, rows) = placement_cells(hints, pixels, metrics);
+    ImagePlacement {
+        protocol,
+        anchor_line,
+        column: column.min(u16::MAX as usize) as u16,
+        cols,
+        rows,
+        source: SourceRect {
+            x: hints.x,
+            y: hints.y,
+            width: hints.width,
+            height: hints.height,
+        },
+        origin: (hints.offset_x, hints.offset_y),
+        scaled: hints.columns.is_some() || hints.rows.is_some(),
+        z: hints.z,
+    }
+}
+
 /// The cell grid an image is anchored to, in device pixels.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ImageGrid {
@@ -2131,13 +2224,55 @@ pub struct ImageRect {
     pub uv: [f32; 4],
 }
 
-/// Places one anchored image on the grid, clipping the part that is off-screen.
+/// Places one anchored image on the grid, clipping what falls outside it.
+///
+/// `pixels` is the image's own size. Two independent things decide the result
+/// (S9.4, S9.5):
+///
+/// * the **source rectangle** (`x=`, `y=`, `w=`, `h=`) names which pixels of the
+///   image the placement shows. It is narrowed to the pixels that exist, and the
+///   texture coordinates come from it and from nothing else;
+/// * the **cell box** (`c=`, `r=`) names where the result lands. A box the sender
+///   named is a scale target: the source is fitted into it preserving its aspect ratio
+///   and centred, so it letterboxes or pillarboxes instead of being cropped (S9.4).
+///   The automatic box — the one no `c=`/`r=` asked for — keeps stretching the image
+///   to whole cells exactly as it always did (S9.7).
+///
+/// The placement's `origin` is kitty's capital `X=`/`Y=`: it slides the drawn
+/// rectangle inside the anchor cell, and never moves the source window (S9.5).
+///
+/// The two clips compose in the order S4.9 fixes: the source is first narrowed to the
+/// pixels that exist, then the drawn rectangle is narrowed to the grid. A placement
+/// whose source window starts past the image's pixels draws nothing at all and
+/// returns `None` (S4.3).
 ///
 /// Returns `None` when no part of it is on the grid: scrolled past the top, below
-/// the last row or past the last column. Culling here is what keeps a stale anchor
-/// from drawing over the chrome or a neighbouring pane, because the image pipeline
-/// has no clip rectangle of its own.
-pub fn image_rect(placement: &ImagePlacement, grid: ImageGrid) -> Option<ImageRect> {
+/// the last row, past the last column or outside its own image. Culling here is what
+/// keeps a stale anchor from drawing over the chrome or a neighbouring pane, because
+/// the image pipeline has no clip rectangle of its own.
+pub fn image_rect(
+    placement: &ImagePlacement,
+    pixels: (u32, u32),
+    grid: ImageGrid,
+) -> Option<ImageRect> {
+    let (source_x, source_y, source_width, source_height) =
+        source_pixels(placement.source, pixels)?;
+    let image_width = pixels.0.max(1) as f32;
+    let image_height = pixels.1.max(1) as f32;
+    let u0 = source_x / image_width;
+    let v0 = source_y / image_height;
+    let du = source_width / image_width;
+    let dv = source_height / image_height;
+
+    if placement.scaled {
+        return scaled_rect(
+            placement,
+            grid,
+            (source_width, source_height),
+            [u0, v0, du, dv],
+        );
+    }
+
     let total_rows = placement.rows.max(1) as i32;
     let total_columns = placement.cols.max(1) as i32;
     let screen_row = placement.anchor_line + grid.display_offset as i32;
@@ -2153,23 +2288,131 @@ pub fn image_rect(placement: &ImagePlacement, grid: ImageGrid) -> Option<ImageRe
 
     let cell_width = grid.metrics.width.max(1.0);
     let cell_height = grid.metrics.height.max(1) as i32;
+
     // Column edges are truncated and the width is rounded up, exactly like
     // `paint::paint_cell_backgrounds` and the glyph positions: a fractional cell
-    // width must not shift an image a pixel away from the text it sits behind.
-    let x = grid.origin.0 + (left as f32 * cell_width) as i32;
-    let y = grid.origin.1 + top * cell_height;
+    // width must not shift an image a pixel away from the text it sits behind. The
+    // origin then slides the rectangle inside the anchor cell.
+    let x = grid.origin.0 + (left as f32 * cell_width) as i32 + placement.origin.0 as i32;
+    let y = grid.origin.1 + top * cell_height + placement.origin.1 as i32;
     let width = (((right - left) as f32) * cell_width).ceil().max(1.0) as u32;
     let height = (bottom - top) as u32 * cell_height as u32;
+
+    // What the pane shows of the box, as a fraction of it: the grid clip narrows the
+    // source rectangle in the same proportion as it narrows the rectangle itself.
+    let visible_left = (left - column) as f32 / total_columns as f32;
+    let visible_top = (top - screen_row) as f32 / total_rows as f32;
+    let visible_right = (right - column) as f32 / total_columns as f32;
+    let visible_bottom = (bottom - screen_row) as f32 / total_rows as f32;
 
     Some(ImageRect {
         rect: Rect::new(x, y, width, height),
         uv: [
-            (left - column) as f32 / total_columns as f32,
-            (top - screen_row) as f32 / total_rows as f32,
-            (right - column) as f32 / total_columns as f32,
-            (bottom - screen_row) as f32 / total_rows as f32,
+            u0 + visible_left * du,
+            v0 + visible_top * dv,
+            u0 + visible_right * du,
+            v0 + visible_bottom * dv,
         ],
     })
+}
+
+/// The part of the image [`SourceRect`] names, in pixels, narrowed to the image.
+///
+/// `None` when the rectangle names no pixel at all: a source that starts at or past
+/// the last row or column, or one whose width or height is zero (S4.3).
+fn source_pixels(source: SourceRect, pixels: (u32, u32)) -> Option<(f32, f32, f32, f32)> {
+    let (image_width, image_height) = (pixels.0.max(1), pixels.1.max(1));
+    if source.x >= image_width || source.y >= image_height {
+        return None;
+    }
+    let width = source
+        .width
+        .unwrap_or(image_width - source.x)
+        .min(image_width - source.x);
+    let height = source
+        .height
+        .unwrap_or(image_height - source.y)
+        .min(image_height - source.y);
+    if width == 0 || height == 0 {
+        return None;
+    }
+    Some((
+        source.x as f32,
+        source.y as f32,
+        width as f32,
+        height as f32,
+    ))
+}
+
+/// Draws a placement whose `c=`/`r=` box is a scale target (S9.4).
+///
+/// The source is scaled to fit the box preserving its aspect ratio and centred in
+/// it, so a wider box leaves bars at the sides and a taller one leaves bars above and
+/// below. The grid clip only narrows the result, and it narrows the texture
+/// coordinates with it, so the drawn rectangle and the uv stay proportional.
+fn scaled_rect(
+    placement: &ImagePlacement,
+    grid: ImageGrid,
+    source: (f32, f32),
+    uv: [f32; 4],
+) -> Option<ImageRect> {
+    let total_rows = placement.rows.max(1) as f32;
+    let total_columns = placement.cols.max(1) as f32;
+    let screen_row = placement.anchor_line + grid.display_offset as i32;
+    let column = placement.column as i32;
+    let cell_width = grid.metrics.width.max(1.0);
+    let cell_height = grid.metrics.height.max(1) as f32;
+
+    let box_x = grid.origin.0 as f32 + column as f32 * cell_width + placement.origin.0 as f32;
+    let box_y = grid.origin.1 as f32 + screen_row as f32 * cell_height + placement.origin.1 as f32;
+    let box_width = total_columns * cell_width;
+    let box_height = total_rows * cell_height;
+
+    let (source_width, source_height) = source;
+    let scale = (box_width / source_width).min(box_height / source_height);
+    let drawn_width = source_width * scale;
+    let drawn_height = source_height * scale;
+    let left = box_x + (box_width - drawn_width) / 2.0;
+    let top = box_y + (box_height - drawn_height) / 2.0;
+
+    let pane_left = grid.origin.0 as f32;
+    let pane_top = grid.origin.1 as f32;
+    let pane_right = pane_left + grid.cols as f32 * cell_width;
+    let pane_bottom = pane_top + grid.rows as f32 * cell_height;
+    let visible_left = left.max(pane_left);
+    let visible_top = top.max(pane_top);
+    let visible_right = (left + drawn_width).min(pane_right);
+    let visible_bottom = (top + drawn_height).min(pane_bottom);
+    if visible_right <= visible_left || visible_bottom <= visible_top {
+        return None;
+    }
+
+    let [u0, v0, du, dv] = uv;
+    Some(ImageRect {
+        rect: Rect::new(
+            visible_left as i32,
+            visible_top as i32,
+            (visible_right - visible_left).ceil().max(1.0) as u32,
+            (visible_bottom - visible_top).ceil().max(1.0) as u32,
+        ),
+        uv: [
+            u0 + (visible_left - left) / drawn_width * du,
+            v0 + (visible_top - top) / drawn_height * dv,
+            u0 + (visible_right - left) / drawn_width * du,
+            v0 + (visible_bottom - top) / drawn_height * dv,
+        ],
+    })
+}
+
+/// Whether a placement's source window starts past the image's own pixels, so no
+/// part of it can be drawn (S4.3).
+///
+/// The window's origin only ever moves right and down, so it is entirely outside as
+/// soon as it starts at or past the last pixel of either axis. The size (`w=`/`h=`)
+/// does not matter here: a window that starts inside but ends outside shows the part
+/// that exists.
+pub fn source_window_is_outside(origin: (u32, u32), pixels: (u32, u32)) -> bool {
+    origin.0 >= pixels.0 || origin.1 >= pixels.1
 }
 
 /// Scene item for one anchored image, or `None` when it is not on screen.
@@ -2179,8 +2422,35 @@ pub fn image_item(
     pixels: &Arc<ImagePixels>,
     grid: ImageGrid,
 ) -> Option<ImageItem> {
-    let placed = image_rect(placement, grid)?;
+    let placed = image_rect(placement, (pixels.width, pixels.height), grid)?;
     Some(ImageItem::new(id, placed.rect, Arc::clone(pixels), IMAGE_GENERATION).with_uv(placed.uv))
+}
+
+/// Splits one pane's images into the layer under the glyphs and the layer over
+/// them, each ordered by `z` ascending (S4.5, S4.6).
+///
+/// `z` decides the layer and never arrival: `0`, negative and absent stay under the
+/// text, which is where every image drawn before this slice was, and only a
+/// positive `z` lifts the image over the glyphs. Putting `0` on top instead would
+/// have brought every image that already worked to the front in one step (S4.5).
+/// The sort is stable, so images at the same `z` keep the order they arrived in
+/// (S3.10).
+pub fn split_image_layers(items: Vec<(i32, ImageItem)>) -> (Vec<ImageItem>, Vec<ImageItem>) {
+    let mut below = Vec::new();
+    let mut above = Vec::new();
+    for (z, item) in items {
+        if z > 0 {
+            above.push((z, item));
+        } else {
+            below.push((z, item));
+        }
+    }
+    below.sort_by_key(|(z, _)| *z);
+    above.sort_by_key(|(z, _)| *z);
+    (
+        below.into_iter().map(|(_, item)| item).collect(),
+        above.into_iter().map(|(_, item)| item).collect(),
+    )
 }
 
 /// Whether the anchors still name lines on the screen that is now displayed.
@@ -2194,20 +2464,47 @@ pub fn images_survive_alt_switch(was_alternate: bool, is_alternate: bool) -> boo
 }
 
 /// One anchored image and the texture it draws with.
+///
+/// It carries no identity of its own: the registration key (`i=`) lives once, in
+/// [`ImageStore::images`], so the registry and the pixels can never disagree about
+/// which image an id names. The `serial` is what keeps the two lists paired when an
+/// eviction removes an entry from the middle of the registry (S9.3).
 struct AnchoredImage {
+    /// Registration key of the [`StoredImage`] these pixels belong to.
+    serial: u64,
     /// Texture identifier, assigned once so the cache never re-uploads it.
+    /// A replacement renews it, because the bytes behind it changed.
     id: u64,
     pixels: Arc<ImagePixels>,
 }
 
+/// Most query answers one [`SessionImages::intake`] call may queue (S5.6).
+///
+/// This is the one place where a program's bytes end up being written into a
+/// program's own PTY, so the answer channel is bounded on frequency as well as on
+/// size: a sender that asks a thousand times gets eight answers and one count of
+/// the rest.
+pub const MAX_REPLIES_PER_CALL: usize = 8;
+
+/// Most bytes one query answer may occupy (S5.6).
+///
+/// A kitty answer is `ESC _ G i=<id>;OK ESC \\`, so the fixed format is far below
+/// this bound; it exists so the bound is enforced by the code and not by the
+/// current wording of the answer.
+pub const MAX_REPLY_BYTES: usize = 512;
+
+/// The terminator every kitty answer ends with (`ESC \\`, the APC string
+/// terminator).
+const KITTY_APC_END: &[u8] = b"\x1b\\";
+
 /// The decoded images of one session: anchors, pixels and a byte budget.
 ///
 /// [`ImageStore`] holds the anchoring model (budget, eviction, drop rules) and this
-/// type holds the pixels for each placement *index for index*, so an image is only
-/// ever drawn with the bytes that produced it.
+/// type holds the pixels for each registered image *image for image*, so an image is
+/// only ever drawn with the bytes that produced it however many placements draw it.
 pub struct SessionImages {
     store: ImageStore,
-    /// Pixels of `store.placements()`, in the same order and with the same length.
+    /// Pixels of `store.images()`, in the same order and with the same length.
     images: Vec<AnchoredImage>,
     /// Reassembly state for kitty chunked transfers (`m=1`), which are several
     /// sequences for one image. It belongs to the session: when the session closes
@@ -2220,11 +2517,28 @@ pub struct SessionImages {
     top_line: i32,
     /// Alternate-screen flag observed at the last intake.
     alternate_screen: bool,
-    /// Anchors dropped because the buffer line they named no longer exists, by any
-    /// of the rules that can lose a line: a resize the reflow did not carry them
-    /// through, truncated history, or the alternate screen replacing the grid.
-    /// Clearing because the option is off is not counted: that is a policy, not a
-    /// line that went away. This is a diagnostic counter, never shown in the UI.
+    /// Answers to the kitty queries of the last intake call, waiting for the caller
+    /// that owns the PTY to write them (S5.6).
+    ///
+    /// This type never writes anything: the bytes leave through
+    /// [`SessionImages::take_replies`] and the application sends them down the path
+    /// it already uses for protocol replies, so the only writer into the child's
+    /// process is the one that always was.
+    replies: Vec<Vec<u8>>,
+    /// Query answers dropped because the queue was full. A separate counter from
+    /// [`SessionImages::dropped`] on purpose: that one counts anchors, the unit the
+    /// anchoring model loses, and an answer nobody asked to keep is not one. Both
+    /// are diagnostics and neither is shown in the UI.
+    dropped_replies: usize,
+    /// Anchors dropped so far because the buffer line they named stopped existing,
+    /// by any of the rules that can lose a line: a resize the reflow did not carry
+    /// them through, truncated history, or the alternate screen replacing the grid.
+    /// It also counts a kitty placement discarded because the image it names was
+    /// never registered (S3.4) or because its `x=`/`y=` put the source window past
+    /// the image's own pixels (S4.3): nothing is drawn for either, so they were
+    /// thrown away for a reason and hiding it would make the counter lie. Clearing
+    /// because the option is off is not counted: that is a policy, not a line that
+    /// went away. This is a diagnostic counter, never shown in the UI.
     dropped: usize,
 }
 
@@ -2246,13 +2560,89 @@ impl SessionImages {
             next_id: session.raw() << 32,
             top_line,
             alternate_screen: false,
+            replies: Vec::new(),
+            dropped_replies: 0,
             dropped: 0,
         }
     }
 
-    /// Anchors dropped so far because the buffer line they named stopped existing.
+    /// Anchors dropped so far because the buffer line they named stopped existing,
+    /// plus the placements discarded because their image was not registered (S3.4)
+    /// or because they wanted pixels the image does not have (S4.3). The unit is
+    /// anchors, not images: a placement that never existed and an anchor whose line
+    /// went away are both things the session stopped drawing.
     pub fn dropped_anchors(&self) -> usize {
         self.dropped
+    }
+
+    /// Query answers dropped so far because the queue was full (S5.6).
+    ///
+    /// Counted apart from [`SessionImages::dropped_anchors`] because the units
+    /// differ: an answer that did not fit is not an anchor that stopped being drawn.
+    pub fn dropped_replies(&self) -> usize {
+        self.dropped_replies
+    }
+
+    /// Drains the answers to the kitty queries of the last intake call.
+    ///
+    /// The caller writes them to the child, because this type deliberately knows
+    /// nothing about the PTY (S5.6). Each element is one complete APC sequence, so
+    /// writing them in order can never interleave two answers inside one another
+    /// (S5.5).
+    pub fn take_replies(&mut self) -> Vec<Vec<u8>> {
+        std::mem::take(&mut self.replies)
+    }
+
+    /// Re-pairs the pixels with the registry after a mutation that can evict an
+    /// image.
+    ///
+    /// An eviction is not always the oldest entry: an image that draws nothing goes
+    /// first (S9.3), so the surviving positions cannot be assumed. The registration
+    /// serial survives the mutation, which is what lets the pixels follow their image
+    /// without a second copy of the registry.
+    fn resync(&mut self) {
+        let mut pool: Vec<(u64, u64, Arc<ImagePixels>)> = std::mem::take(&mut self.images)
+            .into_iter()
+            .map(|image| (image.serial, image.id, image.pixels))
+            .collect();
+        self.images = self
+            .store
+            .images()
+            .iter()
+            .filter_map(|stored| {
+                let index = pool
+                    .iter()
+                    .position(|(serial, _, _)| *serial == stored.serial)?;
+                let (serial, id, pixels) = pool.remove(index);
+                Some(AnchoredImage { serial, id, pixels })
+            })
+            .collect();
+    }
+
+    /// Pairs `pixels` with the newest registration, unless making room already
+    /// evicted it.
+    fn attach_pixels(&mut self, pixels: Arc<ImagePixels>) {
+        let Some(serial) = self
+            .store
+            .images()
+            .iter()
+            .rev()
+            .find(|stored| {
+                !self
+                    .images
+                    .iter()
+                    .any(|image| image.serial == stored.serial)
+            })
+            .map(|stored| stored.serial)
+        else {
+            return;
+        };
+        self.next_id += 1;
+        self.images.push(AnchoredImage {
+            serial,
+            id: self.next_id,
+            pixels,
+        });
     }
 
     /// Anchors a decoded image and keeps its pixels for drawing.
@@ -2260,31 +2650,96 @@ impl SessionImages {
     /// The byte total comes from the pixels, never from the caller, so the budget
     /// cannot be lied about. Returns `false` when the image alone exceeds the
     /// budget: the store then holds nothing and no pixels are kept.
-    pub fn insert(&mut self, mut placement: ImagePlacement, pixels: Arc<ImagePixels>) -> bool {
-        placement.bytes = pixels.byte_len();
-        if !self.store.insert(placement) {
+    pub fn insert(&mut self, placement: ImagePlacement, pixels: Arc<ImagePixels>) -> bool {
+        self.insert_identified(placement, pixels, None)
+    }
+
+    /// Same as [`SessionImages::insert`], recording the identity the protocol gave
+    /// the image.
+    ///
+    /// `image_id` is kitty's `i=`, and it is what makes a re-transmission under the
+    /// same id replace the pixels of this image instead of anchoring another one
+    /// (S3.3). `None` means the protocol named no image, so this one is never the
+    /// target of a placement or a replacement.
+    fn insert_identified(
+        &mut self,
+        placement: ImagePlacement,
+        pixels: Arc<ImagePixels>,
+        image_id: Option<u32>,
+    ) -> bool {
+        if !self.store.insert(image_id, pixels.byte_len(), placement) {
             return false;
         }
-        // The store evicts the oldest placements, always from the front of its
-        // list, so trimming the front here keeps both lists aligned.
-        while self.images.len() >= self.store.len() {
-            self.images.remove(0);
-        }
-        self.next_id += 1;
-        self.images.push(AnchoredImage {
-            id: self.next_id,
-            pixels,
-        });
+        // Making room can evict an image from anywhere in the registry, so the
+        // pixels are re-paired before the new one is added.
+        self.resync();
+        self.attach_pixels(pixels);
         true
     }
 
-    /// Placements, oldest first, with the texture that draws each one.
+    /// Registers an image a kitty `a=t` transmitted without it being drawn (S9.1).
+    ///
+    /// The pixels are kept image for image with the registry, so a later `a=p` draws
+    /// them without decoding anything again. The image anchors nothing, so it is not
+    /// counted as an anchored image and the grid rules cannot drop it (S9.2).
+    fn store_without_placement(&mut self, image_id: Option<u32>, pixels: Arc<ImagePixels>) -> bool {
+        if !self.store.store(image_id, pixels.byte_len()) {
+            return false;
+        }
+        self.resync();
+        self.attach_pixels(pixels);
+        true
+    }
+
+    /// Replaces the pixels of the image that `image_id` names, keeping its
+    /// placements where they are.
+    ///
+    /// A kitty `a=T` under an `i=` it already sent updates an image in place (S3.3),
+    /// so the anchors and their cells do not move and nothing new is registered.
+    /// The texture key is renewed because the bytes behind it changed; that forces
+    /// one upload of the new pixels and releases the old texture. Returns `false`
+    /// when no live image carries that id, or when the new pixels alone exceed the
+    /// budget, so the caller can anchor a new image instead.
+    fn replace_pixels(&mut self, image_id: u32, pixels: Arc<ImagePixels>) -> bool {
+        let Some(index) = self.position(image_id) else {
+            return false;
+        };
+        let serial = self.store.images()[index].serial;
+        let registered = self.store.len();
+        if !self.store.replace(image_id, pixels.byte_len()) {
+            return false;
+        }
+        // Growing an image can push the total over the budget, and then the eviction
+        // takes an image that draws nothing before the oldest one (S9.3). Whatever it
+        // took is counted and its pixels go with it.
+        self.dropped += registered - self.store.len();
+        self.resync();
+        self.next_id += 1;
+        if let Some(image) = self.images.iter_mut().find(|image| image.serial == serial) {
+            image.id = self.next_id;
+            image.pixels = pixels;
+        }
+        true
+    }
+
+    /// Every placement with the texture that draws it, image by image.
+    ///
+    /// Images come in registration order and each one's placements in arrival
+    /// order (S3.10). That is the arrival order, not the drawing order: the composer
+    /// sorts by `z` before it hands anything to the renderer (S4.6). Every placement
+    /// of one image carries the same `Arc` and the same texture key, so drawing it
+    /// twice uploads nothing (S3.2).
     pub fn items(&self) -> impl Iterator<Item = (&ImagePlacement, u64, &Arc<ImagePixels>)> + '_ {
         self.store
-            .placements()
+            .images()
             .iter()
             .zip(self.images.iter())
-            .map(|(placement, image)| (placement, image.id, &image.pixels))
+            .flat_map(|(stored, image)| {
+                stored
+                    .placements
+                    .iter()
+                    .map(move |placement| (placement, image.id, &image.pixels))
+            })
     }
 
     pub fn is_empty(&self) -> bool {
@@ -2299,10 +2754,25 @@ impl SessionImages {
 
     /// Drains the image sequences the session captured and anchors what decodes.
     ///
-    /// Returns how many images were anchored. `enabled` is `terminal.images`: when
-    /// it is off the payloads are drained and dropped **without decoding**, which
-    /// is the point of the option — the bytes come from whatever program is
-    /// running, including a remote host over SSH.
+    /// The placement geometry comes from the kitty header: `c=`/`r=` name the cell
+    /// box (a scale target when either is present), lowercase `x=`/`y=`/`w=`/`h=` the
+    /// source rectangle, capital `X=`/`Y=` the offset inside the anchor cell and `z=`
+    /// the layer, while an absent field keeps the automatic size the pixels imply
+    /// (S4.1, S4.5, S9.4, S9.5).
+    ///
+    /// Returns how many images were anchored: a kitty `a=p` only adds a placement
+    /// to an image that is already registered, so it counts as none (S3.2), and an
+    /// `a=t` transfer registers its image without drawing it, so it counts as none
+    /// either (S9.1).
+    ///
+    /// Two of the sequences change nothing you can see and are handled here as well:
+    /// `a=q` queues an answer for the caller to write to the child (S5.1) and `a=d`
+    /// removes images from the whole buffer (S5.2). The answers wait in
+    /// [`SessionImages::take_replies`], because this type never touches the PTY.
+    ///
+    /// `enabled` is `terminal.images`: when it is off the payloads are drained and
+    /// dropped **without decoding**, which is the point of the option — the bytes
+    /// come from whatever program is running, including a remote host over SSH.
     pub fn intake(
         &mut self,
         engine: &mut TerminalEngine,
@@ -2316,10 +2786,14 @@ impl SessionImages {
             self.clear();
             return 0;
         }
-        let cursor = engine.cursor_point();
         let limits = DecodeLimits::default();
         let mut stored = 0;
-        for message in messages {
+        for captured in messages {
+            // S11.1: each sequence carries the cursor that was in force where it
+            // appeared, so a client that saves the cursor, moves it, draws and
+            // restores it still gets its image on the cell it asked for.
+            let cursor = captured.cursor;
+            let message = captured.message;
             // A refused payload is a dropped image: the decoder reports the reason
             // and nothing else uses it, so a malformed or oversized sequence can
             // never panic and never draws half an image (S5.2, S5.3). `Ok(None)` is
@@ -2327,23 +2801,205 @@ impl SessionImages {
             let Ok(Some(decoded)) = self.decoder.decode(&message, &limits) else {
                 continue;
             };
-            let Some(pixels) = ImagePixels::new(decoded.width, decoded.height, decoded.rgba) else {
+            let image = match decoded {
+                // `a=p` draws an image that already arrived: one more placement for
+                // it and no pixels at all (S3.2). A placement that names an image
+                // the registry never received has nothing to draw, so it is
+                // discarded and counted instead of creating half an image (S3.4).
+                Decoded::Placement { image_id, hints } => {
+                    if !self.place(
+                        image_id,
+                        message.protocol,
+                        cursor.line.0,
+                        cursor.column.0,
+                        metrics,
+                        hints,
+                    ) {
+                        self.dropped += 1;
+                    }
+                    continue;
+                }
+                Decoded::Image(image) => image,
+                // The two control actions of S5 draw nothing and change the pixels
+                // of nothing: one is answered, the other removes images.
+                Decoded::Query {
+                    image_id,
+                    quiet,
+                    loaded,
+                } => {
+                    self.answer_query(image_id, quiet, loaded);
+                    continue;
+                }
+                Decoded::Delete(selector) => {
+                    self.delete(selector);
+                    continue;
+                }
+            };
+            let (width, height) = (image.width, image.height);
+            let Some(pixels) = ImagePixels::new(width, height, image.rgba) else {
                 continue;
             };
-            let (cols, rows) = image_cells((decoded.width, decoded.height), metrics);
-            let placement = ImagePlacement {
-                protocol: message.protocol,
-                anchor_line: cursor.line.0,
-                column: cursor.column.0.min(u16::MAX as usize) as u16,
-                cols,
-                rows,
-                bytes: 0,
+            // S9.1: `a=t` transmits without drawing. The image is registered with its
+            // pixels and no placement, so the cursor cell stays clean and a later
+            // `a=p` draws it exactly once. A re-transmission under the same id still
+            // updates the pixels of the image it names (S3.3).
+            if !image.display {
+                let pixels = Arc::new(pixels);
+                if let Some(image_id) = image.image_id
+                    && self.replace_pixels(image_id, Arc::clone(&pixels))
+                {
+                    continue;
+                }
+                self.store_without_placement(image.image_id, pixels);
+                continue;
+            }
+            // A source window that starts past the image's own pixels draws nothing,
+            // so the placement is discarded and counted rather than anchored as an
+            // image nobody can see (S4.3). It applies to the transfer and to the
+            // replacement alike: an `a=T` whose `x=`/`y=` fall outside says nothing
+            // about pixels the registry could draw.
+            if source_window_is_outside((image.hints.x, image.hints.y), (width, height)) {
+                self.dropped += 1;
+                continue;
+            }
+            let pixels = Arc::new(pixels);
+            // A kitty `i=` that already names a live image is an in-place update:
+            // the pixels are swapped and every placement drawing that image keeps
+            // drawing, so nothing new is anchored or counted (S3.3).
+            if let Some(image_id) = image.image_id
+                && self.replace_pixels(image_id, Arc::clone(&pixels))
+            {
+                continue;
+            }
+            let placement = placement_from_hints(
+                message.protocol,
+                cursor.line.0,
+                cursor.column.0,
+                image.hints,
+                (width, height),
+                metrics,
+            );
+            // Only an image the protocol named can be replaced; one it did not name
+            // goes through `insert`, which registers it without an identity. Both
+            // paths keep the pixels and their placement paired.
+            let anchored = match image.image_id {
+                Some(image_id) => self.insert_identified(placement, pixels, Some(image_id)),
+                None => self.insert(placement, pixels),
             };
-            if self.insert(placement, Arc::new(pixels)) {
+            if anchored {
                 stored += 1;
             }
         }
         stored
+    }
+
+    /// Queues the answer to one kitty query (S5.1, S5.6).
+    ///
+    /// The answer is the `i=` the sender named and one fixed word: `OK` when the
+    /// registry holds that image and `ENOENT` when it does not. Nothing else — no
+    /// byte of the payload, no separator the sender wrote — reaches it, which is what
+    /// makes writing it into the program's PTY safe.
+    ///
+    /// The quiet level decides whether there is an answer at all (S5.3): `0` answers
+    /// always, `1` answers only the missing-image case, `2` answers nothing. An answer
+    /// that does not fit the queue is dropped and counted in
+    /// [`SessionImages::dropped_replies`].
+    /// Queues the answer to one `a=q` (S5.1, S5.6).
+    ///
+    /// The word reports whether the payload the sender attached would have loaded,
+    /// which is what the probe every client sends is asking. It is never built from
+    /// the payload itself: only the numeric id and one of two fixed strings reach
+    /// the PTY.
+    fn answer_query(&mut self, image_id: u32, quiet: u8, loaded: bool) {
+        let wanted = match quiet {
+            2 => false,
+            1 => !loaded,
+            _ => true,
+        };
+        if !wanted {
+            return;
+        }
+        if self.replies.len() >= MAX_REPLIES_PER_CALL {
+            self.dropped_replies += 1;
+            return;
+        }
+        let word = if loaded {
+            "OK"
+        } else {
+            "EINVAL:invalid image data"
+        };
+        let mut reply = format!("\x1b_Gi={image_id};{word}").into_bytes();
+        reply.extend_from_slice(KITTY_APC_END);
+        if reply.len() > MAX_REPLY_BYTES {
+            self.dropped_replies += 1;
+            return;
+        }
+        self.replies.push(reply);
+    }
+
+    /// Applies one kitty delete to the whole buffer (S5.2, S5.8).
+    ///
+    /// `d=a` removes every image with every placement it drew, wherever in the buffer
+    /// those placements are; the id selector removes one image, which is the same
+    /// thing scoped to the id it names. The anchors that go are counted, because the
+    /// program owns what it drew and the session reports what it stopped drawing
+    /// (D4). A delete that names an id the registry never held has nothing to draw
+    /// and nothing to count, so it changes nothing.
+    fn delete(&mut self, selector: DeleteSelector) {
+        match selector {
+            DeleteSelector::All => {
+                self.dropped += self.anchor_count();
+                self.clear();
+            }
+            DeleteSelector::Image(image_id) => {
+                // An image registered without a placement goes too: it is registered
+                // state the sender named, and a delete releases it (S9.2). It has no
+                // anchors, so the count does not move for it.
+                self.dropped += self.store.remove_image(image_id);
+                self.resync();
+            }
+        }
+    }
+
+    /// Index of the image the kitty id names, in both `store.images()` and
+    /// [`SessionImages::images`], which are kept image for image.
+    fn position(&self, image_id: u32) -> Option<usize> {
+        self.store
+            .images()
+            .iter()
+            .position(|image| image.image_id == Some(image_id))
+    }
+
+    /// Adds one placement of the image `image_id` names at `cursor` (S3.2).
+    ///
+    /// The geometry is the placement's own, not the transfer's: `c=`/`r=` name its
+    /// cell box, the lowercase `x=`/`y=`/`w=`/`h=` its source rectangle, capital
+    /// `X=`/`Y=` its offset inside the anchor cell and `z=` its layer (S4.1, S4.5,
+    /// S9.4, S9.5). It applies to an image that arrived with `a=t` exactly as it does
+    /// to one that drew immediately (S9.1). Returns whether the image was registered;
+    /// a placement for an unknown image, or one whose source window falls outside the
+    /// pixels, changes nothing (S3.4, S4.3).
+    fn place(
+        &mut self,
+        image_id: u32,
+        protocol: ImageProtocol,
+        anchor_line: i32,
+        column: usize,
+        metrics: CellMetrics,
+        hints: PlacementHints,
+    ) -> bool {
+        let Some(index) = self.position(image_id) else {
+            return false;
+        };
+        let pixels = (
+            self.images[index].pixels.width,
+            self.images[index].pixels.height,
+        );
+        if source_window_is_outside((hints.x, hints.y), pixels) {
+            return false;
+        }
+        let placement = placement_from_hints(protocol, anchor_line, column, hints, pixels, metrics);
+        self.store.place(image_id, placement)
     }
 
     /// Drops the anchors when the screen underneath them changed.
@@ -2356,9 +3012,10 @@ impl SessionImages {
             return false;
         }
         // The grid the anchors were numbered against is gone, so every anchor now
-        // names a line that does not exist on the screen being shown.
-        self.dropped += self.store.len();
-        self.clear();
+        // names a line that does not exist on the screen being shown. An image that
+        // draws nowhere has no anchor to lose and stays registered for a later `a=p`
+        // (S9.2), which is why this keeps what `retain` keeps instead of clearing.
+        self.retain(|_| false);
         true
     }
 
@@ -2402,52 +3059,43 @@ impl SessionImages {
         self.retain(|placement| (top..=bottom).contains(&placement.anchor_line))
     }
 
-    /// Moves every anchor by `delta` lines, keeping placements and pixels paired.
+    /// Moves every placement of every image by `delta` lines.
     fn shift(&mut self, delta: i32) {
-        let placements: Vec<ImagePlacement> = self
-            .store
-            .placements()
-            .iter()
-            .map(|placement| ImagePlacement {
-                anchor_line: placement.anchor_line + delta,
-                ..*placement
-            })
-            .collect();
-        let images = std::mem::take(&mut self.images);
-        self.rebuild(placements, images);
+        self.store.shift_anchors(delta);
     }
 
     /// Keeps only the placements the predicate accepts, with their pixels, and
-    /// counts the ones it dropped.
+    /// counts the anchors it dropped.
+    ///
+    /// The store applies the predicate image by image and placement by placement,
+    /// so the decisions it takes land exactly on the flattened `images x
+    /// placements` order this type keeps. Recording them is what pairs the
+    /// surviving pixels with their image; an image whose every placement went takes
+    /// its pixels with it (S3.6).
     fn retain(&mut self, mut keep: impl FnMut(&ImagePlacement) -> bool) -> usize {
-        let mut placements = Vec::with_capacity(self.store.len());
-        let mut images = Vec::with_capacity(self.images.len());
-        let taken = std::mem::take(&mut self.images);
-        let mut dropped = 0;
-        for (placement, image) in self.store.placements().iter().zip(taken) {
-            if keep(placement) {
-                placements.push(*placement);
-                images.push(image);
-            } else {
-                dropped += 1;
-            }
-        }
+        let mut decisions = Vec::new();
+        self.store.retain_anchored(|placement| {
+            let kept = keep(placement);
+            decisions.push(kept);
+            kept
+        });
+        let dropped = decisions.iter().filter(|&&decision| !decision).count();
+        // An image with no placement contributes no decision and is kept by the
+        // store; re-pairing keeps its pixels for the `a=p` that may still come
+        // (S9.2).
+        self.resync();
         self.dropped += dropped;
-        self.rebuild(placements, images);
         dropped
     }
 
-    /// Rebuilds the store from paired placements and pixels.
-    ///
-    /// Insertion order is preserved and the byte total only ever shrinks here, so
-    /// nothing is evicted by the rebuild.
-    fn rebuild(&mut self, placements: Vec<ImagePlacement>, images: Vec<AnchoredImage>) {
-        self.store.clear();
-        for placement in &placements {
-            self.store.insert(*placement);
-        }
-        self.images = images;
-        debug_assert_eq!(self.store.len(), self.images.len());
+    /// Placements the registry holds, the unit the drop rules count in: losing an
+    /// image loses every anchor it drew.
+    fn anchor_count(&self) -> usize {
+        self.store
+            .images()
+            .iter()
+            .map(|image| image.placements.len())
+            .sum()
     }
 }
 
@@ -2869,6 +3517,46 @@ mod tests {
         }
     }
 
+    /// A kitty `f=32` transfer of `width * height` transparent pixels, with `hints`
+    /// appended to the header.
+    ///
+    /// A raw RGBA buffer of zeroes encodes as a run of `AAAA` triples, so a test can
+    /// name an image far larger than a literal would comfortably fit and still needs
+    /// no base64 encoder: every byte it encodes is zero.
+    fn kitty_zeros(width: u32, height: u32, hints: &str) -> Vec<u8> {
+        kitty_zeros_as("T", width, height, hints)
+    }
+
+    /// The same transfer under `a=<action>`: `T` draws it and `t` only registers it
+    /// for a later `a=p` (S9.1).
+    fn kitty_zeros_as(action: &str, width: u32, height: u32, hints: &str) -> Vec<u8> {
+        let bytes = (width as usize) * (height as usize) * 4;
+        let mut body = "AAAA".repeat(bytes / 3);
+        match bytes % 3 {
+            1 => body.push_str("AA=="),
+            2 => body.push_str("AAA="),
+            _ => {}
+        }
+        let header = if hints.is_empty() {
+            String::new()
+        } else {
+            format!(",{hints}")
+        };
+        format!("\x1b_Ga={action},f=32,s={width},v={height}{header};{body}\x1b\\").into_bytes()
+    }
+
+    /// One scene item of layer `z`, identified by `id`.
+    fn layered(z: i32, id: u64) -> (i32, ImageItem) {
+        let image = pixels(2, 2, 1);
+        let item = image_item(&with_z(anchored(0, 0, 1, 1), z), id, &image, image_grid())
+            .expect("on screen");
+        (z, item)
+    }
+
+    fn ids(items: &[ImageItem]) -> Vec<u64> {
+        items.iter().map(|item| item.id).collect()
+    }
+
     fn anchored(anchor_line: i32, column: u16, cols: u16, rows: u16) -> ImagePlacement {
         ImagePlacement {
             protocol: ImageProtocol::Kitty,
@@ -2876,8 +3564,46 @@ mod tests {
             column,
             cols,
             rows,
-            bytes: 0,
+            source: SourceRect::default(),
+            origin: (0, 0),
+            scaled: false,
+            z: 0,
         }
+    }
+
+    /// The same placement, showing only `width`x`height` pixels of the image from
+    /// `(x, y)`: kitty's lowercase `x=`, `y=`, `w=` and `h=`, which select the
+    /// source rectangle and never move the drawing (S9.5).
+    fn showing(
+        mut placement: ImagePlacement,
+        x: u32,
+        y: u32,
+        width: Option<u32>,
+        height: Option<u32>,
+    ) -> ImagePlacement {
+        placement.source = SourceRect {
+            x,
+            y,
+            width,
+            height,
+        };
+        placement
+    }
+
+    /// The pixel size of a `cols x rows` block of cells, which is the size an
+    /// automatic placement derives its own cells from.
+    fn cells_px(cols: u16, rows: u16) -> (u32, u32) {
+        let metrics = image_metrics();
+        (
+            (cols as f32 * metrics.width) as u32,
+            rows as u32 * metrics.height,
+        )
+    }
+
+    /// The same placement, in the layer kitty's `z=` names.
+    fn with_z(mut placement: ImagePlacement, z: i32) -> ImagePlacement {
+        placement.z = z;
+        placement
     }
 
     fn image_grid() -> ImageGrid {
@@ -2928,7 +3654,8 @@ mod tests {
 
     #[test]
     fn a_visible_image_covers_its_cells() {
-        let placed = image_rect(&anchored(1, 2, 3, 2), image_grid()).expect("inside the grid");
+        let placed = image_rect(&anchored(1, 2, 3, 2), cells_px(3, 2), image_grid())
+            .expect("inside the grid");
         assert_eq!(placed.rect, Rect::new(26, 36, 24, 32));
         assert_eq!(placed.uv, [0.0, 0.0, 1.0, 1.0]);
     }
@@ -2939,7 +3666,8 @@ mod tests {
             display_offset: 2,
             ..image_grid()
         };
-        let placed = image_rect(&anchored(1, 0, 1, 1), grid).expect("still on screen");
+        let placed =
+            image_rect(&anchored(1, 0, 1, 1), cells_px(1, 1), grid).expect("still on screen");
         assert_eq!(
             placed.rect,
             Rect::new(10, 68, 8, 16),
@@ -2949,14 +3677,17 @@ mod tests {
 
     #[test]
     fn an_image_scrolled_past_the_top_is_culled() {
-        assert_eq!(image_rect(&anchored(-2, 0, 1, 2), image_grid()), None);
         assert_eq!(
-            image_rect(&anchored(4, 0, 1, 1), image_grid()),
+            image_rect(&anchored(-2, 0, 1, 2), cells_px(1, 2), image_grid()),
+            None
+        );
+        assert_eq!(
+            image_rect(&anchored(4, 0, 1, 1), cells_px(1, 1), image_grid()),
             None,
             "the row below the last one is outside the grid"
         );
         assert_eq!(
-            image_rect(&anchored(0, 10, 2, 1), image_grid()),
+            image_rect(&anchored(0, 10, 2, 1), cells_px(2, 1), image_grid()),
             None,
             "the column past the last one is outside the grid"
         );
@@ -2964,12 +3695,14 @@ mod tests {
 
     #[test]
     fn a_partially_visible_image_is_clipped_instead_of_overflowing() {
-        let top = image_rect(&anchored(-1, 0, 2, 3), image_grid()).expect("two rows visible");
+        let top = image_rect(&anchored(-1, 0, 2, 3), cells_px(2, 3), image_grid())
+            .expect("two rows visible");
         assert_eq!(top.rect, Rect::new(10, 20, 16, 32));
         assert_close(top.uv[1], 1.0 / 3.0);
         assert_close(top.uv[3], 1.0);
 
-        let bottom = image_rect(&anchored(3, 0, 1, 3), image_grid()).expect("one row visible");
+        let bottom = image_rect(&anchored(3, 0, 1, 3), cells_px(1, 3), image_grid())
+            .expect("one row visible");
         assert_eq!(bottom.rect, Rect::new(10, 68, 8, 16));
         assert_close(bottom.uv[1], 0.0);
         assert_close(bottom.uv[3], 1.0 / 3.0);
@@ -2977,9 +3710,271 @@ mod tests {
 
     #[test]
     fn an_image_wider_than_the_grid_is_clipped() {
-        let placed = image_rect(&anchored(0, 8, 4, 1), image_grid()).expect("two columns visible");
+        let placed = image_rect(&anchored(0, 8, 4, 1), cells_px(4, 1), image_grid())
+            .expect("two columns visible");
         assert_eq!(placed.rect, Rect::new(74, 20, 16, 16));
         assert_close(placed.uv[2], 0.5);
+    }
+
+    #[test]
+    fn a_cell_box_scales_the_image_instead_of_cropping() {
+        // S9.4: `c=`/`r=` name the box the image is scaled into, not a window it is
+        // cropped to. A 32x32 image is 4x2 cells on its own; asked for 2x1 it fills
+        // those two cells and still shows all of itself.
+        let mut engine = image_engine();
+        let mut images = SessionImages::new(SessionId::from_raw(60), engine.line_range().0);
+        engine.process(&kitty_zeros(32, 32, "c=2,r=1"));
+        assert_eq!(images.intake(&mut engine, image_metrics(), true), 1);
+
+        let (placement, id, pixels) = images.items().next().expect("one anchored image");
+        assert_eq!((placement.cols, placement.rows), (2, 1));
+        let grid = ImageGrid {
+            origin: (0, 0),
+            metrics: image_metrics(),
+            rows: 5,
+            cols: 20,
+            display_offset: 0,
+        };
+        let item = image_item(placement, id, pixels, grid).expect("on screen");
+        assert_eq!(item.rect, Rect::new(0, 0, 16, 16), "the whole box");
+        assert_eq!(
+            item.uv,
+            [0.0, 0.0, 1.0, 1.0],
+            "and the whole image inside it"
+        );
+    }
+
+    #[test]
+    fn a_single_cell_dimension_keeps_the_aspect_ratio() {
+        // S9.4: with only `c=`, the rows follow the image's aspect ratio rather than
+        // its natural cell count. A 16x32 image asked for four columns needs four
+        // rows to keep its own proportions.
+        let mut engine = image_engine();
+        let mut images = SessionImages::new(SessionId::from_raw(61), engine.line_range().0);
+        engine.process(&kitty_zeros(16, 32, "c=4"));
+        assert_eq!(images.intake(&mut engine, image_metrics(), true), 1);
+
+        let (placement, id, pixels) = images.items().next().expect("one anchored image");
+        assert_eq!(
+            (placement.cols, placement.rows),
+            (4, 4),
+            "the missing dimension follows the picture, not its natural cell count"
+        );
+        let grid = ImageGrid {
+            origin: (0, 0),
+            metrics: image_metrics(),
+            rows: 5,
+            cols: 20,
+            display_offset: 0,
+        };
+        let item = image_item(placement, id, pixels, grid).expect("on screen");
+        assert_eq!(item.rect, Rect::new(0, 0, 32, 64));
+        assert_eq!(item.uv, [0.0, 0.0, 1.0, 1.0]);
+    }
+
+    #[test]
+    fn both_cell_dimensions_letterbox_the_image() {
+        // S9.4: with both dimensions the image is scaled to fit and centred in the
+        // box, so a square picture asked for a wide box is pillarboxed instead of
+        // stretched or cropped.
+        let mut engine = image_engine();
+        let mut images = SessionImages::new(SessionId::from_raw(62), engine.line_range().0);
+        engine.process(&kitty_zeros(32, 32, "c=4,r=1"));
+        assert_eq!(images.intake(&mut engine, image_metrics(), true), 1);
+
+        let (placement, id, pixels) = images.items().next().expect("one anchored image");
+        assert_eq!(
+            (placement.cols, placement.rows),
+            (4, 1),
+            "the cells are the ones the header named, not the ones the pixels imply"
+        );
+        let grid = ImageGrid {
+            origin: (0, 0),
+            metrics: image_metrics(),
+            rows: 5,
+            cols: 20,
+            display_offset: 0,
+        };
+        let item = image_item(placement, id, pixels, grid).expect("on screen");
+        assert_eq!(
+            item.rect,
+            Rect::new(8, 0, 16, 16),
+            "a 32-pixel box holds a centred 16-pixel picture"
+        );
+        assert_eq!(item.uv, [0.0, 0.0, 1.0, 1.0]);
+    }
+
+    #[test]
+    fn the_source_rectangle_selects_the_texture_coordinates() {
+        // S9.5: `x=`, `y=`, `w=` and `h=` name the part of the image the placement
+        // shows. They reach the texture coordinates and never move the drawing.
+        let mut engine = image_engine();
+        let mut images = SessionImages::new(SessionId::from_raw(63), engine.line_range().0);
+        engine.process(&kitty_zeros(32, 32, "x=8,y=8,w=16,h=8"));
+        assert_eq!(images.intake(&mut engine, image_metrics(), true), 1);
+
+        let (placement, id, pixels) = images.items().next().expect("one anchored image");
+        assert_eq!(
+            placement.source,
+            SourceRect {
+                x: 8,
+                y: 8,
+                width: Some(16),
+                height: Some(8),
+            },
+            "the source rectangle is its own field, not a cell offset"
+        );
+        assert_eq!(placement.origin, (0, 0), "the drawing did not move");
+        let grid = ImageGrid {
+            origin: (0, 0),
+            metrics: image_metrics(),
+            rows: 5,
+            cols: 20,
+            display_offset: 0,
+        };
+        let item = image_item(placement, id, pixels, grid).expect("on screen");
+        assert_eq!(item.rect, Rect::new(0, 0, 32, 32));
+        assert_eq!(item.uv, [0.25, 0.25, 0.75, 0.5]);
+    }
+
+    #[test]
+    fn capital_x_and_y_shift_the_image_inside_its_cell() {
+        // S9.5: `X=`/`Y=` are the pixel offset inside the anchor cell. They move the
+        // drawing and leave the source window alone.
+        let mut engine = image_engine();
+        let mut images = SessionImages::new(SessionId::from_raw(64), engine.line_range().0);
+        engine.process(&kitty_zeros(16, 16, "X=4,Y=8"));
+        assert_eq!(images.intake(&mut engine, image_metrics(), true), 1);
+
+        let (placement, id, pixels) = images.items().next().expect("one anchored image");
+        assert_eq!(placement.origin, (4, 8));
+        assert_eq!(placement.source, SourceRect::default());
+        let grid = ImageGrid {
+            origin: (0, 0),
+            metrics: image_metrics(),
+            rows: 5,
+            cols: 20,
+            display_offset: 0,
+        };
+        let item = image_item(placement, id, pixels, grid).expect("on screen");
+        assert_eq!(item.rect, Rect::new(4, 8, 16, 16));
+        assert_eq!(item.uv, [0.0, 0.0, 1.0, 1.0]);
+    }
+
+    #[test]
+    fn lowercase_x_and_y_no_longer_shift_it() {
+        // S9.5 corrects the swap: lowercase `x=`/`y=` select the source rectangle, so
+        // they move the texture coordinates and not the drawing.
+        let mut engine = image_engine();
+        let mut images = SessionImages::new(SessionId::from_raw(65), engine.line_range().0);
+        engine.process(&kitty_zeros(16, 16, "x=4,y=8"));
+        assert_eq!(images.intake(&mut engine, image_metrics(), true), 1);
+
+        let (placement, id, pixels) = images.items().next().expect("one anchored image");
+        assert_eq!(placement.origin, (0, 0), "the drawing stays in its cell");
+        let grid = ImageGrid {
+            origin: (0, 0),
+            metrics: image_metrics(),
+            rows: 5,
+            cols: 20,
+            display_offset: 0,
+        };
+        let item = image_item(placement, id, pixels, grid).expect("on screen");
+        assert_eq!(item.rect, Rect::new(0, 0, 16, 16), "not moved");
+        assert_eq!(item.uv, [0.25, 0.5, 1.0, 1.0], "the source starts there");
+    }
+
+    #[test]
+    fn an_image_with_z_negative_stays_below_the_text_and_positive_goes_above() {
+        // S4.5: `z` decides the layer. Zero stays under the text, because that is
+        // where every image drawn before `z` existed was; only a positive value lifts
+        // one over the glyphs, and a negative one keeps it under them.
+        let (below, above) = split_image_layers(vec![layered(0, 3), layered(-4, 1), layered(2, 2)]);
+        assert_eq!(
+            ids(&below),
+            vec![1, 3],
+            "the negative z is the furthest back"
+        );
+        assert_eq!(ids(&above), vec![2], "only z > 0 goes over the glyphs");
+
+        // The layer reaches the placement from the header, so `z=2` on the wire is
+        // what puts an image over the text and `z=-2` is what keeps it under them.
+        for (hint, layer) in [("z=2", 2), ("z=-2", -2)] {
+            let mut engine = image_engine();
+            let mut images = SessionImages::new(SessionId::from_raw(43), engine.line_range().0);
+            engine.process(&kitty_zeros(16, 16, hint));
+            assert_eq!(images.intake(&mut engine, image_metrics(), true), 1);
+            let (placement, _, _) = images.items().next().expect("one anchored image");
+            assert_eq!(placement.z, layer, "{hint}");
+        }
+    }
+
+    #[test]
+    fn images_of_one_layer_are_painted_in_z_order() {
+        // S4.6 and S3.10: within a layer `z` decides the order and not arrival, so the
+        // image that arrives last can still be the one painted first, and two images
+        // at the same `z` keep the order they arrived in.
+        let (below, above) = split_image_layers(vec![
+            layered(0, 10),
+            layered(-2, 11),
+            layered(5, 20),
+            layered(1, 21),
+            layered(0, 12),
+        ]);
+        assert_eq!(
+            ids(&below),
+            vec![11, 10, 12],
+            "ascending z, arrival order at equal z"
+        );
+        assert_eq!(ids(&above), vec![21, 20]);
+    }
+
+    #[test]
+    fn the_case_without_hints_draws_exactly_where_it_did_before() {
+        // S9.7: the automatic placement is the only one that existed before `c=`,
+        // `r=`, `x=`, `y=`, `w=` and `h=`, so its rectangle and texture coordinates
+        // are the contract this slice must not touch. A 100x50 image in 8x16 cells is
+        // 13x4 cells, of which a 10x4 pane shows the first ten columns.
+        let image = (100, 50);
+        assert_eq!(image_cells(image, image_metrics()), (13, 4));
+        let placed = image_rect(&anchored(0, 0, 13, 4), image, image_grid()).expect("visible");
+        assert_eq!(placed.rect, Rect::new(10, 20, 80, 64));
+        assert_eq!(placed.uv, [0.0, 0.0, 10.0 / 13.0, 1.0]);
+    }
+
+    #[test]
+    fn an_image_whose_source_window_starts_past_its_pixels_draws_nothing() {
+        // S4.3: an origin outside the image names no source pixels at all, so there is
+        // nothing to draw and the placement is discarded and counted instead of
+        // anchoring an image nobody can see.
+        assert_eq!(
+            image_rect(
+                &showing(anchored(0, 0, 2, 2), 16, 0, None, None),
+                cells_px(2, 2),
+                image_grid()
+            ),
+            None
+        );
+
+        let mut engine = image_engine();
+        let mut images = SessionImages::new(SessionId::from_raw(42), engine.line_range().0);
+        engine.process(&kitty_zeros(16, 16, "x=16"));
+        assert_eq!(images.intake(&mut engine, image_metrics(), true), 0);
+        assert_eq!(images.items().count(), 0);
+        assert_eq!(
+            images.dropped_anchors(),
+            1,
+            "the discarded placement is counted"
+        );
+
+        // A later `a=p` that names the same origin is discarded the same way, and the
+        // image it names keeps the one placement it had.
+        engine.process(&kitty_zeros(16, 16, "i=7"));
+        assert_eq!(images.intake(&mut engine, image_metrics(), true), 1);
+        engine.process(b"\x1b_Ga=p,i=7,x=16\x1b\\");
+        assert_eq!(images.intake(&mut engine, image_metrics(), true), 0);
+        assert_eq!(images.items().count(), 1, "no second placement was added");
+        assert_eq!(images.dropped_anchors(), 2);
     }
 
     #[test]
@@ -3025,6 +4020,55 @@ mod tests {
         assert_eq!(first, second, "identifiers are assigned once, at insert");
         assert_eq!(first.len(), 1);
         assert!(first[0].0 > 0);
+    }
+
+    #[test]
+    fn an_image_stored_without_a_placement_survives_a_scroll() {
+        // S9.2: an image that draws nothing has no anchor to lose, so the grid rules
+        // leave it alone. One that loses its only placement does go, as before.
+        let mut engine = image_engine();
+        let mut images = SessionImages::new(SessionId::from_raw(69), engine.line_range().0);
+
+        engine.process(&kitty_zeros_as("t", 16, 16, "i=7"));
+        assert_eq!(images.intake(&mut engine, image_metrics(), true), 0);
+        assert!(!images.is_empty(), "registered without a placement");
+
+        images.follow_buffer(-10);
+        images.remove_before(-5);
+        images.drop_evicted((-10, 40));
+        assert!(
+            !images.is_empty(),
+            "the rules that drop anchors must not drop an image without one"
+        );
+        assert_eq!(images.dropped_anchors(), 0);
+
+        // The alternate screen is one of those rules too: it loses the grid the
+        // anchors came from, not an image that has no anchor (S9.2).
+        images.follow_alt_screen(true);
+        assert!(!images.is_empty(), "the alternate screen kept it");
+        images.follow_alt_screen(false);
+        assert!(!images.is_empty(), "and so did going back");
+
+        // The same rules still drop an image that *has* an anchor when it loses it.
+        let drawn_line = {
+            engine.process(&kitty_zeros(16, 16, "i=8"));
+            assert_eq!(images.intake(&mut engine, image_metrics(), true), 1);
+            images
+                .items()
+                .last()
+                .expect("the drawn image")
+                .0
+                .anchor_line
+        };
+        images.remove_before(drawn_line + 1);
+        assert_eq!(images.items().count(), 0, "the anchored image is gone");
+        assert_eq!(images.dropped_anchors(), 1);
+        assert!(!images.is_empty(), "only the stored image is left");
+
+        // And its pixels are still there for a later placement.
+        engine.process(b"\x1b_Ga=p,i=7\x1b\\");
+        assert_eq!(images.intake(&mut engine, image_metrics(), true), 0);
+        assert_eq!(images.items().count(), 1);
     }
 
     #[test]
@@ -3162,6 +4206,150 @@ mod tests {
     }
 
     #[test]
+    fn replacing_the_oldest_image_with_bigger_pixels_evicts_it_instead_of_panicking() {
+        // A replacement that outgrows the budget evicts from the front like any
+        // insert, and the front can be the image being replaced. The pixels of an
+        // evicted placement are simply gone, and that is counted — before this was
+        // checked, the index arithmetic underflowed and took the terminal down.
+        const ID_1: &[u8] = b"\x1b_Ga=T,f=32,s=2,v=2,i=1;AAAAAAAAAAAAAAAAAAAAAA==\x1b\\";
+        const ID_2: &[u8] = b"\x1b_Ga=T,f=32,s=2,v=2,i=2;AAAAAAAAAAAAAAAAAAAAAA==\x1b\\";
+        // 5x1 RGBA is 20 bytes: it fits the 32-byte budget on its own, but not
+        // together with the 16 bytes of image 2.
+        const BIGGER_ID_1: &[u8] = b"\x1b_Ga=T,f=32,s=5,v=1,i=1;AAAAAAAAAAAAAAAAAAAAAAAAAAA=\x1b\\";
+
+        let mut engine = image_engine();
+        let mut images =
+            SessionImages::with_budget(SessionId::from_raw(34), engine.line_range().0, 32);
+        engine.process(ID_1);
+        assert_eq!(images.intake(&mut engine, image_metrics(), true), 1);
+        engine.process(ID_2);
+        assert_eq!(images.intake(&mut engine, image_metrics(), true), 1);
+
+        engine.process(BIGGER_ID_1);
+        assert_eq!(
+            images.intake(&mut engine, image_metrics(), true),
+            0,
+            "the replacement of an evicted image anchors nothing new"
+        );
+        let kept: Vec<usize> = images
+            .items()
+            .map(|(_, _, pixels)| pixels.rgba.len())
+            .collect();
+        assert_eq!(
+            kept,
+            vec![16],
+            "only the image that was not replaced survives"
+        );
+        assert_eq!(
+            images.dropped_anchors(),
+            1,
+            "the anchor the replacement evicted is counted"
+        );
+    }
+
+    #[test]
+    fn the_same_image_id_replaces_its_pixels_instead_of_adding_an_anchor() {
+        // S3.3: kitty lets a sender re-transmit an image under an id it already
+        // used — that is how a program updates a picture in place. The anchor and
+        // its placement stay where they were, the pixels change, and the texture
+        // key is renewed so the new bytes are uploaded once.
+        const FIRST: &[u8] = b"\x1b_Ga=T,f=32,s=2,v=2,i=42;AAAAAAAAAAAAAAAAAAAAAA==\x1b\\";
+        const SECOND: &[u8] = b"\x1b_Ga=T,f=32,s=2,v=2,i=42;/////////////////////w==\x1b\\";
+
+        let mut engine = image_engine();
+        let mut images = SessionImages::new(SessionId::from_raw(31), engine.line_range().0);
+
+        engine.process(FIRST);
+        assert_eq!(images.intake(&mut engine, image_metrics(), true), 1);
+        let (line, first_id, first_pixel) = {
+            let (placement, id, pixels) = images.items().next().expect("one image");
+            (placement.anchor_line, id, pixels.rgba[0])
+        };
+        assert_eq!(first_pixel, 0);
+
+        engine.process(SECOND);
+        assert_eq!(
+            images.intake(&mut engine, image_metrics(), true),
+            0,
+            "the pixels were replaced, no second image was anchored"
+        );
+        let kept: Vec<(i32, u64, u8)> = images
+            .items()
+            .map(|(placement, id, pixels)| (placement.anchor_line, id, pixels.rgba[0]))
+            .collect();
+        assert_eq!(kept.len(), 1, "still one image");
+        assert_eq!(kept[0].0, line, "the anchor did not move");
+        assert_eq!(kept[0].2, 0xff, "the pixels are the new ones");
+        assert_ne!(kept[0].1, first_id, "a new texture key forces one upload");
+    }
+
+    #[test]
+    fn an_image_without_an_id_is_never_replaced() {
+        // Two transfers that name no image are two images: there is no id to match
+        // them by, and guessing by position would make a program that draws the
+        // same picture twice show it once.
+        let mut engine = image_engine();
+        let mut images = SessionImages::new(SessionId::from_raw(32), engine.line_range().0);
+
+        engine.process(KITTY_IMAGE);
+        assert_eq!(images.intake(&mut engine, image_metrics(), true), 1);
+        engine.process(KITTY_IMAGE);
+        assert_eq!(images.intake(&mut engine, image_metrics(), true), 1);
+        assert_eq!(images.items().count(), 2);
+    }
+
+    #[test]
+    fn a_replacement_that_outgrows_the_budget_evicts_and_counts_the_oldest() {
+        // S3.5: the budget applies to the registration, and a replacement can make
+        // an image bigger. The rebuild then evicts from the front like any insert,
+        // and the anchor it loses is counted instead of vanishing silently.
+        const SMALL_42: &[u8] = b"\x1b_Ga=T,f=32,s=1,v=1,i=42;AAAAAA==\x1b\\";
+        const SMALL_43: &[u8] = b"\x1b_Ga=T,f=32,s=2,v=2,i=43;AAAAAAAAAAAAAAAAAAAAAA==\x1b\\";
+        const SMALL_44: &[u8] = b"\x1b_Ga=T,f=32,s=2,v=2,i=44;AAAAAAAAAAAAAAAAAAAAAA==\x1b\\";
+        const GROWN_43: &[u8] = b"\x1b_Ga=T,f=32,s=4,v=4,i=43;EREREREREREREREREREREREREREREREREREREREREREREREREREREREREREREREREREREREREREREREREREREQ==\x1b\\";
+
+        let mut engine = image_engine();
+        // The three originals are 4, 16 and 16 bytes, well under an 80-byte budget;
+        // the replacement is 64, which fits on its own but pushes the total to 84.
+        let mut images =
+            SessionImages::with_budget(SessionId::from_raw(33), engine.line_range().0, 80);
+
+        engine.process(SMALL_42);
+        assert_eq!(images.intake(&mut engine, image_metrics(), true), 1);
+        engine.process(SMALL_43);
+        assert_eq!(images.intake(&mut engine, image_metrics(), true), 1);
+        engine.process(SMALL_44);
+        assert_eq!(images.intake(&mut engine, image_metrics(), true), 1);
+        assert_eq!(
+            images.dropped_anchors(),
+            0,
+            "every original fits the budget"
+        );
+
+        engine.process(GROWN_43);
+        assert_eq!(
+            images.intake(&mut engine, image_metrics(), true),
+            0,
+            "the replacement anchors nothing new"
+        );
+        let kept: Vec<usize> = images
+            .items()
+            .map(|(_, _, pixels)| pixels.rgba.len())
+            .collect();
+        assert_eq!(
+            kept,
+            vec![64, 16],
+            "the rebuilt pixels stay paired with their placements and only the \
+             oldest anchor makes room for the growth"
+        );
+        assert_eq!(
+            images.dropped_anchors(),
+            1,
+            "the anchor the rebuild evicted is counted"
+        );
+    }
+
+    #[test]
     fn a_captured_kitty_image_is_anchored_and_drawn() {
         let mut engine = image_engine();
         let mut images = SessionImages::new(SessionId::from_raw(11), engine.line_range().0);
@@ -3187,6 +4375,46 @@ mod tests {
     }
 
     #[test]
+    fn a_transfer_without_display_stores_without_drawing() {
+        // S9.1: `a=t` only transmits. The image waits in the registry with no
+        // placement, and it is the later `a=p` that draws it — a client that
+        // transmits and then places must not paint twice, once at the cursor.
+        let mut engine = image_engine();
+        let mut images = SessionImages::new(SessionId::from_raw(66), engine.line_range().0);
+
+        engine.process(&kitty_zeros_as("t", 16, 16, "i=7"));
+        assert_eq!(
+            images.intake(&mut engine, image_metrics(), true),
+            0,
+            "a transfer without display anchors nothing"
+        );
+        assert_eq!(images.items().count(), 0, "and draws nothing");
+        assert!(
+            !images.is_empty(),
+            "but the image is registered, ready for a placement"
+        );
+
+        engine.process(b"\x1b_Ga=p,i=7\x1b\\");
+        assert_eq!(images.intake(&mut engine, image_metrics(), true), 0);
+        assert_eq!(
+            images.items().count(),
+            1,
+            "the placement draws the pixels the transfer registered"
+        );
+    }
+
+    #[test]
+    fn a_transfer_and_display_draws_immediately() {
+        // S9.1's other half, which must not change: `a=T` transmit and draw.
+        let mut engine = image_engine();
+        let mut images = SessionImages::new(SessionId::from_raw(67), engine.line_range().0);
+
+        engine.process(&kitty_zeros_as("T", 16, 16, "i=7"));
+        assert_eq!(images.intake(&mut engine, image_metrics(), true), 1);
+        assert_eq!(images.items().count(), 1);
+    }
+
+    #[test]
     fn images_are_discarded_without_decoding_when_the_option_is_off() {
         let mut engine = image_engine();
         let mut images = SessionImages::new(SessionId::from_raw(12), engine.line_range().0);
@@ -3197,6 +4425,61 @@ mod tests {
         assert!(
             engine.take_images().is_empty(),
             "the payloads are drained, not left to accumulate"
+        );
+    }
+
+    #[test]
+    fn a_placement_lands_where_the_program_moved_the_cursor() {
+        // S11.1-S11.4, the `rsille` shape (L19): save the cursor, move to the cell
+        // the picture belongs to, transfer, place, restore. The placement must land
+        // on the cell the program asked for, not on the prompt cursor `ESC 8` left.
+        const PLACEMENT: &[u8] = b"\x1b_Ga=p,i=3\x1b\\";
+
+        let mut stream = Vec::new();
+        stream.extend_from_slice(b"\x1b7");
+        stream.extend_from_slice(b"\x1b[3;5H");
+        stream.extend(kitty_zeros_as("T", 16, 16, "i=3"));
+        stream.extend_from_slice(PLACEMENT);
+        stream.extend_from_slice(b"\x1b8");
+
+        let mut engine = image_engine();
+        let mut images = SessionImages::new(SessionId::from_raw(68), engine.line_range().0);
+        let home = engine.cursor_point();
+        engine.process(&stream);
+        assert_eq!(images.intake(&mut engine, image_metrics(), true), 1);
+
+        let anchors: Vec<(i32, u16)> = images
+            .items()
+            .map(|(placement, _, _)| (placement.anchor_line, placement.column))
+            .collect();
+        assert_eq!(
+            anchors,
+            vec![(2, 4), (2, 4)],
+            "the transfer and the placement both land on row 3, column 5"
+        );
+        assert_eq!(
+            engine.cursor_point(),
+            home,
+            "and the restore still brings the cursor home"
+        );
+    }
+
+    #[test]
+    fn a_single_image_without_cursor_moves_draws_where_it_did_before() {
+        // S11.4: a read with one image and no cursor movement anchors exactly where
+        // the batch-wide snapshot used to put it.
+        let mut engine = image_engine();
+        let mut images = SessionImages::new(SessionId::from_raw(69), engine.line_range().0);
+
+        engine.process(b"text");
+        engine.process(&kitty_zeros(16, 16, ""));
+        assert_eq!(images.intake(&mut engine, image_metrics(), true), 1);
+
+        let (placement, _, _) = images.items().next().expect("one anchored image");
+        assert_eq!(
+            (placement.anchor_line, placement.column),
+            (0, 4),
+            "the cursor after `text`, which is where it was before this change too"
         );
     }
 
@@ -3240,6 +4523,105 @@ mod tests {
     }
 
     #[test]
+    fn a_placement_for_a_known_image_draws_it_again_without_new_pixels() {
+        // S3.2: `a=p` names an image that already arrived and only adds a placement.
+        // The pixels are not decoded again, so both placements draw one texture.
+        const TRANSFER: &[u8] = b"\x1b_Ga=T,f=32,s=2,v=2,i=7;AAAAAAAAAAAAAAAAAAAAAA==\x1b\\";
+        const PLACEMENT: &[u8] = b"\x1b_Ga=p,i=7\x1b\\";
+
+        let mut engine = image_engine();
+        let mut images = SessionImages::new(SessionId::from_raw(34), engine.line_range().0);
+
+        engine.process(TRANSFER);
+        assert_eq!(images.intake(&mut engine, image_metrics(), true), 1);
+
+        // The second placement lands on another line: no new image, no new pixels.
+        engine.process(b"\n\r");
+        engine.process(PLACEMENT);
+        assert_eq!(
+            images.intake(&mut engine, image_metrics(), true),
+            0,
+            "a placement anchors no image"
+        );
+        assert_eq!(images.dropped_anchors(), 0);
+
+        let drawn: Vec<(i32, u16, *const ImagePixels, u64)> = images
+            .items()
+            .map(|(placement, id, pixels)| {
+                (
+                    placement.anchor_line,
+                    placement.column,
+                    Arc::as_ptr(pixels),
+                    id,
+                )
+            })
+            .collect();
+        assert_eq!(drawn.len(), 2, "one image, two placements");
+        assert_ne!(
+            drawn[0].0, drawn[1].0,
+            "the second placement sits at the cursor line it arrived on"
+        );
+        assert_eq!(
+            drawn[0].2, drawn[1].2,
+            "both placements draw the same decoded pixels"
+        );
+        assert_eq!(
+            drawn[0].3, drawn[1].3,
+            "and the same texture key, so nothing is uploaded twice"
+        );
+    }
+
+    #[test]
+    fn a_placement_for_an_unknown_image_is_dropped_and_counted() {
+        // S3.4 and S3.9: a placement that names an image the registry never
+        // received has nothing to draw, so it is discarded and counted instead of
+        // creating half an image.
+        let mut engine = image_engine();
+        let mut images = SessionImages::new(SessionId::from_raw(35), engine.line_range().0);
+
+        engine.process(b"\x1b_Ga=p,i=99\x1b\\");
+        assert_eq!(images.intake(&mut engine, image_metrics(), true), 0);
+        assert!(images.is_empty(), "an unknown image draws nothing");
+        assert_eq!(images.items().count(), 0);
+        assert_eq!(
+            images.dropped_anchors(),
+            1,
+            "the discarded placement is counted, not swallowed"
+        );
+    }
+
+    #[test]
+    fn a_placement_for_a_replaced_image_keeps_the_new_pixels() {
+        // S3.3 with S3.2: a replacement changes the image, not the registration, so
+        // every placement of that id draws the new pixels.
+        const FIRST: &[u8] = b"\x1b_Ga=T,f=32,s=2,v=2,i=44;AAAAAAAAAAAAAAAAAAAAAA==\x1b\\";
+        const PLACEMENT: &[u8] = b"\x1b_Ga=p,i=44\x1b\\";
+        const SECOND: &[u8] = b"\x1b_Ga=T,f=32,s=2,v=2,i=44;/////////////////////w==\x1b\\";
+
+        let mut engine = image_engine();
+        let mut images = SessionImages::new(SessionId::from_raw(36), engine.line_range().0);
+
+        engine.process(FIRST);
+        images.intake(&mut engine, image_metrics(), true);
+        engine.process(b"\n\r");
+        engine.process(PLACEMENT);
+        images.intake(&mut engine, image_metrics(), true);
+        assert_eq!(images.items().count(), 2);
+
+        engine.process(SECOND);
+        images.intake(&mut engine, image_metrics(), true);
+        let drawn: Vec<u8> = images
+            .items()
+            .map(|(_, _, pixels)| pixels.rgba[0])
+            .collect();
+        assert_eq!(
+            drawn,
+            vec![0xff, 0xff],
+            "both placements draw the replaced pixels"
+        );
+    }
+
+    #[test]
     fn an_image_sequence_does_not_reach_the_grid_as_text() {
         let mut engine = image_engine();
         engine.process(KITTY_IMAGE);
@@ -3249,6 +4631,313 @@ mod tests {
             "",
             "the payload is captured, not printed"
         );
+    }
+
+    // --- kitty control actions (S5) ---------------------------------------
+
+    /// A kitty `a=q` asking about `image_id`, with an optional quiet level.
+    fn kitty_query(image_id: u32, quiet: Option<u8>) -> Vec<u8> {
+        match quiet {
+            Some(quiet) => format!("\x1b_Ga=q,i={image_id},q={quiet}\x1b\\"),
+            None => format!("\x1b_Ga=q,i={image_id}\x1b\\"),
+        }
+        .into_bytes()
+    }
+
+    /// A kitty `a=d` for `image_id` with no `d=`, which is the id-only selector.
+    fn kitty_delete(image_id: u32) -> Vec<u8> {
+        format!("\x1b_Ga=d,i={image_id}\x1b\\").into_bytes()
+    }
+
+    /// A 2x2 raw RGBA kitty image under the id `image_id`.
+    fn kitty_image(image_id: u32) -> Vec<u8> {
+        kitty_zeros(2, 2, &format!("i={image_id}"))
+    }
+
+    /// The probe every client sends to find out whether this terminal speaks kitty
+    /// graphics: a query carrying a real 1x1 RGB image.
+    fn kitty_query_probe(image_id: u32, quiet: Option<u8>) -> Vec<u8> {
+        let quiet = quiet.map(|quiet| format!(",q={quiet}")).unwrap_or_default();
+        format!("\x1b_Ga=q,i={image_id},s=1,v=1,f=24,t=d{quiet};AAAA\x1b\\").into_bytes()
+    }
+
+    #[test]
+    fn a_query_probe_answers_ok_and_stores_nothing() {
+        // S5.1: `a=q` is "can you load this?", so the payload decides the word. The
+        // id is echoed, never looked up, and the image is not kept — a client's
+        // feature probe must never leave anything behind.
+        let mut engine = image_engine();
+        let mut images = SessionImages::new(SessionId::from_raw(51), engine.line_range().0);
+
+        engine.process(&kitty_query_probe(8, None));
+        assert_eq!(
+            images.intake(&mut engine, image_metrics(), true),
+            0,
+            "a query anchors no image"
+        );
+        assert_eq!(
+            images.take_replies(),
+            vec![b"\x1b_Gi=8;OK\x1b\\".to_vec()],
+            "the answer is the id plus OK, never ENOENT for an id nobody stored"
+        );
+        assert_eq!(images.items().count(), 0, "a query stores nothing");
+    }
+
+    #[test]
+    fn a_query_with_an_undecodable_payload_answers_einval() {
+        // The failure word names the problem with a fixed string: nothing the sender
+        // wrote ever reaches the bytes sent to the PTY (S5.6).
+        let mut engine = image_engine();
+        let mut images = SessionImages::new(SessionId::from_raw(52), engine.line_range().0);
+
+        engine.process(b"\x1b_Ga=q,i=9;ZZZZ\x1b\\");
+        assert_eq!(images.intake(&mut engine, image_metrics(), true), 0);
+        assert_eq!(
+            images.take_replies(),
+            vec![b"\x1b_Gi=9;EINVAL:invalid image data\x1b\\".to_vec()]
+        );
+        assert_eq!(images.items().count(), 0);
+    }
+
+    #[test]
+    fn a_query_with_q_2_answers_nothing() {
+        // S5.3: `q=2` is the sender saying it wants no answer at all, and that holds
+        // for the error case too — silence is the point of the level.
+        let mut engine = image_engine();
+        let mut images = SessionImages::new(SessionId::from_raw(53), engine.line_range().0);
+
+        engine.process(&kitty_image(7));
+        images.intake(&mut engine, image_metrics(), true);
+        engine.process(&kitty_query(7, Some(2)));
+        engine.process(&kitty_query(8, Some(2)));
+        assert_eq!(images.intake(&mut engine, image_metrics(), true), 0);
+        assert!(
+            images.take_replies().is_empty(),
+            "q=2 is answered with silence for a known and an unknown image alike"
+        );
+        assert_eq!(images.dropped_replies(), 0, "nothing was refused either");
+    }
+
+    #[test]
+    fn a_query_with_q_1_answers_only_the_error() {
+        // S5.3: `q=1` is "answer only if something went wrong", and what can go
+        // wrong is the load, not the id being unknown.
+        let mut engine = image_engine();
+        let mut images = SessionImages::new(SessionId::from_raw(54), engine.line_range().0);
+
+        engine.process(&kitty_query_probe(7, Some(1)));
+        assert_eq!(images.intake(&mut engine, image_metrics(), true), 0);
+        assert!(
+            images.take_replies().is_empty(),
+            "the payload loaded, so q=1 stays silent"
+        );
+
+        engine.process(b"\x1b_Ga=q,i=8,q=1;ZZZZ\x1b\\");
+        assert_eq!(images.intake(&mut engine, image_metrics(), true), 0);
+        assert_eq!(
+            images.take_replies(),
+            vec![b"\x1b_Gi=8;EINVAL:invalid image data\x1b\\".to_vec()],
+            "the failed load is the case q=1 exists for"
+        );
+    }
+
+    #[test]
+    fn the_reply_queue_is_bounded() {
+        // S5.6: the channel is capped per intake call, because it is the one place
+        // where untrusted bytes get written into a program's PTY. The answers that do
+        // not fit are dropped and counted instead of queueing without limit.
+        let mut engine = image_engine();
+        let mut images = SessionImages::new(SessionId::from_raw(55), engine.line_range().0);
+
+        engine.process(&kitty_image(7));
+        images.intake(&mut engine, image_metrics(), true);
+
+        for _ in 0..9 {
+            engine.process(&kitty_query_probe(7, None));
+        }
+        assert_eq!(images.intake(&mut engine, image_metrics(), true), 0);
+
+        let replies = images.take_replies();
+        assert_eq!(replies.len(), MAX_REPLIES_PER_CALL, "eight of nine fit");
+        assert!(
+            replies
+                .iter()
+                .all(|reply| reply == b"\x1b_Gi=7;OK\x1b\\" && reply.len() <= MAX_REPLY_BYTES),
+            "every answer is one whole sequence within the byte bound"
+        );
+        assert_eq!(
+            images.dropped_replies(),
+            1,
+            "the answer that did not fit is counted, not forgotten"
+        );
+        assert_eq!(
+            images.dropped_anchors(),
+            0,
+            "a dropped answer is not a lost anchor"
+        );
+    }
+
+    #[test]
+    fn a_reply_never_carries_bytes_from_the_payload() {
+        // S5.6 and D3: this is the only path that writes bytes into a program's PTY,
+        // so the answer is built from the numeric `i=` and a fixed word and from
+        // nothing else. A payload full of separators, terminators and words that look
+        // like answers must not reach it.
+        let mut engine = image_engine();
+        let mut images = SessionImages::new(SessionId::from_raw(56), engine.line_range().0);
+
+        engine.process(&kitty_image(7));
+        images.intake(&mut engine, image_metrics(), true);
+
+        // A payload that claims to be an answer, with `;` separators and text in it.
+        // It is not a valid image, so the load fails — and the failure word is still a
+        // fixed string that carries none of it.
+        engine.process(b"\x1b_Ga=q,i=7;ENOENT;\x1b\\\x1b]0;pwned\x07;text\x1b\\");
+        assert_eq!(images.intake(&mut engine, image_metrics(), true), 0);
+        assert_eq!(
+            images.take_replies(),
+            vec![b"\x1b_Gi=7;EINVAL:invalid image data\x1b\\".to_vec()],
+            "exactly one answer, built from the id and the fixed word"
+        );
+
+        // The same payload against an id nobody registered: the word depends on the
+        // payload, never on what is stored, so the shape is identical.
+        engine.process(b"\x1b_Ga=q,i=99;OK;text-here\x1b\\");
+        assert_eq!(images.intake(&mut engine, image_metrics(), true), 0);
+        let replies = images.take_replies();
+        assert_eq!(
+            replies,
+            vec![b"\x1b_Gi=99;EINVAL:invalid image data\x1b\\".to_vec()]
+        );
+        let text = String::from_utf8(replies.concat()).expect("ascii answers");
+        for smuggled in ["text", "pwned", ";;", "\x07"] {
+            assert!(
+                !text.contains(smuggled),
+                "the answer carries no payload byte: {smuggled:?} in {text:?}"
+            );
+        }
+        assert_eq!(
+            text.matches(';').count(),
+            1,
+            "the only separator is the one the protocol requires"
+        );
+    }
+
+    #[test]
+    fn a_delete_removes_the_image_everywhere_and_counts_the_anchors() {
+        // S5.8 and D4: the deletion is immediate across the whole buffer, so the
+        // placement that scrolled into the history goes with the one on screen, and
+        // the anchors it removed are counted.
+        let mut engine = image_engine();
+        let mut images = SessionImages::new(SessionId::from_raw(57), engine.line_range().0);
+
+        engine.process(&kitty_image(7));
+        assert_eq!(images.intake(&mut engine, image_metrics(), true), 1);
+
+        // Ten new lines on a five-row screen push that anchor into the scrollback and
+        // leave the cursor ten lines below it.
+        engine.process(b"\r\n\r\n\r\n\r\n\r\n\r\n\r\n\r\n\r\n\r\n");
+        images.intake(&mut engine, image_metrics(), true);
+        engine.process(b"\x1b_Ga=p,i=7\x1b\\");
+        assert_eq!(images.intake(&mut engine, image_metrics(), true), 0);
+
+        let anchored: Vec<i32> = images.items().map(|(p, _, _)| p.anchor_line).collect();
+        assert_eq!(anchored.len(), 2, "one image, two placements");
+        assert!(
+            anchored[0] < 0,
+            "the first placement scrolled into the history"
+        );
+        assert_eq!(
+            anchored[1],
+            engine.cursor_point().line.0,
+            "the second one is where the cursor is now"
+        );
+        assert_eq!(images.dropped_anchors(), 0);
+
+        engine.process(&kitty_delete(7));
+        assert_eq!(
+            images.intake(&mut engine, image_metrics(), true),
+            0,
+            "a delete anchors nothing"
+        );
+        assert_eq!(images.items().count(), 0, "no placement survives it");
+        assert!(images.is_empty(), "the image and its pixels are released");
+        assert_eq!(
+            images.dropped_anchors(),
+            2,
+            "the anchors the deletion removed are counted"
+        );
+    }
+
+    #[test]
+    fn deleting_with_the_uppercase_selector_removes_the_image() {
+        // S9.6: kitty spells the same selectors in both cases — `d=A` is `d=a` and
+        // `d=I` is `d=i`. This terminal always frees the pixels, so the case only
+        // decides which images the delete names, never how much it releases.
+        let mut engine = image_engine();
+        let mut images = SessionImages::new(SessionId::from_raw(68), engine.line_range().0);
+
+        engine.process(&kitty_image(7));
+        assert_eq!(images.intake(&mut engine, image_metrics(), true), 1);
+        engine.process(b"\x1b_Ga=d,d=I,i=7\x1b\\");
+        assert_eq!(images.intake(&mut engine, image_metrics(), true), 0);
+        assert!(images.is_empty(), "the named image is gone");
+        assert_eq!(images.dropped_anchors(), 1);
+
+        engine.process(&kitty_image(8));
+        engine.process(&kitty_image(9));
+        assert_eq!(images.intake(&mut engine, image_metrics(), true), 2);
+        engine.process(b"\x1b_Ga=d,d=A\x1b\\");
+        assert_eq!(images.intake(&mut engine, image_metrics(), true), 0);
+        assert!(images.is_empty(), "the uppercase all-selector clears them");
+        assert_eq!(images.dropped_anchors(), 3);
+    }
+
+    #[test]
+    fn a_delete_of_an_unknown_image_counts_nothing() {
+        // S5.8: a delete for an id the registry never held removes no anchor, so it
+        // must not inflate the counter that reports lost anchors either.
+        let mut engine = image_engine();
+        let mut images = SessionImages::new(SessionId::from_raw(58), engine.line_range().0);
+
+        engine.process(&kitty_image(7));
+        assert_eq!(images.intake(&mut engine, image_metrics(), true), 1);
+
+        engine.process(&kitty_delete(99));
+        assert_eq!(images.intake(&mut engine, image_metrics(), true), 0);
+        assert_eq!(images.items().count(), 1, "the other image is untouched");
+        assert_eq!(images.dropped_anchors(), 0);
+
+        // An explicit `d=a` with nothing to delete counts nothing either.
+        engine.process(&kitty_delete(7));
+        images.intake(&mut engine, image_metrics(), true);
+        engine.process(b"\x1b_Ga=d,d=a\x1b\\");
+        assert_eq!(images.intake(&mut engine, image_metrics(), true), 0);
+        assert!(images.is_empty());
+        assert_eq!(
+            images.dropped_anchors(),
+            1,
+            "only the anchor of the image that existed is counted"
+        );
+    }
+
+    #[test]
+    fn a_transfer_and_a_placement_produce_no_replies() {
+        // S5.6 preserves the previous behaviour of everything that is not a query:
+        // only `a=q` puts bytes in the reply queue, so a program that never asks is
+        // never answered.
+        let mut engine = image_engine();
+        let mut images = SessionImages::new(SessionId::from_raw(59), engine.line_range().0);
+
+        engine.process(&kitty_image(7));
+        assert_eq!(images.intake(&mut engine, image_metrics(), true), 1);
+        engine.process(b"\x1b_Ga=p,i=7\x1b\\");
+        assert_eq!(images.intake(&mut engine, image_metrics(), true), 0);
+        engine.process(b"\x1b_Ga=d,i=99\x1b\\");
+        assert_eq!(images.intake(&mut engine, image_metrics(), true), 0);
+
+        assert!(images.take_replies().is_empty());
+        assert_eq!(images.dropped_replies(), 0);
     }
 }
 
