@@ -12,7 +12,7 @@ con specs `S#` y slices, como se hizo con `astraterm-terminal-capabilities.md`.
 Rama `main`. **801 tests** (`cargo test --workspace`), `cargo clippy --workspace
 --all-targets` sin advertencias, `cargo fmt --check` limpio.
 
-Versión en el árbol: **1.4.0** (la ventana askpass). Quedan pendientes de commitear el
+Versión en el árbol: **1.5.0** (kitty graphics completo y reenvío del ratón). Quedan pendientes de commitear el
 `pkgver` del PKGBUILD y el borrado del enlace en `uninstall.sh`, y después el tag `v1.4.0`
 sobre el último de esos commits, para que `git verify-tag v$pkgver` describa el árbol que
 el paquete compila. Cada release lleva su sección en `CHANGELOG.md` y el tag
@@ -63,9 +63,12 @@ Ya implementado y cerrado:
 | Copy-on-select a la selección primaria y botón central (B7) | `428ebab`                   |
 | Passthrough del PTY sin copia por lectura (B15, parcial)     | `d61cbc0`                   |
 | Precedencia del cursor: el programa manda (neovim)           | `102efa2`                   |
+| Kitty graphics completo: acciones, colocación, capas, anclaje | `0229636`…`93d9ad9` (1.5.0)     |
+| Reenvío del movimiento del ratón (arrastrar)                 | `0d81e0a` (1.5.0)               |
 
-De la lista de mejoras B1–B18 de este documento, **solo las notificaciones OSC 9/777
-y el kitty por chunks están hechas**. Todo lo demás sigue pendiente.
+De la lista de mejoras B1–B18 de este documento, las notificaciones OSC 9/777 y el kitty
+por chunks están hechas, y **1.5.0 cerró el resto del protocolo de gráficos que hacía
+falta para clientes reales** (ver B24 para lo que aún queda fuera).
 
 ---
 
@@ -432,6 +435,31 @@ flag. Coste S, riesgo de romper atajos si se hace mal.
 - **Coste**: M.
 - **Verificación**: pegar una captura en un programa que soporte el protocolo y ver la
   imagen; y en uno que no, comprobar que sigue llegando la ruta.
+
+### B24. Lo que aún queda fuera del protocolo kitty graphics
+
+- **Por qué**: 1.5.0 lo deja completo para un cliente que dibuja imágenes, las coloca y las
+  borra —`a=T`/`a=t`/`a=p`/`a=q`/`a=d`, troceado, geometría, capas, anclaje—, pero un
+  cliente que pida más recibirá `Unsupported` sin explicación. Conviene saber qué es y
+  cuánto cuesta antes de que lo pida alguien.
+- **Qué falta**: animación (`a=f`, `a=a`, `a=c`, con frames parciales, composición y
+  retardos); placeholders Unicode (`U=1` con `U+10EEEE` y diacríticos), que es lo que
+  necesitan neovim, emacs y tmux; colocaciones relativas (`P`, `Q`, `H`, `V`) y virtuales;
+  compresión `o=z`; paletas indexadas `f=8`/`f=16`; números de imagen `I=`; consulta de
+  capacidades `e=`; y los selectores de borrado distintos de `a` e `i`.
+- **Dónde**: `crates/terminal/src/image_decode.rs` (acciones y claves),
+  `crates/terminal/src/image.rs` (registro y colocaciones) y `crates/app/src/ui.rs`.
+- **Decisión pendiente de antes**: `t=f`, `t=t` y `t=s` (fichero, temporal y memoria
+  compartida) están deliberadamente fuera porque obligan al terminal a abrir rutas que le
+  señala un programa. Si algún día entran, es un slice propio con revisión de seguridad.
+- **Límites conocidos que no son funciones que falten**: una imagen con una colocación en
+  `z>0` y otra en `z<=0` se dibuja entera en una sola capa, porque el pase parte el búfer
+  por textura; y la ventana de origen se mide con las métricas de celda actuales, así que
+  una imagen que sobreviva a un cambio de fuente puede quedar recortada.
+- **Coste**: L la animación y los placeholders; S–M el resto.
+- **Verificación**: un visor que use la función concreta (`mpv` o `timg` para animación,
+  `image.nvim` o `chafa` en tmux para placeholders) y la lista de lo rechazado al día en
+  `docs/TERMINAL_COMPATIBILITY.md`.
 
 ---
 
