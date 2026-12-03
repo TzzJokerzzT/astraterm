@@ -7,6 +7,55 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.5.0] - 2026-12-03
+
+### Added
+
+- **The kitty graphics protocol is complete enough for real clients.** A program can now
+  transmit an image without drawing it (`a=t`) and place it later with `a=p`, ask the
+  terminal whether it even speaks the protocol (`a=q`, answered over the PTY with `OK` or
+  `EINVAL` and honouring the `q=` silence levels) and delete what it drew (`a=d`, with
+  `d=a`/`d=i` in either case). A placement honours `c`/`r` as a **cell box the image is
+  scaled into**, keeping the aspect ratio and letterboxing when both are given, picks its
+  source rectangle with `x`/`y`/`w`/`h`, shifts inside the anchor cell with `X`/`Y`, and
+  chooses a layer with `z`: below the text as always for absent or `0`, above it for
+  `z > 0`. One image can be drawn by as many placements as the program asks for, and they
+  cost the image's pixels once.
+- **Mouse motion is forwarded to programs that ask for it.** With any-event tracking
+  (`CSI ? 1003 h`) or drag tracking (`?1002h`) enabled, moving the pointer now reaches the
+  program with the button being held, deduplicated per cell so a drag cannot flood the
+  PTY. `Shift` still keeps the mouse for selection. This is what lets a program draw
+  something draggable — an interactive pet, a widget in a TUI — and receive the drag.
+
+### Changed
+
+- **Each image is anchored where its program asked, not where the read ended.** The
+  terminal feeds the parser in the stretches between captured sequences and samples the
+  cursor at each one, which is the same mechanism `OSC 133` marks already used. A program
+  that saves the cursor, moves it, draws and restores (the shape every client uses to
+  draw in a chosen cell) now gets its image on that cell. A synchronized-output block
+  (`CSI ? 2026 h`) is closed around the sample, because the core defers the grid while it
+  is open and the cursor would otherwise read as the block's start.
+- **Chunked kitty transfers are read the way the protocol specifies.** Only the first
+  chunk names the image; the rest carry `m` and optionally `q`, and a terminator with no
+  id closes the transfer in flight. Requiring the id on every chunk — which this
+  repository's own fixtures used to do — refused every transfer a real client sends.
+
+### Fixed
+
+- **Re-transmitting an `i=` already received replaces that image's pixels** instead of
+  anchoring a second copy, and an `i=` the registry does not hold is never replaced.
+- **A registry bound for the number of images.** The byte budget alone could not bound the
+  registry: the structure holding a 1x1 image costs far more than its four pixels, so
+  millions of tiny images fit "inside 64 MiB". There is now also a cap of 256 images, and
+  images that are registered but not drawn are evicted first.
+- **A replacement that grew the oldest image could take the terminal down** with an
+  underflow in the index arithmetic. It now evicts as any other insert and counts what it
+  dropped.
+- **Stale claims about image support** in `docs/TERMINAL_COMPATIBILITY.md`,
+  `docs/SECURITY.md` and this file's own history: chunked transfers, sixel HLS palettes
+  and the placement keys were documented as refused long after they worked.
+
 ## [1.4.0] - 2026-12-01
 
 ### Added
