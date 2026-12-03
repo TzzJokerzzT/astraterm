@@ -427,13 +427,14 @@ or the application.
 
   | Protocol | Accepted | Refused (`DecodeError::Unsupported`) |
   |---|---|---|
-  | kitty graphics (APC `ESC _ G`) | `a=T` / `a=t` with `f=100` (one PNG) or `f=24`/`f=32` (raw RGB/RGBA with `s=` and `v=`) | chunked transfers (`m=1`), any other format, query/put/delete actions |
+  | kitty graphics (APC `ESC _ G`) | `a=T` / `a=t` with `f=100` (one PNG) or `f=24`/`f=32` (raw RGB/RGBA with `s=` and `v=`), plus transfers chunked with `m=1` and keyed on `i=`, `a=p` to place an image that was already sent, `a=q` to ask whether an image is loaded (answered over the PTY), and `a=d` to delete one image or all of them; the placement and display hints (`c=`, `r=`, `x=`, `y=`, `X=`, `Y=`, `z=`, `p=`, `q=`, `C=`, `I=`, `S=`, `O=`, `H=`, `V=`) are parsed and validated | any other format, any other delete selector (`d=p`, `d=c`, `d=x`, `d=y`, `d=z`), the file and shared-memory transports (`t=f`, `t=t`, `t=s`), a Unicode placeholder (`U=1`), and any header key the decoder does not know |
   | iTerm2 inline image (`OSC 1337;File=`) | `name=`, `width=`, `height=`, `preserveAspectRatio=` arguments (parsed; the display ones are ignored) with a base64 PNG body | `inline=0` (download-only) |
-  | sixel (DCS `ESC P … q`) | RGB colour definitions (`#Pc;2;Pr;Pg;Pb`), raster attributes | HLS colour definitions (`#Pc;1;…`) |
+  | sixel (DCS `ESC P … q`) | RGB (`#Pc;2;Pr;Pg;Pb`) and HLS (`#Pc;1;Ph;Pl;Ps`) colour definitions, raster attributes | any other colour space |
 
   Limits, all enforced before any allocation: 8 MiB per payload, 4096 pixels on
-  either axis, 2048x2048 pixels (16 MiB RGBA) per image, and a 64 MiB decoded
-  budget per session with oldest-first eviction. An image occupies whole cells
+  either axis, 2048x2048 pixels (16 MiB RGBA) per image, a 64 MiB decoded
+  budget per session with oldest-first eviction, and at most 256 registered
+  images. An image occupies whole cells
   (`ceil(px / cell)` with the pane's font metrics) and is clipped to the pane, so
   it never overflows the grid or a neighbouring pane.
 
@@ -459,10 +460,45 @@ or the application.
     the two grids have independent line numbers. A program that draws images on
     the alternate screen keeps them only while it stays there. Those anchors are
     counted like any other anchor whose line does not exist on the shown grid.
-  - kitty image *placement* (`c=`, `r=`, `x=`, `y=`, `z=`, `p=`) is ignored: the
-    image is drawn at the cursor cell with the size its pixels imply.
-  - No delete/query actions (`a=d`, `a=q`), no animation, no multiple image
-    chunks, and nothing is ever downloaded from a URL or written to a file.
+  - kitty image *placement* is honoured: `c=` and `r=` set the size in cells and the image
+    is **scaled** to fit while keeping its aspect ratio — with only one of the two, the other
+    follows the aspect; with both, the image is centred in the box (letterboxed), never
+    stretched and never cropped. `x`, `y`, `w` and `h` pick the **source rectangle** in
+    pixels, `X` and `Y` shift the drawing inside the anchor cell, and the source rectangle
+    is composed with the clip against the pane.
+  - kitty `z=` picks the layer: absent or `0` stays **under** the text, as it always has,
+    `z > 0` is painted **over** the text, and `z < 0` stays under it, further back the more
+    negative it is. The pass is quads, lower images, glyphs, upper images.
+  - One image drawn by several placements can only be in one layer in a single frame: the
+    paint pass splits the image buffer by texture, so a placement with `z > 0` and another
+    with `z <= 0` of the *same* image end up on the same side. The image is never lost, only
+    layered differently from what it asked for.
+  - `a=t` **transmits without drawing** and `a=T` transmits and draws, as kitty defines
+    them: an `a=t` leaves the image registered with no placement, ready for a later
+    `a=p,i=<id>`. A registered image that is never placed costs budget but draws nothing,
+    and it is the first thing evicted when room is needed.
+  - A second transfer under an `i=` already received **replaces that image's pixels in
+    place**: the anchor and the cells it covers do not move, and nothing new is
+    registered. The texture is re-uploaded once and the old one released. An image the
+    protocol did not name (iTerm2, sixel, kitty without `i=`) is never replaced.
+  - An `a=p` under an `i=` already received draws the image **again, somewhere else**,
+    without re-sending its pixels. Several placements of one image cost what the image
+    costs: one entry against the byte budget. An `a=p` for an image that was never sent
+    draws nothing and is dropped.
+  - `a=d` deletes **immediately and everywhere**: the placements on screen and the ones in
+    the scrollback. `d=a`/`d=A` delete every image and `d=i`/`d=I` the one its `i=` names;
+    kitty's distinction between keeping and freeing the pixel data is not replicated, so a
+    delete always frees. An image left with no placement releases its pixels. Without `d=`,
+    an `a=d,i=<id>` deletes only that image; only an explicit `d=a` deletes every image.
+    That is a deliberate difference from kitty, which deletes everything by default: here
+    the destructive case has to be asked for.
+  - `a=q` answers `OK` when the payload attached to the query would have decoded, and
+    `EINVAL:invalid image data` when it would not — the id is echoed, never looked up,
+    because that is the probe a client uses to decide whether this terminal speaks the
+    protocol. The `q=` silence levels are honoured (`0` always, `1` only a failed load,
+    `2` never). The answers are bounded — at most 8 per batch, 512 bytes each — and are
+    built only from the image id and a fixed word, never from bytes the program sent.
+  - No animation, and nothing is ever downloaded from a URL or written to a file.
   - There is no clip rectangle for images in the renderer, so an image that is
     only partly on screen is cropped through its texture coordinates; the visible
     part is correct, the cropped part is not drawn at all.

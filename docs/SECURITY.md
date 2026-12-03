@@ -170,20 +170,29 @@ untrusted as any other terminal output, so the whole path is gated and bounded.
   the pixel buffer is sized, so a PNG header that claims 60000x60000 reserves
   nothing. Base64 is strict: an invalid alphabet, length or padding is refused,
   never guessed.
-- **Unsupported features are refused, not half-drawn.** A chunked kitty transfer
-  (`m=1`), a kitty format other than PNG or raw RGB/RGBA, an iTerm2 `inline=0`
-  download, and sixel HLS colour definitions all return
-  `DecodeError::Unsupported`. Decode errors are dropped silently: a malformed
-  sequence is an image that did not appear, never a panic and never a partial
-  grid.
+- **Unsupported features are refused, not half-drawn.** A kitty format other than
+  PNG or raw RGB/RGBA, a kitty action other than a plain transfer (`a=q`, `a=p`,
+  `a=d` and the animation actions), a kitty header key the decoder does not know,
+  the file and shared-memory transports (`t=f`, `t=t`, `t=s`), a Unicode
+  placeholder (`U=1`), an iTerm2 `inline=0` download, and a sixel colour space
+  other than RGB or HLS all return `DecodeError::Unsupported`.
+  Chunked kitty transfers (`m=1`) and sixel HLS are supported, under the bounds
+  above. A known key with a value that does not parse (`c=wide`, `z=near`) is
+  `Malformed`, with the key in the reason, rather than ignored. Decode errors
+  are dropped silently: a malformed sequence is an image that did not appear,
+  never a panic and never a partial grid.
 - **Nothing is fetched.** There is no network path and no file write on the image
   path: iTerm2's `inline=0` ("save the file instead of showing it") is refused, and
   no URL or path from a payload is ever opened. AstraTerm never downloads an
   image that a program names.
 - **Memory is bounded twice.** The anchoring store
   (`ImageStore`, `crates/terminal/src/image.rs`) holds at most 64 MiB of decoded
-  pixels per session and evicts the oldest image first; a single image larger than
-  the whole budget is refused. The GPU side has its own 64 MiB texture budget with
+  pixels per session and at most 256 registered images, evicting the oldest image
+  first; a single image larger than the whole budget is refused. The count is not
+  redundant: the byte budget cannot bound how many registrations there are,
+  because the structure that holds a 1x1 image costs far more than its four
+  pixels, so without it a program could register millions of tiny images inside a
+  budget that claims to bound memory. The GPU side has its own 64 MiB texture budget with
   least-recently-used eviction (`crates/renderer/src/texture.rs`).
 - **Lifecycle.** The store is cleared when the alternate screen is entered or
   left (the anchors name lines of the other grid), anchors that named discarded

@@ -18,7 +18,12 @@ S1.3 Los buffers en vuelo están acotados: un tope por transferencia, un tope ag
 S1.4 Un chunk final sin transferencia previa, o un id ausente cuando hace falta, devuelve
     `DecodeError`, nunca un resultado parcial.
 S1.5 Lo que hoy devuelve `Unsupported` sigue devolviéndolo: formatos raw distintos de
-    24/32, HLS sixel e iTerm2 `inline=0`.
+    24/32, HLS sixel e iTerm2 `inline=0`. *(Corrección posterior: HLS sixel no se quedó
+    en `Unsupported`. Se decodifica desde el slice de sixel — `hls_to_rgba` en
+    `crates/terminal/src/image_decode.rs:987`, cubierto por
+    `sixel_hls_palette_paints_the_encoded_colours`,
+    `sixel_hls_lightness_is_the_grey_ramp` y
+    `sixel_hls_hue_matches_the_rgb_form_of_the_same_colour`.)*
 
 S2. **El scanner no se desincroniza con un OSC malformado**, de B12.
 S2.1 Tras un `ESC ] 9 BEL` (introducer de notificación sin el `;`) el scanner vuelve a

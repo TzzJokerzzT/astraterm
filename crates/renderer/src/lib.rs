@@ -7,14 +7,15 @@
 //! * an instanced textured pipeline for terminal images, one draw call per image
 //!   texture, with a texture cache that keeps GPU memory bounded;
 //! * glyphon (wgpu + cosmic-text) for glyphs, with a shaped-row cache so unchanged
-//!   rows are never re-shaped. Glyphs are drawn last, so text stays on top of the
-//!   images behind it.
+//!   rows are never re-shaped. Glyphs are drawn after the images of the lower layer,
+//!   so text stays on top of the images behind it, and before the images of the
+//!   upper layer, which asked for `z > 0` and cover the text instead.
 //!
 //! One frame is composed of up to two layers: the mosaic, and an overlay layer
 //! drawn afterwards into the same target without clearing it. Within a layer the
-//! order is quads, images, glyphs; between layers the whole layer is ordered, so
-//! the glyph batch of the layer below cannot bleed through the background of the
-//! layer above.
+//! order is quads, the images under the glyphs, the glyphs, the images over them;
+//! between layers the whole layer is ordered, so the glyph batch of the layer below
+//! cannot bleed through the background of the layer above.
 //!
 //! The renderer knows nothing about panes, tabs or sessions: it consumes a [`Scene`]
 //! that the application composes from snapshots.
@@ -505,54 +506,72 @@ impl Renderer {
         // hands back exactly the instances it kept, so an evicted texture is not
         // drawn with stale pixels.
         //
-        // Both layers share one `prepare` call: it releases every resident texture
-        // that is not demanded, so preparing the layers separately would evict the
-        // mosaic's textures and re-upload them on the next frame.
-        let mut combined = Vec::new();
-        let layered_images = overlay.filter(|overlay| !overlay.images.is_empty());
-        let demands: &[ImageItem] = match layered_images {
-            Some(overlay) => {
-                combined.reserve(scene.images.len() + overlay.images.len());
-                combined.extend_from_slice(&scene.images);
-                combined.extend_from_slice(&overlay.images);
-                &combined
-            }
-            None => &scene.images,
-        };
+        // Both scenes, and both of their image layers, share one `prepare` call: it
+        // releases every resident texture that is not demanded, so preparing the
+        // layers separately would evict the mosaic's textures and re-upload them on
+        // the next frame.
+        let layered_overlay = overlay.filter(|overlay| !overlay.images.is_empty());
+        let overlay_images: &[ImageItem] = layered_overlay.map_or(&[], |overlay| &overlay.images);
+        let mut combined = Vec::with_capacity(scene.images.len() + overlay_images.len());
+        combined.extend_from_slice(&scene.images);
+        combined.extend_from_slice(overlay_images);
         let prepared = self.textures.prepare(
             &self.device,
             &self.queue,
             self.images.texture_layout(),
-            demands,
+            &combined,
         );
 
-        // The mosaic fills the front of the instance buffer; the overlay's images
-        // follow it. Each layer draws from its own buffer, so their ranges are
-        // rebased. Without an overlay every instance belongs to the mosaic, exactly
-        // as it did before layers existed.
+        // The mosaic fills the front of the instance list and the overlay's images
+        // follow it; inside each, the layer under the glyphs comes before the one over
+        // them, because that is the order the scene holds them in. Each scene draws
+        // from its own pipeline, so the overlay's ranges are rebased to its buffer and
+        // the mosaic's stay where `prepare` put them. Without an overlay every
+        // instance belongs to the mosaic, exactly as it did before layers existed.
         let total = prepared.instances.len() as u32;
-        let split = match layered_images {
+        let mosaic_end = match layered_overlay {
             Some(_) => split_point(&prepared.batches, &scene.images),
             None => total,
         };
+        // Where the mosaic's lower layer ends: the images `z` left under the glyphs.
+        let mosaic_mid = split_point(&prepared.batches, &scene.images[..scene.above_start]);
+        let overlay_mid = match layered_overlay {
+            Some(overlay) => split_point(&prepared.batches, &overlay.images[..overlay.above_start]),
+            None => 0,
+        }
+        .max(mosaic_end);
+
         self.images.upload(
             &self.device,
             &self.queue,
-            &prepared.instances[..split as usize],
+            &prepared.instances[..mosaic_end as usize],
             size,
         );
-        let mosaic_batches = resolve_batches(&self.textures, &prepared.batches, 0, split);
-        let overlay_batches = match layered_images {
+        let mosaic_below = resolve_batches(&self.textures, &prepared.batches, 0, mosaic_mid);
+        // Both mosaic layers are drawn from the one buffer `upload` just filled, so
+        // the upper layer keeps the instance indices the buffer already has.
+        let mosaic_above =
+            resolve_batches_in(&self.textures, &prepared.batches, mosaic_mid, mosaic_end, 0);
+        let (overlay_below, overlay_above) = match layered_overlay {
             Some(_) => {
                 self.overlay_images.upload(
                     &self.device,
                     &self.queue,
-                    &prepared.instances[split as usize..],
+                    &prepared.instances[mosaic_end as usize..],
                     size,
                 );
-                resolve_batches(&self.textures, &prepared.batches, split, total)
+                (
+                    resolve_batches(&self.textures, &prepared.batches, mosaic_end, overlay_mid),
+                    resolve_batches_in(
+                        &self.textures,
+                        &prepared.batches,
+                        overlay_mid,
+                        total,
+                        mosaic_end,
+                    ),
+                )
             }
-            None => Vec::new(),
+            None => (Vec::new(), Vec::new()),
         };
 
         // Only the items that reach a damaged strip are prepared: glyphon uploads every
@@ -626,8 +645,14 @@ impl Renderer {
             scene,
             overlay,
             &damage,
-            &mosaic_batches,
-            &overlay_batches,
+            LayerBatches {
+                below: &mosaic_below,
+                above: &mosaic_above,
+            },
+            LayerBatches {
+                below: &overlay_below,
+                above: &overlay_above,
+            },
             size,
         )?;
 
@@ -685,11 +710,14 @@ impl Renderer {
         scene: &Scene,
         overlay: Option<&Scene>,
         damage: &Damage,
-        mosaic_batches: &[texture::Batch<'_>],
-        overlay_batches: &[texture::Batch<'_>],
+        mosaic: LayerBatches<'_>,
+        overlay_images: LayerBatches<'_>,
         size: (u32, u32),
     ) -> Result<(), RendererError> {
         let canvas = self.canvas.as_ref().expect("the canvas exists");
+        // The paint order is a property of the scene, so it is decided once and every
+        // strip of the frame follows it.
+        let mosaic_order = paint::paint_order(scene);
         if damage.is_full() {
             let mut pass = encoder.begin_render_pass(&RenderPassDescriptor {
                 label: Some("astraterm-canvas-pass"),
@@ -712,11 +740,7 @@ impl Renderer {
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
-            self.quads.draw(&mut pass);
-            self.images.draw(&mut pass, mosaic_batches);
-            self.text_renderer
-                .render(&self.atlas, &self.viewport, &mut pass)
-                .map_err(|error| RendererError::Render(error.to_string()))?;
+            self.paint_stages(&mut pass, &mosaic_order, &mosaic)?;
         } else {
             // The strip instances were uploaded by the caller: one per damaged strip,
             // translating it to the scene's clear colour instead of blending onto what
@@ -744,17 +768,14 @@ impl Renderer {
                 pass.set_scissor_rect(x, y, width, height);
                 let strip = index as u32;
                 self.clear_strips.draw_slice(&mut pass, strip..strip + 1);
-                self.quads.draw(&mut pass);
-                self.images.draw(&mut pass, mosaic_batches);
-                self.text_renderer
-                    .render(&self.atlas, &self.viewport, &mut pass)
-                    .map_err(|error| RendererError::Render(error.to_string()))?;
+                self.paint_stages(&mut pass, &mosaic_order, &mosaic)?;
             }
         }
 
         // The overlay layer, drawn over the mosaic once every strip it shares with the
         // mosaic has been rebuilt, and clipped to the box it owns either way.
         if let Some(overlay) = overlay {
+            let overlay_order = paint::paint_order(overlay);
             if damage.is_full() {
                 let clip = match overlay.clip {
                     Some(rect) => scissor_rect(rect, size),
@@ -778,11 +799,7 @@ impl Renderer {
                         multiview_mask: None,
                     });
                     pass.set_scissor_rect(x, y, width, height);
-                    self.overlay_quads.draw(&mut pass);
-                    self.overlay_images.draw(&mut pass, overlay_batches);
-                    self.overlay_text
-                        .render(&self.atlas, &self.viewport, &mut pass)
-                        .map_err(|error| RendererError::Render(error.to_string()))?;
+                    self.paint_overlay_stages(&mut pass, &overlay_order, &overlay_images)?;
                 }
             } else {
                 for band in damage.bands() {
@@ -814,12 +831,54 @@ impl Renderer {
                         multiview_mask: None,
                     });
                     pass.set_scissor_rect(x, y, width, height);
-                    self.overlay_quads.draw(&mut pass);
-                    self.overlay_images.draw(&mut pass, overlay_batches);
-                    self.overlay_text
-                        .render(&self.atlas, &self.viewport, &mut pass)
-                        .map_err(|error| RendererError::Render(error.to_string()))?;
+                    self.paint_overlay_stages(&mut pass, &overlay_order, &overlay_images)?;
                 }
+            }
+        }
+        Ok(())
+    }
+
+    /// Paints one mosaic strip in the order [`paint::paint_order`] gives it.
+    ///
+    /// The two image layers are the same pipeline and the same instance buffer, drawn
+    /// once before the glyphs and once after them, so `z` costs a second draw call and
+    /// no second pipeline (S4.7).
+    fn paint_stages(
+        &self,
+        pass: &mut wgpu::RenderPass<'_>,
+        order: &[paint::PaintStage],
+        images: &LayerBatches<'_>,
+    ) -> Result<(), RendererError> {
+        for stage in order {
+            match stage {
+                paint::PaintStage::Quads => self.quads.draw(pass),
+                paint::PaintStage::Images => self.images.draw(pass, images.below),
+                paint::PaintStage::ImagesAbove => self.images.draw(pass, images.above),
+                paint::PaintStage::Glyphs => self
+                    .text_renderer
+                    .render(&self.atlas, &self.viewport, pass)
+                    .map_err(|error| RendererError::Render(error.to_string()))?,
+            }
+        }
+        Ok(())
+    }
+
+    /// The same order for one overlay strip, from the overlay's own pipelines.
+    fn paint_overlay_stages(
+        &self,
+        pass: &mut wgpu::RenderPass<'_>,
+        order: &[paint::PaintStage],
+        images: &LayerBatches<'_>,
+    ) -> Result<(), RendererError> {
+        for stage in order {
+            match stage {
+                paint::PaintStage::Quads => self.overlay_quads.draw(pass),
+                paint::PaintStage::Images => self.overlay_images.draw(pass, images.below),
+                paint::PaintStage::ImagesAbove => self.overlay_images.draw(pass, images.above),
+                paint::PaintStage::Glyphs => self
+                    .overlay_text
+                    .render(&self.atlas, &self.viewport, pass)
+                    .map_err(|error| RendererError::Render(error.to_string()))?,
             }
         }
         Ok(())
@@ -893,18 +952,52 @@ fn resolve_batches<'a>(
     from: u32,
     to: u32,
 ) -> Vec<texture::Batch<'a>> {
+    resolve_batches_in(textures, prepared, from, to, from)
+}
+
+/// The batches of `[from, to)`, their instance ranges rebased to `rebase`.
+///
+/// `rebase` is the instance the target pipeline's buffer starts at: `from` itself
+/// for a pipeline that holds only this layer, and `0` for the mosaic, whose one
+/// buffer holds both of its image layers.
+///
+/// A batch the cache merged across a boundary is cut instead of dropped, so a texture
+/// drawn on both sides of the cut is drawn on both sides and never vanishes.
+fn resolve_batches_in<'a>(
+    textures: &'a texture::TextureCache,
+    prepared: &[texture::BatchKey],
+    from: u32,
+    to: u32,
+    rebase: u32,
+) -> Vec<texture::Batch<'a>> {
     prepared
         .iter()
-        .filter(|batch| batch.range.start >= from && batch.range.end <= to)
         .filter_map(|batch| {
+            let start = batch.range.start.max(from);
+            let end = batch.range.end.min(to);
+            if end <= start || start < rebase {
+                return None;
+            }
             textures
                 .bind_group(batch.id)
                 .map(|bind_group| texture::Batch {
                     bind_group,
-                    range: (batch.range.start - from)..(batch.range.end - from),
+                    range: (start - rebase)..(end - rebase),
                 })
         })
         .collect()
+}
+
+/// The image instances one scene's two layers draw this frame.
+///
+/// The layers are two ranges of one uploaded instance list rather than two
+/// pipelines: the pass draws the lower one before the glyphs and the upper one after
+/// them, which is the whole of what `z` needs from the renderer (S4.7).
+struct LayerBatches<'a> {
+    /// The layer under the glyphs.
+    below: &'a [texture::Batch<'a>],
+    /// The layer over the glyphs, empty when no image asked for `z > 0`.
+    above: &'a [texture::Batch<'a>],
 }
 
 /// The scene as the GPU must see it.

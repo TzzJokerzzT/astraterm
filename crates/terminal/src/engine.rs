@@ -200,6 +200,20 @@ impl Default for EngineOptions {
     }
 }
 
+/// One image sequence and the cursor that was in force where it appeared.
+///
+/// S11: a client that draws in a chosen cell saves the cursor, moves it, draws and
+/// restores it, so the cursor at the end of the read belongs to the prompt and not
+/// to the picture. Sampling the cursor at the sequence's own displacement is what
+/// ties the image to the cell the program asked for (S11.1).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CapturedImage {
+    /// Cursor at the point of the stream where the sequence appeared.
+    pub cursor: Point,
+    /// The sequence itself, still raw and untrusted.
+    pub message: ImageMessage,
+}
+
 /// VT state plus grid for one session.
 pub struct TerminalEngine {
     term: Term<Listener>,
@@ -208,8 +222,18 @@ pub struct TerminalEngine {
     /// Pulls kitty graphics, iTerm2 inline images and sixel out of the stream
     /// before the VT parser sees them; the core parses none of them.
     images: ImageScanner,
-    /// Image sequences captured since the last [`Self::take_images`].
-    image_messages: Vec<ImageMessage>,
+    /// Image sequences captured since the last [`Self::take_images`], each with the
+    /// cursor that was in force where it appeared in the stream (S11.1).
+    image_messages: Vec<CapturedImage>,
+    /// Passthrough bytes already handed to the parser, which is the base the
+    /// scanner's absolute [`ImageMessage::offset`] is translated against.
+    passthrough_fed: usize,
+    /// Whether the application opened a synchronized-output block (`CSI ? 2026 h`)
+    /// and has not closed it yet (S11.5).
+    sync_update: bool,
+    /// Tail of the bytes already fed, so a `CSI ? 2026 h`/`l` split across two reads
+    /// is still recognised.
+    sync_scan: Vec<u8>,
     /// Splits `OSC 133` marks out of the stream in front of the VT parser, which
     /// has no hook for them.
     marks: ShellMarkScanner,
@@ -262,6 +286,9 @@ impl TerminalEngine {
             listener,
             images: ImageScanner::new(),
             image_messages: Vec::new(),
+            passthrough_fed: 0,
+            sync_update: false,
+            sync_scan: Vec::new(),
             marks: ShellMarkScanner::new(),
             semantic_marks: Vec::new(),
             measured_history: 0,
@@ -285,28 +312,30 @@ impl TerminalEngine {
             return;
         }
         let output = self.images.scan(bytes);
-        if !output.messages.is_empty() {
-            self.image_messages.extend(output.messages);
+        // S11.1-S11.3: the read is fed in the stretches between image sequences, so
+        // each one is anchored to the cursor that was in force when the program's
+        // bytes reached the parser there — not to the cursor the batch ends on, which
+        // is what a client that saves, moves, draws and restores would leave behind.
+        // This is the same mechanism the `OSC 133` marks already use.
+        let mut consumed = 0;
+        let base = self.passthrough_fed;
+        for message in output.messages {
+            // The scanner counts passthrough bytes since it was created, so that its
+            // displacement is the same however the stream is cut; the engine only has
+            // to translate it back into this call's slice (S11.2). A displacement
+            // outside the stretch this call produced (a broken scanner) is clamped
+            // rather than sliced out of range.
+            let offset = message
+                .offset
+                .saturating_sub(base)
+                .clamp(consumed, output.passthrough.len());
+            self.feed(&output.passthrough[consumed..offset]);
+            consumed = offset;
+            let cursor = self.committed_cursor();
+            self.image_messages.push(CapturedImage { cursor, message });
         }
-        if !output.passthrough.is_empty() {
-            // S1: `OSC 133` marks are cut out of the stream and recorded against
-            // the row the cursor is on when they arrive, so one read that carries
-            // several prompts puts each mark on its own row. The text between two
-            // marks is fed line by line, so a scroll is measured where it happens
-            // and the marks recorded before it stay on their content.
-            for piece in self.marks.split(&output.passthrough) {
-                match piece {
-                    ShellPiece::Text(text) => {
-                        for line in text.split_inclusive(|&byte| byte == b'\n') {
-                            self.parser.advance(&mut self.term, line);
-                            self.reanchor_marks();
-                        }
-                    }
-                    ShellPiece::Mark(mark) => self.record_mark(mark),
-                }
-            }
-            self.prune_marks();
-        }
+        self.feed(&output.passthrough[consumed..]);
+        self.passthrough_fed = base + output.passthrough.len();
         // Notifications go straight to the event sink: unlike images they carry no
         // payload for another subsystem, so `drain_events` is enough. Pushing them
         // after the parser keeps the events of one chunk in stream order.
@@ -319,7 +348,70 @@ impl TerminalEngine {
         self.dirty = true;
     }
 
-    /// Drains the image sequences captured since the last call.
+    /// Feeds one stretch of text to the VT parser and to the mark scanner.
+    ///
+    /// A chunk boundary is meaningless here: the scanner keeps partial image and
+    /// notification sequences across calls, and for any stream without them the
+    /// bytes reach the parser unchanged. `OSC 133` marks are cut out of the stream
+    /// and recorded against the row the cursor is on when they arrive, so one read
+    /// that carries several prompts puts each mark on its own row. The text between
+    /// two marks is fed line by line, so a scroll is measured where it happens and
+    /// the marks recorded before it stay on their content.
+    fn feed(&mut self, bytes: &[u8]) {
+        self.track_sync_update(bytes);
+        for piece in self.marks.split(bytes) {
+            match piece {
+                ShellPiece::Text(text) => {
+                    for line in text.split_inclusive(|&byte| byte == b'\n') {
+                        self.parser.advance(&mut self.term, line);
+                        self.reanchor_marks();
+                    }
+                }
+                ShellPiece::Mark(mark) => self.record_mark(mark),
+            }
+        }
+        self.prune_marks();
+    }
+
+    /// Follows the state of the synchronized-output block across fed bytes.
+    ///
+    /// The scanner removes image sequences but leaves ordinary text alone, so both
+    /// markers arrive here in order; whichever appears last decides.
+    fn track_sync_update(&mut self, bytes: &[u8]) {
+        const ON: &[u8] = b"\x1b[?2026h";
+        const OFF: &[u8] = b"\x1b[?2026l";
+        let mut scan = std::mem::take(&mut self.sync_scan);
+        scan.extend_from_slice(bytes);
+        let opened = scan.windows(ON.len()).rposition(|window| window == ON);
+        let closed = scan.windows(OFF.len()).rposition(|window| window == OFF);
+        match (opened, closed) {
+            (Some(opened), Some(closed)) => self.sync_update = opened > closed,
+            (Some(_), None) => self.sync_update = true,
+            (None, Some(_)) => self.sync_update = false,
+            (None, None) => {}
+        }
+        // One byte short of the marker so a split marker is still seen next time.
+        let keep = scan.len().saturating_sub(ON.len() - 1);
+        self.sync_scan = scan[keep..].to_vec();
+    }
+
+    /// The cursor the core has committed, ending a synchronized-output block if the
+    /// application left one open (S11.5).
+    ///
+    /// The core buffers the grid while `CSI ? 2026 h` is active, so `grid().cursor`
+    /// still points where the block started. Closing the block applies everything
+    /// pending — which is exactly what a placement needs to know where it goes — and
+    /// reopening it keeps the application's frame semantics.
+    fn committed_cursor(&mut self) -> Point {
+        if !self.sync_update {
+            return self.cursor_point();
+        }
+        self.feed(b"\x1b[?2026l\x1b[?2026h");
+        self.cursor_point()
+    }
+
+    /// Drains the image sequences captured since the last call, each with the
+    /// cursor that was in force when it arrived (S11.1).
     ///
     /// Notifications do not come through here: they are pushed as
     /// [`TerminalEvent::Notification`] and drained by [`Self::drain_events`].
@@ -327,7 +419,7 @@ impl TerminalEngine {
     /// Nothing is decoded or drawn yet (S5.1): the renderer slice turns these
     /// payloads into textures, and the anchoring model in [`crate::image`] places
     /// them on the grid.
-    pub fn take_images(&mut self) -> Vec<ImageMessage> {
+    pub fn take_images(&mut self) -> Vec<CapturedImage> {
         std::mem::take(&mut self.image_messages)
     }
 
@@ -1386,5 +1478,82 @@ mod cursor_precedence_tests {
                 blinking: true,
             }
         );
+    }
+}
+
+#[cfg(test)]
+mod image_anchor_tests {
+    use super::{EngineOptions, TerminalEngine};
+    use alacritty_terminal::index::{Column, Line, Point};
+
+    /// One 1x1 kitty transfer that registers and draws nothing by itself.
+    const IMAGE: &[u8] = b"\x1b_Ga=t,f=32,s=1,v=1;AAAA\x1b\\";
+
+    fn engine() -> TerminalEngine {
+        TerminalEngine::new(EngineOptions {
+            cols: 20,
+            rows: 6,
+            ..Default::default()
+        })
+    }
+
+    #[test]
+    fn an_image_is_anchored_where_the_cursor_was_when_it_arrived() {
+        // S11.1: the shape every client that draws in a chosen cell uses — save the
+        // cursor, move to the cell, draw, restore. The image belongs to the cell the
+        // program moved to, not to the prompt cursor `ESC 8` puts back afterwards.
+        let saved_restored = b"\x1b7\x1b[5;10H\x1b_Ga=t,f=32,s=1,v=1;AAAA\x1b\\\x1b8";
+        let mut engine = engine();
+        engine.process(saved_restored);
+
+        let captured = engine.take_images();
+        assert_eq!(captured.len(), 1, "one sequence, one captured image");
+        assert_eq!(
+            captured[0].cursor,
+            Point::new(Line(4), Column(9)),
+            "the row and column the program moved to, not the restored cursor"
+        );
+        assert_eq!(
+            engine.cursor_point(),
+            Point::new(Line(0), Column(0)),
+            "and `ESC 8` still brings the cursor back"
+        );
+    }
+
+    #[test]
+    fn an_image_inside_a_synchronized_block_is_anchored_at_the_moved_cursor() {
+        // S11.5: the core buffers the grid while `CSI ? 2026 h` is active, so the
+        // cursor still reads as the block's start. A client that wraps its frame in a
+        // synchronized block and then saves, moves, draws and restores must still get
+        // the image on the cell it moved to.
+        let mut engine = TerminalEngine::new(EngineOptions {
+            cols: 100,
+            rows: 30,
+            ..Default::default()
+        });
+        engine.process(b"\x1b[?2026h\x1b7\x1b[21;80H\x1b_Ga=t,f=32,s=1,v=1;AAAA\x1b\\");
+        let images = engine.take_images();
+        assert_eq!(images.len(), 1, "the sequence is captured");
+        let cursor = images[0].cursor;
+        assert_eq!((cursor.line.0, cursor.column.0), (20, 79));
+    }
+
+    #[test]
+    fn two_images_in_one_read_keep_their_own_cursor() {
+        // S11.1/S11.2: two sequences in one read are two different points of the
+        // stream, so they must not share the cursor the batch ends on.
+        let mut stream = Vec::new();
+        stream.extend_from_slice(b"\x1b[1;2H");
+        stream.extend_from_slice(IMAGE);
+        stream.extend_from_slice(b"\x1b[3;4H");
+        stream.extend_from_slice(IMAGE);
+
+        let mut engine = engine();
+        engine.process(&stream);
+
+        let captured = engine.take_images();
+        assert_eq!(captured.len(), 2, "one read, two images");
+        assert_eq!(captured[0].cursor, Point::new(Line(0), Column(1)));
+        assert_eq!(captured[1].cursor, Point::new(Line(2), Column(3)));
     }
 }

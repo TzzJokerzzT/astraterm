@@ -100,9 +100,10 @@ impl TextItem {
 /// One frame's worth of drawing instructions.
 ///
 /// The lists are drawn in a fixed order that ignores the order they were pushed
-/// in: `quads` (backgrounds, selection, cursor, chrome), then `images`, then
-/// `texts`. Terminal images are therefore always behind the glyphs that sit on
-/// top of them.
+/// in: `quads` (backgrounds, selection, cursor, chrome), then the images under the
+/// glyphs, then `texts`, then the images over them. Terminal images are therefore
+/// always behind the glyphs that sit on top of them unless they asked for a layer
+/// above (S4.6).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Scene {
     /// Window clear colour (the terminal background of the active pane).
@@ -115,7 +116,18 @@ pub struct Scene {
     /// outside — see [`crate::Renderer::render`].
     pub clip: Option<Rect>,
     pub quads: Vec<Quad>,
+    /// Every image of the layer, the ones under the glyphs first and the ones over
+    /// them from [`Scene::above_start`] on.
+    ///
+    /// One list and not two on purpose: everything that walks the images — the
+    /// damage digests, the texture cache — then sees both layers, and a layer added
+    /// later cannot be forgotten by one of them.
     pub images: Vec<ImageItem>,
+    /// Index into `images` where the layer painted over the glyphs begins (S4.5).
+    ///
+    /// `images[..above_start]` is painted between the quads and the glyphs and
+    /// `images[above_start..]` after them (S4.6).
+    pub above_start: usize,
     pub texts: Vec<TextItem>,
 }
 
@@ -247,14 +259,63 @@ impl Scene {
         self.texts.push(item);
     }
 
-    /// Queues an image. It is drawn above every quad and below every glyph,
-    /// whatever order the caller pushes items in.
+    /// Queues an image under the glyphs, whatever order the caller pushes items in.
+    ///
+    /// It is drawn above every quad and below every glyph, which is where every
+    /// image of the terminal has always been drawn (S4.5).
     pub fn push_image(&mut self, item: ImageItem) {
+        if item.rect.is_empty() || item.pixels.rgba.is_empty() {
+            return;
+        }
+        // Inserting at the start of the upper layer instead of appending keeps the
+        // two layers contiguous however the caller interleaves them.
+        self.images.insert(self.above_start, item);
+        self.above_start += 1;
+    }
+
+    /// Queues an image over the glyphs, for a placement that asked for `z > 0`
+    /// (S4.5).
+    ///
+    /// The pass paints every image from [`Scene::above_start`] on after the glyphs,
+    /// so an image queued here covers the text it overlaps instead of being covered
+    /// by it.
+    pub fn push_image_above(&mut self, item: ImageItem) {
         if item.rect.is_empty() || item.pixels.rgba.is_empty() {
             return;
         }
         self.images.push(item);
     }
+}
+
+/// One of the passes one layer is painted in, in the order they run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PaintStage {
+    /// Backgrounds, selection, cursor, chrome.
+    Quads,
+    /// The images under the glyphs.
+    Images,
+    /// The glyphs themselves.
+    Glyphs,
+    /// The images over the glyphs, the ones that asked for `z > 0` (S4.5).
+    ImagesAbove,
+}
+
+/// The order one layer's passes run in, for the scene as it stands (S4.6).
+///
+/// The order is a property of the pipeline and not of the order the caller pushed
+/// items in: quads, then the images under the text, then the glyphs, then the images
+/// over it. A scene whose images name no layer — every scene that existed before
+/// `z` — gets exactly the three passes this renderer has always run.
+pub fn paint_order(scene: &Scene) -> Vec<PaintStage> {
+    let mut stages = vec![PaintStage::Quads];
+    if scene.above_start > 0 {
+        stages.push(PaintStage::Images);
+    }
+    stages.push(PaintStage::Glyphs);
+    if scene.above_start < scene.images.len() {
+        stages.push(PaintStage::ImagesAbove);
+    }
+    stages
 }
 
 /// Resolves a snapshot colour against the active palette.
@@ -2815,6 +2876,62 @@ mod tests {
             vec![10, 20, 30, 255],
             "the sRGB texture view converts while sampling"
         );
+    }
+
+    #[test]
+    fn the_upper_image_layer_is_painted_after_the_glyphs() {
+        // S4.8: an image with `z > 0` has to reach the canvas on top of the text, so
+        // the pass that draws it runs after the glyph pass and not before it.
+        let mut scene = Scene::default();
+        scene.push_text(TextItem::plain(
+            0,
+            (0.0, 0.0),
+            "text",
+            [1.0; 4],
+            Rect::new(0, 0, 10, 10),
+        ));
+        scene.push_image(ImageItem::new(7, Rect::new(0, 0, 4, 4), pixels(), 1));
+        scene.push_image_above(ImageItem::new(8, Rect::new(1, 1, 4, 4), pixels(), 1));
+        assert_eq!(
+            paint_order(&scene),
+            vec![
+                PaintStage::Quads,
+                PaintStage::Images,
+                PaintStage::Glyphs,
+                PaintStage::ImagesAbove,
+            ]
+        );
+    }
+
+    #[test]
+    fn an_image_without_a_layer_is_still_painted_under_the_glyphs() {
+        // S4.4 and S4.8's other side: a scene whose images name no layer is the only
+        // kind that existed before `z`, and it is painted in exactly the passes this
+        // renderer has always run — quads, images, glyphs.
+        let mut scene = Scene::default();
+        scene.push_image(ImageItem::new(7, Rect::new(0, 0, 4, 4), pixels(), 1));
+        assert_eq!(
+            paint_order(&scene),
+            vec![PaintStage::Quads, PaintStage::Images, PaintStage::Glyphs]
+        );
+        assert_eq!(
+            scene.images.len(),
+            1,
+            "the lower layer is the scene's own list"
+        );
+    }
+
+    #[test]
+    fn an_upper_layer_image_pushed_before_a_lower_one_stays_above_it() {
+        // The two layers share one list so that everything which walks it — the
+        // damage digests, the texture cache — sees both. `above_start` is what keeps
+        // them apart, so a lower image pushed later must not land above the upper one.
+        let mut scene = Scene::default();
+        scene.push_image_above(ImageItem::new(8, Rect::new(0, 0, 4, 4), pixels(), 1));
+        scene.push_image(ImageItem::new(7, Rect::new(0, 0, 4, 4), pixels(), 1));
+        let ids: Vec<u64> = scene.images.iter().map(|image| image.id).collect();
+        assert_eq!(scene.above_start, 1);
+        assert_eq!(ids, vec![7, 8]);
     }
 
     #[test]

@@ -1026,4 +1026,35 @@ mod tests {
         };
         assert_eq!(encode_mouse(event, motion), b"\x1b[<35;2;2M");
     }
+
+    #[test]
+    fn motion_names_the_button_the_drag_holds() {
+        // S12: the encoder already adds 32 for a motion; the button code underneath is
+        // what tells a program which gesture is moving.
+        let modes = ModeFlags {
+            mouse_drag: true,
+            sgr_mouse: true,
+            ..modes()
+        };
+        let event = MouseEvent {
+            kind: MouseKind::Motion,
+            button: MouseButton::Left,
+            column: 2,
+            row: 3,
+            ctrl: false,
+            alt: false,
+            shift: false,
+        };
+        assert_eq!(encode_mouse(event, modes), b"\x1b[<32;3;4M");
+
+        let no_button = MouseEvent {
+            button: MouseButton::None,
+            ..event
+        };
+        assert_eq!(
+            encode_mouse(no_button, modes),
+            b"\x1b[<35;3;4M",
+            "any-motion with nothing held keeps the 35 code"
+        );
+    }
 }

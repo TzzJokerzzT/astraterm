@@ -8,7 +8,7 @@
 
 use astraterm_terminal::image::{
     ImageMessage, ImagePlacement, ImageProtocol, ImageScanner, ImageStore, MAX_IMAGE_BYTES,
-    ScanOutput,
+    ScanOutput, SourceRect,
 };
 use astraterm_terminal::{EngineOptions, TerminalEngine};
 
@@ -136,6 +136,7 @@ fn kitty_apc_split_in_three_chunks_is_extracted_once() {
         vec![ImageMessage {
             protocol: ImageProtocol::Kitty,
             payload: b"f=100,a=T;AAAA".to_vec(),
+            offset: 0,
         }]
     );
 
@@ -157,6 +158,7 @@ fn iterm2_file_payload_is_extracted_with_bel_and_with_st() {
         vec![ImageMessage {
             protocol: ImageProtocol::Iterm2,
             payload: b"inline=1;size=3:aGk=".to_vec(),
+            offset: 0,
         }]
     );
 
@@ -179,6 +181,7 @@ fn sixel_dcs_is_extracted_after_the_q_final() {
         vec![ImageMessage {
             protocol: ImageProtocol::Sixel,
             payload: b"\"1;1;4;4#0;2;0;0;0#1~@".to_vec(),
+            offset: 0,
         }]
     );
 }
@@ -279,43 +282,68 @@ fn text_after_an_abandoned_sequence_in_the_same_chunk_is_not_swallowed() {
 // 8. The anchoring model evicts by budget and follows the grid life cycle.
 #[test]
 fn store_evicts_the_oldest_and_follows_the_grid() {
-    let placement = |anchor_line: i32, bytes: usize| ImagePlacement {
+    let placement = |anchor_line: i32| ImagePlacement {
         protocol: ImageProtocol::Kitty,
         anchor_line,
         column: 0,
         cols: 4,
         rows: 2,
-        bytes,
+        source: SourceRect::default(),
+        origin: (0, 0),
+        scaled: false,
+        z: 0,
+    };
+    // Every placement still drawn, image after image: the registry's own view, so
+    // an evicted image is observable only through what it stopped drawing.
+    let anchors = |store: &ImageStore| -> Vec<i32> {
+        store
+            .images()
+            .iter()
+            .flat_map(|image| {
+                image
+                    .placements
+                    .iter()
+                    .map(|placement| placement.anchor_line)
+            })
+            .collect()
     };
 
     let mut store = ImageStore::new(10);
-    assert!(store.insert(placement(1, 4)));
-    assert!(store.insert(placement(2, 4)));
-    assert_eq!(store.total_bytes(), 8);
-    assert_eq!(store.len(), 2);
+    assert!(store.insert(Some(1), 4, placement(1)));
+    assert!(
+        store.place(1, placement(0)),
+        "one image can be drawn by several placements (S3.2)"
+    );
+    assert!(store.insert(Some(2), 4, placement(2)));
+    assert_eq!(
+        store.total_bytes(),
+        8,
+        "two placements of one image cost its pixels once (S3.7)"
+    );
+    assert_eq!(store.len(), 2, "four placements of two images");
 
-    // A third image overflows the budget, so the oldest one goes.
-    assert!(store.insert(placement(3, 4)));
+    // A third image overflows the budget, so the oldest one goes with every
+    // placement it had.
+    assert!(store.insert(Some(3), 4, placement(3)));
     assert_eq!(store.len(), 2);
     assert_eq!(store.total_bytes(), 8);
     assert_eq!(
-        store
-            .placements()
-            .iter()
-            .map(|placement| placement.anchor_line)
-            .collect::<Vec<_>>(),
-        vec![2, 3]
+        anchors(&store),
+        vec![2, 3],
+        "the evicted image took both of its placements with it"
     );
 
     // An image that cannot fit at all is refused instead of flushing the store.
-    assert!(!store.insert(placement(4, 11)));
+    assert!(!store.insert(Some(4), 11, placement(4)));
     assert_eq!(store.len(), 2);
     assert_eq!(store.total_bytes(), 8);
+    assert_eq!(anchors(&store), vec![2, 3]);
 
-    // Scrollback truncation drops the anchors that scrolled away.
+    // Scrollback truncation drops the anchors that scrolled away, and the image
+    // that loses its only placement leaves the registry with it (S3.6).
     store.remove_before(3);
     assert_eq!(store.len(), 1);
-    assert_eq!(store.placements()[0].anchor_line, 3);
+    assert_eq!(anchors(&store), vec![3]);
     assert_eq!(store.total_bytes(), 4);
 
     // A resize that cannot map an anchor drops it and keeps the accounting.
@@ -324,7 +352,7 @@ fn store_evicts_the_oldest_and_follows_the_grid() {
     assert_eq!(store.total_bytes(), 0);
 
     // Entering the alternate screen wipes the buffer-line anchors.
-    assert!(store.insert(placement(5, 4)));
+    assert!(store.insert(None, 4, placement(5)));
     store.clear();
     assert!(store.is_empty());
     assert_eq!(store.total_bytes(), 0);
@@ -343,7 +371,7 @@ fn the_engine_keeps_the_text_and_hands_the_images_over() {
     engine.process(b"before\x1b_Gf=100;AAAA\x1b\\after");
     let images = engine.take_images();
     assert_eq!(images.len(), 1);
-    assert_eq!(images[0].protocol, ImageProtocol::Kitty);
+    assert_eq!(images[0].message.protocol, ImageProtocol::Kitty);
     assert!(
         engine.take_images().is_empty(),
         "take_images must drain the buffer"
