@@ -346,8 +346,11 @@ impl TerminalEngine {
             });
         }
         // A reply the scanner owes goes to the program that asked, not to the parser.
-        // `PtyReply` is the channel the Kitty keyboard queries already use, so one
-        // `drain_events` still delivers every answer of a chunk in stream order.
+        // `PtyReply` is the channel the Kitty keyboard queries already use. Note the
+        // order: parser replies are pushed while the text is fed above, so these
+        // scanner replies come after them even when their queries came first in the
+        // stream — a client that pairs replies with queries by position reads two
+        // answers of one chunk in the wrong order.
         for reply in output.replies {
             self.listener.push(TerminalEvent::PtyReply(reply));
         }
