@@ -336,6 +336,7 @@ version = "1.5.0"
 dependencies = [
  "alacritty_terminal",
  "astraterm-core",
+ "libc",
  "png",
  "proptest",
  "tracing",

@@ -2526,9 +2526,10 @@ pub struct SessionImages {
     /// process is the one that always was.
     replies: Vec<Vec<u8>>,
     /// Query answers dropped because the queue was full. A separate counter from
-    /// [`SessionImages::dropped`] on purpose: that one counts anchors, the unit the
-    /// anchoring model loses, and an answer nobody asked to keep is not one. Both
-    /// are diagnostics and neither is shown in the UI.
+    /// [`SessionImages::dropped`] on purpose: that one counts what the image path
+    /// lost — anchors, placements and, since P5, payloads that did not decode — and
+    /// an answer nobody asked to keep is not one. Both are diagnostics and neither
+    /// is shown in the UI.
     dropped_replies: usize,
     /// Anchors dropped so far because the buffer line they named stopped existing,
     /// by any of the rules that can lose a line: a resize the reflow did not carry
@@ -2536,9 +2537,11 @@ pub struct SessionImages {
     /// It also counts a kitty placement discarded because the image it names was
     /// never registered (S3.4) or because its `x=`/`y=` put the source window past
     /// the image's own pixels (S4.3): nothing is drawn for either, so they were
-    /// thrown away for a reason and hiding it would make the counter lie. Clearing
-    /// because the option is off is not counted: that is a policy, not a line that
-    /// went away. This is a diagnostic counter, never shown in the UI.
+    /// thrown away for a reason and hiding it would make the counter lie. Since P5 it
+    /// counts one thing more, on every transport including `t=d`: a payload that
+    /// failed to decode, because a refused image is an image the session stopped
+    /// drawing. Clearing because the option is off is not counted: that is a policy,
+    /// not a line that went away. This is a diagnostic counter, never shown in the UI.
     dropped: usize,
 }
 
@@ -2568,9 +2571,11 @@ impl SessionImages {
 
     /// Anchors dropped so far because the buffer line they named stopped existing,
     /// plus the placements discarded because their image was not registered (S3.4)
-    /// or because they wanted pixels the image does not have (S4.3). The unit is
-    /// anchors, not images: a placement that never existed and an anchor whose line
-    /// went away are both things the session stopped drawing.
+    /// or because they wanted pixels the image does not have (S4.3), plus the
+    /// payloads that did not decode on any transport (P5). The unit is what the
+    /// session stopped drawing, not images: a placement that never existed, a payload
+    /// that never became pixels and an anchor whose line went away are all things that
+    /// are no longer on screen.
     pub fn dropped_anchors(&self) -> usize {
         self.dropped
     }
