@@ -2798,8 +2798,19 @@ impl SessionImages {
             // and nothing else uses it, so a malformed or oversized sequence can
             // never panic and never draws half an image (S5.2, S5.3). `Ok(None)` is
             // a kitty `m=1` chunk: accepted, still in flight, no image yet (S1.1).
-            let Ok(Some(decoded)) = self.decoder.decode(&message, &limits) else {
-                continue;
+            let decoded = match self.decoder.decode(&message, &limits) {
+                Ok(Some(decoded)) => decoded,
+                // A kitty `m=1` chunk is accepted and still in flight: it is not a
+                // dropped image.
+                Ok(None) => continue,
+                // A refused payload is a dropped image (P5). The decoder names why — a
+                // transport this terminal will not read, a path outside the policy, an
+                // oversized or malformed payload — and the session counts it instead of
+                // discarding it in silence.
+                Err(_) => {
+                    self.dropped += 1;
+                    continue;
+                }
             };
             let image = match decoded {
                 // `a=p` draws an image that already arrived: one more placement for
@@ -4412,6 +4423,21 @@ mod tests {
         engine.process(&kitty_zeros_as("T", 16, 16, "i=7"));
         assert_eq!(images.intake(&mut engine, image_metrics(), true), 1);
         assert_eq!(images.items().count(), 1);
+    }
+
+    #[test]
+    fn a_refused_file_transport_is_counted_as_dropped() {
+        // P5: a refusal is a dropped image, not a silent `continue`. `t=f` with a
+        // relative path is refused by P1 before anything is opened, and the session
+        // must count it.
+        const REFUSED: &[u8] = b"\x1b_Ga=t,t=f,f=100;cmVsLnBuZw==\x1b\\";
+        let mut engine = image_engine();
+        let mut images = SessionImages::new(SessionId::from_raw(77), engine.line_range().0);
+
+        engine.process(REFUSED);
+        assert_eq!(images.intake(&mut engine, image_metrics(), true), 0);
+        assert_eq!(images.dropped, 1, "the refusal is counted");
+        assert!(images.is_empty());
     }
 
     #[test]
