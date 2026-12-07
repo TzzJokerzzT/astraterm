@@ -9,6 +9,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Images can name a file, under a policy.** The kitty graphics protocol's file
+  transports (`t=f`, and `t=t` for a client's temporary file) are accepted now: the
+  payload is the base64 of a path instead of pixels, which is what `snacks.nvim`
+  sends for a local image and what used to be dropped as unsupported. The path is read
+  only when it is absolute, at most 4096 bytes, free of `..` components and opens as a
+  regular file with `O_NOFOLLOW` — so a symlink, a FIFO, a device or a directory is
+  refused without being read — and the size is capped at 8 MiB before the read. The
+  declared media type is ignored and the bytes are sniffed, so a file that is not a
+  format the decoder accepts is refused. Nothing is downloaded and nothing is written;
+  the only deletion is a `t=t` temporary file that resolves inside the temp directory
+  or `$XDG_RUNTIME_DIR`, and the shared-memory transport (`t=s`) stays refused.
 - **Programs can find out who runs them.** The terminal now answers the XTVERSION
   query (`CSI > q`, and the `CSI > Ps q` form some clients send) with
   `DCS >| AstraTerm(<version>) ST`, and the child environment carries

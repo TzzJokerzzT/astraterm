@@ -38,7 +38,7 @@ names the test that covers it.
 | OSC 8 hyperlinks | destination carried beside the text in `CellSnapshot`, opened by Ctrl+click when `terminal.open_urls_on_click` is on; only the schemes the opener already accepts reach it | `an_osc8_hyperlink_reaches_the_snapshot`, `a_cell_without_a_hyperlink_carries_none`, `an_empty_uri_closes_the_link`, `an_opened_hyperlink_with_no_visible_text_links_no_cell`, `a_linked_cell_is_underlined_even_when_the_program_asked_for_no_style` (`crates/terminal/src/engine.rs`); `a_click_on_a_linked_cell_opens_the_hyperlink`, `a_click_on_an_unlinked_cell_still_opens_the_visible_url`, `an_unlinked_non_url_cell_opens_nothing`, `a_refused_scheme_never_reaches_the_opener` (`crates/app/src/ui.rs`) |
 | OSC 52 | disabled by default | `osc52_is_disabled_by_default` |
 | Terminal identity | `XTVERSION` (`CSI > q`, optional `Ps`) answered from in front of the VT parser with `DCS >\| AstraTerm(version) ST`, a reply `alacritty_terminal` cannot give (it only implements DA1/DA2), and passed on to that parser unchanged; the child also gets `TERM_PROGRAM=AstraTerm` and `TERM_PROGRAM_VERSION` | `the_xtversion_query_is_answered_and_passed_through_unchanged`, `the_xtversion_query_is_answered_however_the_stream_is_cut`, `a_foreign_csi_still_passes_through_byte_identical`, `an_abandoned_csi_before_the_query_does_not_swallow_the_next_byte` (`crates/terminal/src/image.rs`); `the_version_query_is_answered_over_the_pty_and_never_reaches_the_grid`, `a_reserved_parameter_is_still_a_version_query`, `an_ordinary_csi_reaches_the_parser_unchanged`, `a_query_after_an_unterminated_csi_still_prints_the_next_byte` (`crates/terminal/src/engine.rs`); `session_spec_identifies_astraterm_to_the_child` (`crates/session/src/lifecycle.rs`) |
-| Images (opt-in) | kitty graphics, iTerm2 `OSC 1337;File=` and sixel captured before the VT parser; decode, anchoring and drawing behind `terminal.images` | `the_engine_keeps_the_text_and_hands_the_images_over`, `arbitrary_chunking_does_not_change_the_result` (`crates/terminal/tests/image_scanner.rs`); `png_over_max_dimension_is_rejected_before_expanding`, `kitty_wire_chunking_is_accepted_and_reassembled`, `iterm2_inline_zero_is_unsupported` (`crates/terminal/src/image_decode.rs`); `a_captured_kitty_image_is_anchored_and_drawn`, `images_are_discarded_without_decoding_when_the_option_is_off`, `a_partially_visible_image_is_clipped_instead_of_overflowing`, `an_anchor_the_resize_pushed_off_screen_keeps_its_image`, `a_resize_drops_and_counts_the_anchors_beyond_the_buffer` (`crates/app/src/ui.rs`) |
+| Images (opt-in) | kitty graphics, iTerm2 `OSC 1337;File=` and sixel captured before the VT parser; decode, anchoring and drawing behind `terminal.images`; the kitty file transports `t=f`/`t=t` read a path under the policy in `docs/SECURITY.md` | `the_engine_keeps_the_text_and_hands_the_images_over`, `arbitrary_chunking_does_not_change_the_result` (`crates/terminal/tests/image_scanner.rs`); `png_over_max_dimension_is_rejected_before_expanding`, `kitty_wire_chunking_is_accepted_and_reassembled`, `iterm2_inline_zero_is_unsupported`, `a_file_transport_png_decodes_to_the_same_pixels_as_a_direct_one`, `a_relative_file_transport_path_is_refused`, `a_file_transport_path_with_a_parent_component_is_refused`, `a_file_transport_path_with_a_nul_byte_is_refused`, `a_file_transport_path_over_4096_bytes_is_refused`, `a_file_transport_symlink_is_refused`, `a_file_transport_fifo_is_refused_without_blocking`, `a_file_transport_directory_is_refused`, `a_file_transport_character_device_is_refused`, `a_file_transport_over_the_size_cap_is_refused_before_it_is_read`, `a_file_transport_ignores_the_declared_media_type`, `a_chunked_file_transport_is_refused`, `a_temp_file_transport_unlinks_the_path_it_read`, `a_temp_file_outside_the_unlink_roots_is_kept` (`crates/terminal/src/image_decode.rs`); `a_captured_kitty_image_is_anchored_and_drawn`, `images_are_discarded_without_decoding_when_the_option_is_off`, `a_partially_visible_image_is_clipped_instead_of_overflowing`, `an_anchor_the_resize_pushed_off_screen_keeps_its_image`, `a_resize_drops_and_counts_the_anchors_beyond_the_buffer` (`crates/app/src/ui.rs`) |
 | Malformed sequences | never corrupt the grid | `malformed_escape_sequences_do_not_corrupt_the_grid` |
 
 `OSC 9` and `OSC 777;notify;` are handled the same way as the image protocols:
@@ -455,9 +455,9 @@ or the application.
   `crates/app/src/ui.rs` anchors them to a buffer line and draws them between the
   pane background and the glyphs. What works:
 
-  | Protocol | Accepted | Refused (`DecodeError::Unsupported`) |
+  | Protocol | Accepted | Refused |
   |---|---|---|
-  | kitty graphics (APC `ESC _ G`) | `a=T` / `a=t` with `f=100` (one PNG) or `f=24`/`f=32` (raw RGB/RGBA with `s=` and `v=`), plus transfers chunked with `m=1` and keyed on `i=`, `a=p` to place an image that was already sent, `a=q` to ask whether an image is loaded (answered over the PTY), and `a=d` to delete one image or all of them; the placement and display hints (`c=`, `r=`, `x=`, `y=`, `X=`, `Y=`, `z=`, `p=`, `q=`, `C=`, `I=`, `S=`, `O=`, `H=`, `V=`) are parsed and validated | any other format, any other delete selector (`d=p`, `d=c`, `d=x`, `d=y`, `d=z`), the file and shared-memory transports (`t=f`, `t=t`, `t=s`), a Unicode placeholder (`U=1`), and any header key the decoder does not know |
+  | kitty graphics (APC `ESC _ G`) | `a=T` / `a=t` with `f=100` (one PNG) or `f=24`/`f=32` (raw RGB/RGBA with `s=` and `v=`), plus transfers chunked with `m=1` and keyed on `i=`, `a=p` to place an image that was already sent, `a=q` to ask whether an image is loaded (answered over the PTY), `a=d` to delete one image or all of them, and the file transports `t=f`/`t=t`, whose payload is the base64 of a path and whose bytes are sniffed instead of trusted from `f=`; the placement and display hints (`c=`, `r=`, `x=`, `y=`, `X=`, `Y=`, `z=`, `p=`, `q=`, `C=`, `I=`, `S=`, `O=`, `H=`, `V=`) are parsed and validated | any other format, any other delete selector (`d=p`, `d=c`, `d=x`, `d=y`, `d=z`), the shared-memory transport (`t=s`), a Unicode placeholder (`U=1`), a chunked file transport (`m=1`), and any header key the decoder does not know, all `Unsupported`; and, for a file transport only, a path that is relative, carries a `..` component or a NUL, is longer than 4096 bytes or does not open as a regular file (`Refused`), or a file over 8 MiB (`TooLarge`) |
   | iTerm2 inline image (`OSC 1337;File=`) | `name=`, `width=`, `height=`, `preserveAspectRatio=` arguments (parsed; the display ones are ignored) with a base64 PNG body | `inline=0` (download-only) |
   | sixel (DCS `ESC P … q`) | RGB (`#Pc;2;Pr;Pg;Pb`) and HLS (`#Pc;1;Ph;Pl;Ps`) colour definitions, raster attributes | any other colour space |
 
@@ -467,6 +467,14 @@ or the application.
   images. An image occupies whole cells
   (`ceil(px / cell)` with the pane's font metrics) and is clipped to the pane, so
   it never overflows the grid or a neighbouring pane.
+
+  The kitty **file transports** are the one place where a program names something on
+  the filesystem instead of sending pixels, so they are read only under the policy
+  stated in `docs/SECURITY.md`: the path must be absolute, at most 4096 bytes and free
+  of `..`, it is opened without following a symlink and accepted only when the
+  descriptor is a regular file, the size is capped before the read, the declared media
+  type is ignored in favour of the bytes, and a `t=t` path is removed after a
+  successful read only inside the temp directory or `$XDG_RUNTIME_DIR`.
 
   What does **not** work, and why:
 
@@ -528,7 +536,10 @@ or the application.
     protocol. The `q=` silence levels are honoured (`0` always, `1` only a failed load,
     `2` never). The answers are bounded — at most 8 per batch, 512 bytes each — and are
     built only from the image id and a fixed word, never from bytes the program sent.
-  - No animation, and nothing is ever downloaded from a URL or written to a file.
+  - No animation, and nothing is ever downloaded from a URL. The only filesystem
+    mutation on the image path is the removal of a `t=t` payload's own temporary file
+    after a successful read, and only when that path resolves inside the temp
+    directory or `$XDG_RUNTIME_DIR`; a `t=f` path is read and never touched.
   - There is no clip rectangle for images in the renderer, so an image that is
     only partly on screen is cropped through its texture coordinates; the visible
     part is correct, the cropped part is not drawn at all.

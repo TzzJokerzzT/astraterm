@@ -171,20 +171,42 @@ untrusted as any other terminal output, so the whole path is gated and bounded.
   nothing. Base64 is strict: an invalid alphabet, length or padding is refused,
   never guessed.
 - **Unsupported features are refused, not half-drawn.** A kitty format other than
-  PNG or raw RGB/RGBA, a kitty action other than a plain transfer (`a=q`, `a=p`,
-  `a=d` and the animation actions), a kitty header key the decoder does not know,
-  the file and shared-memory transports (`t=f`, `t=t`, `t=s`), a Unicode
-  placeholder (`U=1`), an iTerm2 `inline=0` download, and a sixel colour space
-  other than RGB or HLS all return `DecodeError::Unsupported`.
-  Chunked kitty transfers (`m=1`) and sixel HLS are supported, under the bounds
-  above. A known key with a value that does not parse (`c=wide`, `z=near`) is
-  `Malformed`, with the key in the reason, rather than ignored. Decode errors
-  are dropped silently: a malformed sequence is an image that did not appear,
-  never a panic and never a partial grid.
-- **Nothing is fetched.** There is no network path and no file write on the image
-  path: iTerm2's `inline=0` ("save the file instead of showing it") is refused, and
-  no URL or path from a payload is ever opened. AstraTerm never downloads an
-  image that a program names.
+  PNG or raw RGB/RGBA, a kitty action other than the transfer, placement, query and
+  delete ones this slice implements (the animation and frame-source actions), a
+  kitty header key the decoder does not know, the shared-memory transport (`t=s`), a
+  Unicode placeholder (`U=1`), an iTerm2 `inline=0` download, and a sixel colour
+  space other than RGB or HLS all return `DecodeError::Unsupported`. Chunked kitty
+  transfers (`m=1`) and sixel HLS are supported, under the bounds above. A known key
+  with a value that does not parse (`c=wide`, `z=near`) is `Malformed`, with the key
+  in the reason, rather than ignored. A refusal draws nothing: it is an image that
+  did not appear, never a panic and never a partial grid, and it is counted with the
+  images the session dropped rather than shown to the user.
+- **A file transport reads a path only under an explicit policy.** The kitty `t=f`
+  and `t=t` transports do not carry pixels: the payload is the base64 of a path that
+  the *program*, not the user, chose — the form `snacks.nvim` uses for a local image.
+  That path is read only when every one of these holds: it decodes as strict base64,
+  contains no NUL, is at most 4096 bytes, is absolute, and has no `..` component. It
+  is then opened with `O_NOFOLLOW | O_RDONLY | O_CLOEXEC | O_NONBLOCK` and the
+  *descriptor* is `fstat`ed, so a symlink is refused instead of followed and a FIFO,
+  a device, a directory or a socket is refused by its type without being read;
+  `O_NONBLOCK` is what keeps a FIFO with no writer from blocking the caller before the
+  type check refuses it. The size `fstat` reports is capped at `MAX_IMAGE_BYTES`, and
+  the read itself stops one byte past that cap, so a file that grows between the two
+  checks is refused as well. The declared media type (`f=`) is advisory and ignored:
+  the bytes are sniffed, and only a format the decoder already accepts — PNG — is
+  decoded, so a payload that declares a PNG and is not one is refused. A file
+  transport never chunks: a payload that claims `m=1` is refused rather than
+  concatenated.
+- **Nothing is fetched; one file per `t=t` may be removed.** There is no network path
+  on the image path: iTerm2's `inline=0` ("save the file instead of showing it") is
+  refused, and no URL from a payload is ever opened. AstraTerm never downloads an
+  image that a program names. The only filesystem mutation anywhere on this path is
+  the kitty specification's requirement that the terminal remove a `t=t` client's
+  temporary file after reading it, and that removal happens only when the path
+  resolves inside `std::env::temp_dir()` or `$XDG_RUNTIME_DIR`; outside those two
+  roots nothing is deleted, and the result is ignored either way. `t=s` stays refused,
+  because reading another process's shared segment is a different exposure from
+  reading a path the program could already read.
 - **Memory is bounded twice.** The anchoring store
   (`ImageStore`, `crates/terminal/src/image.rs`) holds at most 64 MiB of decoded
   pixels per session and at most 256 registered images, evicting the oldest image
