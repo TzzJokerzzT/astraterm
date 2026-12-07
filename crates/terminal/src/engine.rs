@@ -345,6 +345,12 @@ impl TerminalEngine {
                 body: notification.body,
             });
         }
+        // A reply the scanner owes goes to the program that asked, not to the parser.
+        // `PtyReply` is the channel the Kitty keyboard queries already use, so one
+        // `drain_events` still delivers every answer of a chunk in stream order.
+        for reply in output.replies {
+            self.listener.push(TerminalEvent::PtyReply(reply));
+        }
         self.dirty = true;
     }
 
@@ -1015,6 +1021,79 @@ pub type TermColors = Colors;
 
 /// `WindowSize` is re-exported so the session layer can answer size queries.
 pub type TermWindowSize = WindowSize;
+
+#[cfg(test)]
+mod xtversion_tests {
+    use super::{EngineOptions, TerminalEngine, TerminalEvent};
+
+    fn replies(engine: &mut TerminalEngine) -> Vec<Vec<u8>> {
+        engine
+            .drain_events()
+            .into_iter()
+            .filter_map(|event| match event {
+                TerminalEvent::PtyReply(bytes) => Some(bytes),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_version_query_is_answered_over_the_pty_and_never_reaches_the_grid() {
+        // The parser cannot answer `CSI > q` — alacritty only knows DA1 and DA2 —
+        // so the scanner does it. The client gets a `DCS >| name(version) ST` reply
+        // and the grid gets neither the query nor the reply.
+        let mut engine = TerminalEngine::new(EngineOptions {
+            cols: 40,
+            rows: 4,
+            ..Default::default()
+        });
+        engine.process(b"ok\x1b[>q");
+        let expected =
+            format!("\x1bP>|AstraTerm({})\x1b\\", env!("CARGO_PKG_VERSION")).into_bytes();
+        assert_eq!(replies(&mut engine), vec![expected]);
+        assert_eq!(engine.snapshot().lines[0].text(), "ok");
+    }
+
+    #[test]
+    fn a_query_after_an_unterminated_csi_still_prints_the_next_byte() {
+        // S4: swallowing the query left the parser mid-CSI, so the `X` became the
+        // final byte of `CSI X` (ECH) instead of printed text.
+        let mut engine = TerminalEngine::new(EngineOptions {
+            cols: 20,
+            rows: 4,
+            ..Default::default()
+        });
+        engine.process(b"\x1b[\x1b[>qX");
+        assert_eq!(replies(&mut engine).len(), 1);
+        assert_eq!(engine.snapshot().lines[0].text(), "X");
+    }
+
+    #[test]
+    fn a_reserved_parameter_is_still_a_version_query() {
+        // xterm writes the query with an optional `Ps`; clients send it as `0`.
+        let mut engine = TerminalEngine::new(EngineOptions {
+            cols: 20,
+            rows: 4,
+            ..Default::default()
+        });
+        engine.process(b"\x1b[>0q");
+        assert_eq!(replies(&mut engine).len(), 1);
+        assert_eq!(engine.snapshot().lines[0].text(), "");
+    }
+
+    #[test]
+    fn an_ordinary_csi_reaches_the_parser_unchanged() {
+        // The hold around `ESC [` must not cost the parser any other sequence.
+        let mut engine = TerminalEngine::new(EngineOptions {
+            cols: 20,
+            rows: 4,
+            ..Default::default()
+        });
+        engine.process(b"ab\x1b[1;1Hcd");
+        assert!(replies(&mut engine).is_empty());
+        assert_eq!(engine.snapshot().lines[0].text(), "cd");
+    }
+}
 
 #[cfg(test)]
 mod kitty_keyboard_tests {

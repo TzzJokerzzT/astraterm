@@ -15,6 +15,10 @@ pub mod search;
 pub mod shell;
 pub mod snapshot;
 
+/// Name the terminal reports when a program asks who runs it, as `TERM_PROGRAM` in
+/// the child environment and in the `XTVERSION` reply.
+pub const PROGRAM_NAME: &str = "AstraTerm";
+
 pub use alacritty_terminal::index::Side;
 pub use engine::{
     CursorShape, EngineOptions, MAX_SEMANTIC_MARKS, SelectionKind, TerminalEngine, TerminalEvent,

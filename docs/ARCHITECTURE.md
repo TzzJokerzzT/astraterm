@@ -196,7 +196,8 @@ Notes:
 - The working directory is read from `/proc/<pid>/cwd` at most every
   `500 ms` (`CWD_REFRESH_INTERVAL`).
 - `session_spec` resolves shell, arguments, environment (`TERM`, `COLORTERM`,
-  `ASTRATERM`, `ASTRATERM_VERSION`, profile `env`), working directory and
+  `ASTRATERM`, `ASTRATERM_VERSION`, `TERM_PROGRAM`, `TERM_PROGRAM_VERSION`, profile
+  `env`), working directory and
   scrollback. Profile `startup_command` is carried as typed input, never as
   `argv`.
 

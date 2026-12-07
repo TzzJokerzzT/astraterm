@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Programs can find out who runs them.** The terminal now answers the XTVERSION
+  query (`CSI > q`, and the `CSI > Ps q` form some clients send) with
+  `DCS >| AstraTerm(<version>) ST`, and the child environment carries
+  `TERM_PROGRAM=AstraTerm` and `TERM_PROGRAM_VERSION`. The reply is built by the
+  scanner in front of the VT parser — `alacritty_terminal` only answers the
+  primary and secondary device attributes — and the query is also passed on to
+  that parser unchanged, which ignores it. Clients ask this before trusting a
+  capability, image viewers first of all: `snacks.nvim` gave up on images here
+  without it.
+
 ## [1.5.0] - 2026-12-03
 
 ### Added

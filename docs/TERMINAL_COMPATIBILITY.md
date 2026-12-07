@@ -37,6 +37,7 @@ names the test that covers it.
 | Buffer text | visible screen text and per-line text | `snapshot_text_round_trips_visible_lines`, `line_text_exposes_buffer_lines_for_search` |
 | OSC 8 hyperlinks | destination carried beside the text in `CellSnapshot`, opened by Ctrl+click when `terminal.open_urls_on_click` is on; only the schemes the opener already accepts reach it | `an_osc8_hyperlink_reaches_the_snapshot`, `a_cell_without_a_hyperlink_carries_none`, `an_empty_uri_closes_the_link`, `an_opened_hyperlink_with_no_visible_text_links_no_cell`, `a_linked_cell_is_underlined_even_when_the_program_asked_for_no_style` (`crates/terminal/src/engine.rs`); `a_click_on_a_linked_cell_opens_the_hyperlink`, `a_click_on_an_unlinked_cell_still_opens_the_visible_url`, `an_unlinked_non_url_cell_opens_nothing`, `a_refused_scheme_never_reaches_the_opener` (`crates/app/src/ui.rs`) |
 | OSC 52 | disabled by default | `osc52_is_disabled_by_default` |
+| Terminal identity | `XTVERSION` (`CSI > q`, optional `Ps`) answered from in front of the VT parser with `DCS >\| AstraTerm(version) ST`, a reply `alacritty_terminal` cannot give (it only implements DA1/DA2), and passed on to that parser unchanged; the child also gets `TERM_PROGRAM=AstraTerm` and `TERM_PROGRAM_VERSION` | `the_xtversion_query_is_answered_and_passed_through_unchanged`, `the_xtversion_query_is_answered_however_the_stream_is_cut`, `a_foreign_csi_still_passes_through_byte_identical`, `an_abandoned_csi_before_the_query_does_not_swallow_the_next_byte` (`crates/terminal/src/image.rs`); `the_version_query_is_answered_over_the_pty_and_never_reaches_the_grid`, `a_reserved_parameter_is_still_a_version_query`, `an_ordinary_csi_reaches_the_parser_unchanged`, `a_query_after_an_unterminated_csi_still_prints_the_next_byte` (`crates/terminal/src/engine.rs`); `session_spec_identifies_astraterm_to_the_child` (`crates/session/src/lifecycle.rs`) |
 | Images (opt-in) | kitty graphics, iTerm2 `OSC 1337;File=` and sixel captured before the VT parser; decode, anchoring and drawing behind `terminal.images` | `the_engine_keeps_the_text_and_hands_the_images_over`, `arbitrary_chunking_does_not_change_the_result` (`crates/terminal/tests/image_scanner.rs`); `png_over_max_dimension_is_rejected_before_expanding`, `kitty_wire_chunking_is_accepted_and_reassembled`, `iterm2_inline_zero_is_unsupported` (`crates/terminal/src/image_decode.rs`); `a_captured_kitty_image_is_anchored_and_drawn`, `images_are_discarded_without_decoding_when_the_option_is_off`, `a_partially_visible_image_is_clipped_instead_of_overflowing`, `an_anchor_the_resize_pushed_off_screen_keeps_its_image`, `a_resize_drops_and_counts_the_anchors_beyond_the_buffer` (`crates/app/src/ui.rs`) |
 | Malformed sequences | never corrupt the grid | `malformed_escape_sequences_do_not_corrupt_the_grid` |
 
@@ -110,10 +111,39 @@ the helper is resolved from what exists on the machine at startup and rung on it
 own worker. On a machine with no usable helper the bell degrades to the visual
 answer instead of vanishing.
 
+## Knowing who runs them (XTVERSION)
+
+Clients that draw with the kitty graphics protocol ask who they are talking to
+before they trust a capability. Before this change AstraTerm answered nothing: the
+query reached `alacritty_terminal`, which implements the primary and secondary
+device attributes (`CSI ? 6 c`, `CSI > 0 ; v ; 1 c`) and has no XTVERSION handler,
+so a client that timed out concluded the terminal draws no images at all.
+
+`CSI > Ps q` is answered by the scanner in front of the parser
+(`crates/terminal/src/image.rs`) and handed to the VT parser unchanged, which
+ignores it; the reply travels back over the PTY as a `PtyReply` event — the same
+channel the kitty keyboard query already uses. Passing the query on instead of
+swallowing it keeps both the passthrough byte-identical and an `ESC [` left in
+flight abortable, so the next byte cannot become its final byte:
+
+```
+CSI > q      ->  DCS >| AstraTerm(<version>) ST
+CSI > 0 q    ->  the same reply; Ps is accepted and ignored
+```
+
+The child environment carries the same identity: `TERM_PROGRAM=AstraTerm` and
+`TERM_PROGRAM_VERSION=<version>`, the pair WezTerm, Ghostty and kitty export.
+
+One limit is worth knowing. Some clients (`snacks.nvim` is one) do not probe the
+protocol at all: they match the reported name against a closed list of terminals.
+For those the terminal side is not enough and the client needs an entry for
+`AstraTerm`; until it has one, the client's own override (`SNACKS_KITTY=1` for
+snacks) is what turns images on.
+
 ## `$TERM` policy
 
-- Default: `TERM=xterm-256color`, `COLORTERM=truecolor`, plus `ASTRATERM=1` and
-  `ASTRATERM_VERSION`.
+- Default: `TERM=xterm-256color`, `COLORTERM=truecolor`, plus `ASTRATERM=1`,
+  `ASTRATERM_VERSION`, `TERM_PROGRAM=AstraTerm` and `TERM_PROGRAM_VERSION`.
 - The PTY builder adds `TERM`/`COLORTERM` only if the spec does not already
   contain them (`crates/pty/src/lib.rs`).
 - `validation.rs` keeps an allowlist of terminfo entries that exist on virtually
