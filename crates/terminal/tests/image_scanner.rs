@@ -292,6 +292,7 @@ fn store_evicts_the_oldest_and_follows_the_grid() {
         origin: (0, 0),
         scaled: false,
         z: 0,
+        placement_id: None,
     };
     // Every placement still drawn, image after image: the registry's own view, so
     // an evicted image is observable only through what it stopped drawing.

@@ -33,6 +33,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   capability, image viewers first of all: `snacks.nvim` gave up on images here
   without it.
 
+### Fixed
+
+- **A placement has an identity, so re-placing an image moves it and hiding one copy
+  keeps the pixels.** Kitty keys a placement on the pair `i=`/`p=`, and this terminal
+  read `p=` and then threw it away: every `a=p` appended another placement, so a client
+  that re-placed an image to reposition it — `snacks.nvim` does it on every focus change
+  — left the picture drawn twice, the second copy over the neighbouring pane. A repeated
+  `(i=, p=)` now **moves** the placement it names, and `a=d` with `d=i` and a `p=` now
+  removes that one placement and keeps the image's bytes registered, so the `a=p` that
+  follows draws again without the client re-transmitting anything — that client marks an
+  image as already sent, so before this the picture never came back. Nothing else moved:
+  a placement with no `p=` behaves as it always did, `d=i` without one still releases the
+  image and its bytes, `d=a` still clears everything, and the dropped-anchor counter still
+  counts the anchors a delete stopped drawing.
+
 ## [1.5.0] - 2026-12-03
 
 ### Added

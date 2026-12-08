@@ -195,11 +195,11 @@ pub enum Decoded {
 
 /// Which images a kitty `a=d` asks to remove (S5.7).
 ///
-/// Only two selectors are implemented. Every other one kitty defines — by
-/// placement id, by cell, by pixel offset, by layer — needs a matching rule
-/// against the anchoring model that this slice does not define, so the decoder
-/// refuses those sequences with [`DecodeError::Unsupported`] instead of deleting
-/// something the sender did not mean.
+/// Two selectors are implemented, and a `p=` narrows the explicit `d=i` one to a
+/// single placement. Every other one kitty defines — by cell, by pixel offset, by layer —
+/// needs a matching rule against the anchoring model that this slice does not
+/// define, so the decoder refuses those sequences with [`DecodeError::Unsupported`]
+/// instead of deleting something the sender did not mean.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DeleteSelector {
     /// `d=a`: every registered image, in every part of the buffer (S5.8).
@@ -207,6 +207,17 @@ pub enum DeleteSelector {
     /// `d=i`, or a bare `a=d` with an `i=`: the image that id names and no other
     /// (S5.9).
     Image(u32),
+    /// `d=i` with a `p=`: one placement of the image that `i=` names, which is how a
+    /// client hides one drawing of an image it placed several times (S3).
+    ///
+    /// The pixels stay registered, so an `a=p` under the same `i=` draws again
+    /// without the sender transmitting anything; only the anchoring goes.
+    Placement {
+        /// `i=`: the image the placement belongs to.
+        image_id: u32,
+        /// `p=`: which placement of that image, as the sender named it.
+        placement_id: u32,
+    },
 }
 
 /// Why a payload was not decoded.
@@ -1337,16 +1348,28 @@ impl KittyHeader {
     ///
     /// With no `d=`, the `i=` decides: a header that names an image deletes that
     /// image and nothing else, which is the deliberate deviation from kitty — the
-    /// destructive "delete everything" stays behind the explicit `d=a`.
+    /// destructive "delete everything" stays behind the explicit `d=a`. A `p=`
+    /// narrows an explicit `d=i` further, to the one placement it names (S3).
     fn delete_selector(&self) -> Result<DeleteSelector, DecodeError> {
-        match (self.delete, self.id) {
-            (Some(DeleteField::All), _) => Ok(DeleteSelector::All),
-            (Some(DeleteField::Image), Some(id)) => Ok(DeleteSelector::Image(id)),
-            (Some(DeleteField::Image), None) => {
+        match (self.delete, self.id, self.hints.placement_id) {
+            // `d=a` is the whole registry whatever else the header names.
+            (Some(DeleteField::All), _, _) => Ok(DeleteSelector::All),
+            // A `p=` narrows only the selector it may narrow, so that selector has to
+            // be named: without `d=i` the baseline reading of `a=d,i=5` stands, which
+            // removed the image and its bytes rather than one placement of it (S3, S4).
+            (Some(DeleteField::Image), Some(image_id), Some(placement_id)) => {
+                Ok(DeleteSelector::Placement {
+                    image_id,
+                    placement_id,
+                })
+            }
+            (Some(DeleteField::Image), Some(id), None) | (None, Some(id), _) => {
+                Ok(DeleteSelector::Image(id))
+            }
+            (Some(DeleteField::Image), None, _) => {
                 Err(DecodeError::Malformed("kitty delete without an image id"))
             }
-            (None, Some(id)) => Ok(DeleteSelector::Image(id)),
-            (None, None) => Ok(DeleteSelector::All),
+            (None, None, _) => Ok(DeleteSelector::All),
         }
     }
 }
@@ -2795,6 +2818,24 @@ mod tests {
             (&b"a=d,i=5"[..], DeleteSelector::Image(5)),
             (&b"a=d,i=5,d=i"[..], DeleteSelector::Image(5)),
             (&b"a=d,i=5,d=I"[..], DeleteSelector::Image(5)),
+            // S3: `p=` needs an explicit `d=i` to narrow a delete, so without one
+            // `a=d,i=5,p=3` keeps the baseline reading above — image 5 and its bytes
+            // go — while the two `d=i` spellings below delete one placement.
+            (&b"a=d,i=5,p=3"[..], DeleteSelector::Image(5)),
+            (
+                &b"a=d,d=i,i=5,p=3"[..],
+                DeleteSelector::Placement {
+                    image_id: 5,
+                    placement_id: 3,
+                },
+            ),
+            (
+                &b"a=d,d=I,i=5,p=3"[..],
+                DeleteSelector::Placement {
+                    image_id: 5,
+                    placement_id: 3,
+                },
+            ),
             (&b"a=d,d=a"[..], DeleteSelector::All),
             (&b"a=d,d=A"[..], DeleteSelector::All),
             (&b"a=d,i=5,d=a"[..], DeleteSelector::All),

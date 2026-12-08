@@ -772,6 +772,16 @@ pub struct ImagePlacement {
     /// over the glyphs and a negative one keeps it under them, further back the more
     /// negative it is (S4.5).
     pub z: i32,
+    /// Identity of the placement among the ones drawing its image, from kitty's
+    /// `p=` (S2).
+    ///
+    /// Kitty keys a placement on the pair `(i=, p=)`: the image id names which
+    /// pixels, this names which of its placements, so a sender that places the same
+    /// pair again is asking for that placement to move rather than for a second copy
+    /// of the picture. `None` is the sender that never named one, and then the
+    /// terminal owns the identity — every placement it is sent is its own, which is
+    /// the behaviour that existed before `p=` was read (S4).
+    pub placement_id: Option<u32>,
 }
 
 /// One image registered with the store: its identity, the decoded bytes it
@@ -965,12 +975,54 @@ impl ImageStore {
     /// The bytes are already counted for the image, so another placement costs no
     /// budget (S3.7). Returns `false` when the registry holds no such image;
     /// nothing changes then (S3.4).
+    ///
+    /// A placement that names the `p=` one already carries is that same placement
+    /// asked for again: kitty keys a placement on the pair `(i=, p=)`, so the second
+    /// `a=p` **moves** it and never stacks a copy of the picture beside it (S2).
+    /// Without a `p=` on either side the terminal owns the identity, and every
+    /// placement a sender omits it from is its own, exactly as before (S4).
     pub fn place(&mut self, image_id: u32, placement: ImagePlacement) -> bool {
         let Some(index) = self.position(image_id) else {
             return false;
         };
-        self.images[index].placements.push(placement);
+        let placements = &mut self.images[index].placements;
+        match placement.placement_id {
+            Some(placement_id) => {
+                let existing = placements
+                    .iter_mut()
+                    .find(|existing| existing.placement_id == Some(placement_id));
+                match existing {
+                    // Replaced in place, so the order the placements arrived in is
+                    // the order they keep drawing in (S3.10).
+                    Some(existing) => *existing = placement,
+                    None => placements.push(placement),
+                }
+            }
+            None => placements.push(placement),
+        }
         true
+    }
+
+    /// Drops the one placement of the image `image_id` that `placement_id` names,
+    /// and returns how many it removed: `1`, or `0` when either is not registered
+    /// (S3).
+    ///
+    /// Kitty's `a=d` with `d=i` and a `p=` names one placement, never the picture
+    /// behind it, so the image keeps its bytes and a later `a=p` draws them again
+    /// without the sender transmitting anything: that is what a client that marks an
+    /// image as already sent relies on. The image therefore survives even when this
+    /// removes its last placement — the opposite of [`ImageStore::retain_anchored`],
+    /// whose image lost the anchor that made it worth keeping. An image left drawing
+    /// nowhere is not lost by it either: it stays until a delete or the budget
+    /// removes it, and it is the first thing eviction takes (S9.2, S9.3).
+    pub fn remove_placement(&mut self, image_id: u32, placement_id: u32) -> usize {
+        let Some(index) = self.position(image_id) else {
+            return 0;
+        };
+        let placements = &mut self.images[index].placements;
+        let before = placements.len();
+        placements.retain(|placement| placement.placement_id != Some(placement_id));
+        before - placements.len()
     }
 
     /// Drops the image `image_id` names and returns how many placements went with
@@ -1066,7 +1118,15 @@ mod store_tests {
             origin: (0, 0),
             scaled: false,
             z: 0,
+            placement_id: None,
         }
+    }
+
+    /// The same placement under the kitty `p=` that identifies it among the ones
+    /// drawing its image (S2).
+    fn identified(mut placement: ImagePlacement, placement_id: u32) -> ImagePlacement {
+        placement.placement_id = Some(placement_id);
+        placement
     }
 
     #[test]
@@ -1220,6 +1280,92 @@ mod store_tests {
         assert!(!store.store(Some(1), 11));
         assert!(store.is_empty());
         assert_eq!(store.total_bytes(), 0);
+    }
+
+    #[test]
+    fn re_placing_one_identity_moves_it_instead_of_stacking_another() {
+        // S2: a placement is the pair `(i=, p=)`, so a second `a=p` naming the same
+        // pair asks for that placement to move. Appending it instead leaves the
+        // picture drawn twice, which is the ghost that landed over the neighbouring
+        // pane in the report (S1).
+        let mut store = ImageStore::new(100);
+        assert!(store.insert(Some(7), 4, identified(placement(1), 3)));
+
+        let mut moved = identified(placement(6), 3);
+        moved.cols = 2;
+        moved.z = -1;
+        moved.source = SourceRect {
+            x: 4,
+            y: 8,
+            width: Some(2),
+            height: None,
+        };
+        assert!(store.place(7, moved));
+
+        assert_eq!(
+            store.images()[0].placements,
+            vec![moved],
+            "one placement, carrying the whole geometry of the second one"
+        );
+        assert_eq!(
+            store.total_bytes(),
+            4,
+            "and no second image is accounted for"
+        );
+    }
+
+    #[test]
+    fn placements_with_different_identities_and_placements_without_one_coexist() {
+        // S4: the identity is the pair, so two `p=` values of one image are two
+        // placements. A sender that never names one keeps the behaviour that existed
+        // before `p=` was read: every placement it sends is its own.
+        let mut store = ImageStore::new(100);
+        assert!(store.insert(Some(7), 4, identified(placement(1), 3)));
+        assert!(store.place(7, identified(placement(2), 4)));
+        assert_eq!(
+            store.images()[0].placements,
+            vec![identified(placement(1), 3), identified(placement(2), 4)],
+            "a different p= is another placement"
+        );
+
+        assert!(store.insert(Some(8), 4, placement(1)));
+        assert!(store.place(8, placement(2)));
+        assert_eq!(
+            store.images()[1].placements,
+            vec![placement(1), placement(2)],
+            "two unnamed placements stack, as they always did"
+        );
+    }
+
+    #[test]
+    fn moving_or_removing_one_identity_leaves_its_sibling_where_it_was() {
+        // S2 with S3: the operation names one pair `(i=, p=)`, so the sibling has to
+        // keep its anchor. A single placement cannot tell "replace this one" from
+        // "replace them all", nor "remove this one" from "clear the list".
+        let mut store = ImageStore::new(100);
+        assert!(store.insert(Some(7), 4, identified(placement(1), 3)));
+        assert!(store.place(7, identified(placement(5), 4)));
+        assert!(store.place(7, identified(placement(9), 3)));
+        assert_eq!(
+            store.images()[0].placements,
+            vec![identified(placement(9), 3), identified(placement(5), 4)],
+            "the moved identity took its new anchor; its sibling kept line 5"
+        );
+
+        assert_eq!(store.remove_placement(7, 3), 1);
+        assert_eq!(
+            store.images()[0].placements,
+            vec![identified(placement(5), 4)],
+            "only the identity the delete named went"
+        );
+        assert_eq!(store.total_bytes(), 4, "the pixels stayed behind it");
+        assert!(store.place(7, identified(placement(2), 3)));
+        assert_eq!(
+            store.images()[0].placements,
+            vec![identified(placement(5), 4), identified(placement(2), 3)],
+            "the deleted identity is placeable again from the same bytes"
+        );
+        assert_eq!(store.total_bytes(), 4, "no second image is accounted for");
     }
 
     #[test]

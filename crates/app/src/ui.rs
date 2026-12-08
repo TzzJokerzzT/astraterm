@@ -2197,6 +2197,7 @@ fn placement_from_hints(
         origin: (hints.offset_x, hints.offset_y),
         scaled: hints.columns.is_some() || hints.rows.is_some(),
         z: hints.z,
+        placement_id: hints.placement_id,
     }
 }
 
@@ -2961,6 +2962,10 @@ impl SessionImages {
     /// program owns what it drew and the session reports what it stopped drawing
     /// (D4). A delete that names an id the registry never held has nothing to draw
     /// and nothing to count, so it changes nothing.
+    ///
+    /// A `p=` in the header narrows the id selector to one placement of that image,
+    /// and then only the anchoring goes: the pixels stay registered, so the `a=p` a
+    /// client sends next draws them again without re-transmitting anything (S3).
     fn delete(&mut self, selector: DeleteSelector) {
         match selector {
             DeleteSelector::All => {
@@ -2973,6 +2978,15 @@ impl SessionImages {
                 // anchors, so the count does not move for it.
                 self.dropped += self.store.remove_image(image_id);
                 self.resync();
+            }
+            DeleteSelector::Placement {
+                image_id,
+                placement_id,
+            } => {
+                // No registry entry changes, so the pixels stay paired with their
+                // image and nothing has to be re-synced: the image is left registered
+                // even when this was its last placement (S3).
+                self.dropped += self.store.remove_placement(image_id, placement_id);
             }
         }
     }
@@ -3584,6 +3598,7 @@ mod tests {
             origin: (0, 0),
             scaled: false,
             z: 0,
+            placement_id: None,
         }
     }
 
@@ -4950,6 +4965,188 @@ mod tests {
             1,
             "only the anchor of the image that existed is counted"
         );
+    }
+
+    #[test]
+    fn a_delete_of_one_placement_keeps_the_image_and_its_pixels() {
+        // S3: this is the `snacks.nvim` hide — `a=d, d=i, i=…, p=…` — and that client
+        // marks the image as already sent, so it never transmits the bytes again. The
+        // delete has to drop one placement and nothing else, or the picture it places
+        // next draws nothing.
+        let mut engine = image_engine();
+        let mut images = SessionImages::new(SessionId::from_raw(71), engine.line_range().0);
+
+        engine.process(&kitty_zeros_as("t", 16, 16, "i=7"));
+        images.intake(&mut engine, image_metrics(), true);
+        engine.process(b"\x1b_Ga=p,i=7,p=3\x1b\\");
+        assert_eq!(images.intake(&mut engine, image_metrics(), true), 0);
+        assert_eq!(images.items().count(), 1);
+
+        engine.process(b"\x1b_Ga=d,d=i,i=7,p=3\x1b\\");
+        assert_eq!(images.intake(&mut engine, image_metrics(), true), 0);
+        assert_eq!(
+            images.items().count(),
+            0,
+            "the one placement the delete named is gone"
+        );
+        assert!(
+            !images.is_empty(),
+            "but the image stays registered with the pixels it already cost"
+        );
+        assert_eq!(
+            images.dropped_anchors(),
+            1,
+            "the anchor the deletion removed is counted"
+        );
+
+        engine.process(b"\x1b_Ga=p,i=7,p=3\x1b\\");
+        assert_eq!(images.intake(&mut engine, image_metrics(), true), 0);
+        assert_eq!(
+            images.items().count(),
+            1,
+            "the pixels were still there to draw"
+        );
+        assert_eq!(
+            images.dropped_anchors(),
+            1,
+            "placing an image drops nothing"
+        );
+    }
+
+    #[test]
+    fn a_move_or_a_delete_of_one_identity_leaves_the_sibling_placement_alone() {
+        // S2 with S3: two placements of one image, `p=3` and `p=4`. Re-placing one
+        // and deleting the other must each touch only the pair it names; a single
+        // placement cannot prove that, because a store that replaced the whole list,
+        // or a delete that cleared every placement, passes that version.
+        let mut engine = image_engine();
+        let mut images = SessionImages::new(SessionId::from_raw(74), engine.line_range().0);
+        let placed = |images: &SessionImages| -> Vec<(Option<u32>, i32)> {
+            images
+                .items()
+                .map(|(placement, _, _)| (placement.placement_id, placement.anchor_line))
+                .collect()
+        };
+
+        engine.process(&kitty_zeros_as("t", 4, 4, "i=7"));
+        images.intake(&mut engine, image_metrics(), true);
+        engine.process(b"\x1b_Ga=p,i=7,p=3\x1b\\");
+        images.intake(&mut engine, image_metrics(), true);
+        engine.process(b"\n\n\r");
+        engine.process(b"\x1b_Ga=p,i=7,p=4\x1b\\");
+        assert_eq!(images.intake(&mut engine, image_metrics(), true), 0);
+        let before = placed(&images);
+        assert_eq!(before.len(), 2, "two identities of one image draw");
+
+        // The same `p=` two lines further down moves that placement and only it;
+        // stacking a second copy is the ghost that landed over the neighbouring pane
+        // in the report (S1).
+        engine.process(b"\n\n\r");
+        engine.process(b"\x1b_Ga=p,i=7,p=3\x1b\\");
+        assert_eq!(images.intake(&mut engine, image_metrics(), true), 0);
+        assert_eq!(
+            placed(&images),
+            vec![(Some(3), before[1].1 + 2), (Some(4), before[1].1)],
+            "the re-placed identity moved; its sibling kept its anchor"
+        );
+
+        engine.process(b"\x1b_Ga=d,d=i,i=7,p=3\x1b\\");
+        assert_eq!(images.intake(&mut engine, image_metrics(), true), 0);
+        assert_eq!(
+            placed(&images),
+            vec![(Some(4), before[1].1)],
+            "only the identity the delete named stopped drawing"
+        );
+        assert!(!images.is_empty(), "the image kept the pixels it had");
+        assert_eq!(images.dropped_anchors(), 1);
+
+        // And because those pixels never left, the deleted identity draws again.
+        engine.process(b"\x1b_Ga=p,i=7,p=3\x1b\\");
+        assert_eq!(images.intake(&mut engine, image_metrics(), true), 0);
+        assert_eq!(
+            placed(&images),
+            vec![(Some(4), before[1].1), (Some(3), before[1].1 + 2)],
+            "the deleted identity draws again without re-sending anything"
+        );
+        assert_eq!(
+            images.dropped_anchors(),
+            1,
+            "placing an image drops nothing"
+        );
+    }
+
+    #[test]
+    fn a_delete_of_the_image_without_a_placement_id_still_releases_its_bytes() {
+        // S4: without `p=` the id selector keeps its meaning — the image, its
+        // placements and the bytes they drew all go, and a placement that names it
+        // afterwards has nothing to draw.
+        let mut engine = image_engine();
+        let mut images = SessionImages::new(SessionId::from_raw(72), engine.line_range().0);
+
+        engine.process(&kitty_zeros_as("t", 16, 16, "i=7"));
+        images.intake(&mut engine, image_metrics(), true);
+        engine.process(b"\x1b_Ga=p,i=7,p=3\x1b\\");
+        images.intake(&mut engine, image_metrics(), true);
+
+        engine.process(b"\x1b_Ga=d,i=7\x1b\\");
+        assert_eq!(images.intake(&mut engine, image_metrics(), true), 0);
+        assert!(
+            images.is_empty(),
+            "the image and the bytes it cost are released"
+        );
+        assert_eq!(images.dropped_anchors(), 1);
+
+        engine.process(b"\x1b_Ga=p,i=7,p=3\x1b\\");
+        assert_eq!(images.intake(&mut engine, image_metrics(), true), 0);
+        assert_eq!(
+            images.items().count(),
+            0,
+            "there are no pixels left to draw"
+        );
+        assert_eq!(
+            images.dropped_anchors(),
+            2,
+            "and the placement that could not draw is counted"
+        );
+
+        // S3 authorises the placement delete for `d=i` only, so the same header
+        // without that selector keeps the baseline meaning: it deletes the image and
+        // the bytes behind its placement, and nothing is left to draw.
+        engine.process(&kitty_zeros_as("t", 16, 16, "i=8"));
+        images.intake(&mut engine, image_metrics(), true);
+        engine.process(b"\x1b_Ga=p,i=8,p=3\x1b\\");
+        images.intake(&mut engine, image_metrics(), true);
+        engine.process(b"\x1b_Ga=d,i=8,p=3\x1b\\");
+        assert_eq!(images.intake(&mut engine, image_metrics(), true), 0);
+        assert!(
+            images.is_empty(),
+            "without `d=i` the whole image goes, not one placement of it"
+        );
+        assert_eq!(images.items().count(), 0);
+    }
+
+    #[test]
+    fn a_delete_of_every_image_still_clears_identities_placements_and_bytes() {
+        // S4: `d=a` is untouched. It removes the placements that carry a `p=` and the
+        // pixels alike, and it keeps counting the anchors it stopped drawing.
+        let mut engine = image_engine();
+        let mut images = SessionImages::new(SessionId::from_raw(73), engine.line_range().0);
+
+        engine.process(&kitty_zeros_as("t", 16, 16, "i=7"));
+        images.intake(&mut engine, image_metrics(), true);
+        engine.process(b"\x1b_Ga=p,i=7,p=3\x1b\\");
+        engine.process(b"\x1b_Ga=p,i=7,p=4\x1b\\");
+        assert_eq!(images.intake(&mut engine, image_metrics(), true), 0);
+        assert_eq!(images.items().count(), 2, "two identities, two placements");
+
+        engine.process(b"\x1b_Ga=d,d=a\x1b\\");
+        assert_eq!(images.intake(&mut engine, image_metrics(), true), 0);
+        assert!(
+            images.is_empty(),
+            "the image, its placements and its bytes all go"
+        );
+        assert_eq!(images.items().count(), 0);
+        assert_eq!(images.dropped_anchors(), 2);
     }
 
     #[test]
