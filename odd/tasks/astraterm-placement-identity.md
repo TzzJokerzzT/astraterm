@@ -46,6 +46,7 @@ that never comes back.
 | T1 | S2 | worker: carry `p=` into `ImagePlacement`, replace on match | — |
 | T2 | S3 | worker: `p=` in the delete selector | — |
 | T3 | S1, S4 | worker: tests for move-not-stack, keep-pixels-on-placement-delete, and the unchanged paths | — |
+| T4 | S3, S4 | worker: the placement delete requires an explicit `d=i`, and two-placement tests for the move and the delete | — |
 
 ## Log
 
@@ -85,3 +86,17 @@ behaviours landed. `cargo test -p astraterm-terminal -p astraterm`: 493 passed, 
 (app bin 264, terminal lib 164, terminal integration 2 + 29 + 12 + 7 + 15 + 0). The
 `ImagePlacement` literal in `crates/terminal/tests/image_scanner.rs:285` needed the new
 field initializer and nothing else.
+
+**L6** (implemented, T4): review findings R3-001 and R3-002 on `2f8d5df`. Only an
+explicit `d=i` with a `p=` now narrows a delete to one placement, so `a=d,i=<id>,p=<p>`
+keeps its baseline meaning of deleting the image with its bytes. RED before the change:
+the new `a=d,i=5,p=3` row of `a_delete_without_a_selector_deletes_the_named_image_only`
+(`image_decode.rs`, which pins `d=i`/`d=I` with a `p=` beside it) and the new no-`d=`
+block of `a_delete_of_the_image_without_a_placement_id_still_releases_its_bytes`
+(`ui.rs`). With
+two placements of one image, `moving_or_removing_one_identity_leaves_its_sibling_where_it_was`
+(`image.rs`) and `a_move_or_a_delete_of_one_identity_leaves_the_sibling_placement_alone`
+(`ui.rs`) prove the move and the delete touch one identity and keep the bytes; both were
+already green on `2f8d5df`. `docs/TERMINAL_COMPATIBILITY.md` already said the placement
+delete is `d=i` with a `p=`, so it needed no edit. `cargo test -p astraterm-terminal -p
+astraterm`: 497 passed, 0 failed.

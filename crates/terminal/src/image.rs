@@ -1338,6 +1338,37 @@ mod store_tests {
     }
 
     #[test]
+    fn moving_or_removing_one_identity_leaves_its_sibling_where_it_was() {
+        // S2 with S3: the operation names one pair `(i=, p=)`, so the sibling has to
+        // keep its anchor. A single placement cannot tell "replace this one" from
+        // "replace them all", nor "remove this one" from "clear the list".
+        let mut store = ImageStore::new(100);
+        assert!(store.insert(Some(7), 4, identified(placement(1), 3)));
+        assert!(store.place(7, identified(placement(5), 4)));
+        assert!(store.place(7, identified(placement(9), 3)));
+        assert_eq!(
+            store.images()[0].placements,
+            vec![identified(placement(9), 3), identified(placement(5), 4)],
+            "the moved identity took its new anchor; its sibling kept line 5"
+        );
+
+        assert_eq!(store.remove_placement(7, 3), 1);
+        assert_eq!(
+            store.images()[0].placements,
+            vec![identified(placement(5), 4)],
+            "only the identity the delete named went"
+        );
+        assert_eq!(store.total_bytes(), 4, "the pixels stayed behind it");
+        assert!(store.place(7, identified(placement(2), 3)));
+        assert_eq!(
+            store.images()[0].placements,
+            vec![identified(placement(5), 4), identified(placement(2), 3)],
+            "the deleted identity is placeable again from the same bytes"
+        );
+        assert_eq!(store.total_bytes(), 4, "no second image is accounted for");
+    }
+
+    #[test]
     fn eviction_removes_images_that_draw_nothing_before_older_ones() {
         // S9.3: what is not on screen is worth less than what is, so making room
         // takes the unplaced image even though it is newer than an anchored one.

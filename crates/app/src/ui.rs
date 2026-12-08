@@ -5014,6 +5014,68 @@ mod tests {
     }
 
     #[test]
+    fn a_move_or_a_delete_of_one_identity_leaves_the_sibling_placement_alone() {
+        // S2 with S3: two placements of one image, `p=3` and `p=4`. Re-placing one
+        // and deleting the other must each touch only the pair it names; a single
+        // placement cannot prove that, because a store that replaced the whole list,
+        // or a delete that cleared every placement, passes that version.
+        let mut engine = image_engine();
+        let mut images = SessionImages::new(SessionId::from_raw(74), engine.line_range().0);
+        let placed = |images: &SessionImages| -> Vec<(Option<u32>, i32)> {
+            images
+                .items()
+                .map(|(placement, _, _)| (placement.placement_id, placement.anchor_line))
+                .collect()
+        };
+
+        engine.process(&kitty_zeros_as("t", 4, 4, "i=7"));
+        images.intake(&mut engine, image_metrics(), true);
+        engine.process(b"\x1b_Ga=p,i=7,p=3\x1b\\");
+        images.intake(&mut engine, image_metrics(), true);
+        engine.process(b"\n\n\r");
+        engine.process(b"\x1b_Ga=p,i=7,p=4\x1b\\");
+        assert_eq!(images.intake(&mut engine, image_metrics(), true), 0);
+        let before = placed(&images);
+        assert_eq!(before.len(), 2, "two identities of one image draw");
+
+        // The same `p=` two lines further down moves that placement and only it;
+        // stacking a second copy is the ghost that landed over the neighbouring pane
+        // in the report (S1).
+        engine.process(b"\n\n\r");
+        engine.process(b"\x1b_Ga=p,i=7,p=3\x1b\\");
+        assert_eq!(images.intake(&mut engine, image_metrics(), true), 0);
+        assert_eq!(
+            placed(&images),
+            vec![(Some(3), before[1].1 + 2), (Some(4), before[1].1)],
+            "the re-placed identity moved; its sibling kept its anchor"
+        );
+
+        engine.process(b"\x1b_Ga=d,d=i,i=7,p=3\x1b\\");
+        assert_eq!(images.intake(&mut engine, image_metrics(), true), 0);
+        assert_eq!(
+            placed(&images),
+            vec![(Some(4), before[1].1)],
+            "only the identity the delete named stopped drawing"
+        );
+        assert!(!images.is_empty(), "the image kept the pixels it had");
+        assert_eq!(images.dropped_anchors(), 1);
+
+        // And because those pixels never left, the deleted identity draws again.
+        engine.process(b"\x1b_Ga=p,i=7,p=3\x1b\\");
+        assert_eq!(images.intake(&mut engine, image_metrics(), true), 0);
+        assert_eq!(
+            placed(&images),
+            vec![(Some(4), before[1].1), (Some(3), before[1].1 + 2)],
+            "the deleted identity draws again without re-sending anything"
+        );
+        assert_eq!(
+            images.dropped_anchors(),
+            1,
+            "placing an image drops nothing"
+        );
+    }
+
+    #[test]
     fn a_delete_of_the_image_without_a_placement_id_still_releases_its_bytes() {
         // S4: without `p=` the id selector keeps its meaning — the image, its
         // placements and the bytes they drew all go, and a placement that names it
@@ -5046,6 +5108,21 @@ mod tests {
             2,
             "and the placement that could not draw is counted"
         );
+
+        // S3 authorises the placement delete for `d=i` only, so the same header
+        // without that selector keeps the baseline meaning: it deletes the image and
+        // the bytes behind its placement, and nothing is left to draw.
+        engine.process(&kitty_zeros_as("t", 16, 16, "i=8"));
+        images.intake(&mut engine, image_metrics(), true);
+        engine.process(b"\x1b_Ga=p,i=8,p=3\x1b\\");
+        images.intake(&mut engine, image_metrics(), true);
+        engine.process(b"\x1b_Ga=d,i=8,p=3\x1b\\");
+        assert_eq!(images.intake(&mut engine, image_metrics(), true), 0);
+        assert!(
+            images.is_empty(),
+            "without `d=i` the whole image goes, not one placement of it"
+        );
+        assert_eq!(images.items().count(), 0);
     }
 
     #[test]
