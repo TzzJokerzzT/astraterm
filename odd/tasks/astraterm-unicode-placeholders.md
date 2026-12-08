@@ -97,3 +97,22 @@ every unimplemented selector stays `Unsupported`. Tests:
 `a_unicode_placeholder_stream_draws_nothing_and_leaves_the_grid_intact`,
 `a_virtual_placement_survives_delete_all_and_dies_with_the_image`;
 `cargo test -p astraterm-terminal -p astraterm` is green.
+
+**L6** (evidence, T2): the composer scans the visible rows of a pane and, for every
+cell carrying `U+10EEEE`, reads the image id from its foreground, the row, column and
+most significant id byte from its diacritics, and inherits missing trailing diacritics
+from the cell to the left. It then looks up the first virtual placement of that image
+and queues one item per cell: the cell's own rectangle, and that cell's fraction of the
+`c=`x`r=` box as texture coordinates. The bound comes from the grid the pane shows — the
+scan visits each visible cell once and a cell contributes at most one item — so a frame
+queues at most `rows × cols` placeholder items per pane and the vector grows only for
+cells that resolve. `paint.rs` skips the placeholder cell in the row walk, so neither
+the glyph nor its diacritics reach the shaper. Tests:
+`a_placeholder_grid_draws_one_slice_per_cell`,
+`a_placeholder_grid_larger_than_its_box_draws_only_the_cells_inside`,
+`a_placeholder_naming_an_unknown_image_draws_nothing`,
+`a_placeholder_run_inherits_its_neighbours_diacritics`,
+`a_placeholder_cell_and_its_diacritics_are_not_text`; observed RED for all five before
+the change (the S7 pin against the old row walk: the placeholder glyph and its three
+diacritics reached the shaper as one segment), and
+`cargo test -p astraterm-terminal -p astraterm-renderer -p astraterm` is green.

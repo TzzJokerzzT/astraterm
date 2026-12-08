@@ -14,6 +14,14 @@ use astraterm_terminal::snapshot::{
 
 use crate::text::ClusterMeasurer;
 
+/// The kitty Unicode placeholder character (S7).
+///
+/// A cell carrying it is a description of the image drawn under it, not text: the
+/// cell, its diacritics and the slice they name are what the composer reads, and the
+/// glyph must never reach the shaper. Shaping this character is what hung the
+/// renderer, and every diacritic after it would paint as a separate mark.
+pub const PLACEHOLDER_GLYPH: char = '\u{10EEEE}';
+
 /// A solid rectangle in device pixels.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Quad {
@@ -846,6 +854,27 @@ fn row_text_item(
         // An orphan spacer owns no segment of its own: the wide cell it belongs to
         // was never written, so there is nothing to paint.
         if row.cells[column].wide_spacer {
+            column += 1;
+            continue;
+        }
+        // S7: a kitty placeholder cell is a grid description, not content. Neither
+        // the placeholder character nor the diacritics behind it are shaped, so the
+        // run being accumulated is closed here and the cell paints only the
+        // background `paint_cell_backgrounds` already queued for it.
+        if row.cells[column].ch == PLACEHOLDER_GLYPH {
+            flush_clean_run(
+                &mut items,
+                &mut spans,
+                &mut current,
+                &mut current_style,
+                &mut run_start,
+                row_id,
+                origin_x,
+                y,
+                clip,
+                cell_width,
+                column,
+            );
             column += 1;
             continue;
         }
@@ -2122,6 +2151,62 @@ mod tests {
                 items.iter().map(segment_text).collect::<Vec<_>>()
             );
         }
+    }
+
+    #[test]
+    fn a_placeholder_cell_and_its_diacritics_are_not_text() {
+        // S7: `U+10EEEE` and the marks behind it describe a grid, not content.
+        // Shaping the character is what hung the renderer, and every diacritic the
+        // shaper received painted as a stray mark over the picture. The cell keeps its
+        // background and contributes no text item, while its neighbours are untouched.
+        let placeholder = CellSnapshot {
+            ch: PLACEHOLDER_GLYPH,
+            // Row 0, column 0, most significant id byte 0.
+            zerowidth: Some(Box::new(['\u{0305}', '\u{0305}', '\u{0305}'])),
+            ..Default::default()
+        };
+        let row = row_of(vec![
+            cell('a'),
+            cell('b'),
+            placeholder,
+            cell('c'),
+            cell('d'),
+        ]);
+        let mut font = TestFont::new();
+        let (metrics, mut measure) = font.painter();
+        let cell_width = metrics.width;
+        let items = row_text_item(
+            0,
+            0,
+            0,
+            &row,
+            &theme(),
+            Rect::new(0, 0, 400, 20),
+            cell_width,
+            &mut measure,
+            false,
+        );
+
+        let painted: Vec<String> = items.iter().map(segment_text).collect();
+        assert!(
+            painted.iter().all(|text| !text.contains(PLACEHOLDER_GLYPH)),
+            "the placeholder glyph must never reach the shaper: {painted:?}"
+        );
+        assert!(
+            painted.iter().all(|text| !text.contains('\u{0305}')),
+            "and neither must its diacritics: {painted:?}"
+        );
+        assert_eq!(
+            painted,
+            ["ab", "cd"],
+            "the cells around the placeholder are still text, in their own runs"
+        );
+        assert_eq!(items[0].position, (0.0, 0.0));
+        assert_eq!(
+            items[1].position,
+            (3.0 * cell_width, 0.0),
+            "and the cell after the placeholder stays on its own column"
+        );
     }
 
     /// A row of explicitly built cells: a shape the emulator rarely emits but a

@@ -5,7 +5,7 @@
 //! interaction state. It never owns PTY sessions; those live in the application so
 //! that several windows can share one manager.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -25,10 +25,11 @@ use astraterm_terminal::TerminalEngine;
 use astraterm_terminal::image::{
     ImagePlacement, ImageProtocol, ImageStore, SourceRect, VirtualPlacement,
 };
+use astraterm_terminal::kitty_diacritics;
 use astraterm_terminal::image_decode::{
     DecodeLimits, Decoded, DeleteSelector, ImageDecoder, PlacementHints,
 };
-use astraterm_terminal::snapshot::{CellSnapshot, RowSnapshot, Snapshot};
+use astraterm_terminal::snapshot::{CellSnapshot, RowSnapshot, Snapshot, SnapshotColor};
 use astraterm_workspace::tree::SplitId;
 use astraterm_workspace::{LayoutConfig, Pane, Tab, WindowState};
 
@@ -1498,6 +1499,20 @@ impl WindowUi {
                 layered.push((placement.z, item));
             }
         }
+        // S6/S7/S8: the cells that name a virtual placement draw its slices, and they
+        // draw them under the glyphs (a virtual placement carries no `z=`). The index
+        // is built once here, so the cell loop below cannot walk the placements.
+        let placeholders = images.placeholder_index();
+        for (row, column, cell) in placeholder_cells(snapshot) {
+            // S6: an unknown image, or one whose pixels are gone, draws nothing.
+            let Some(&(placement, texture, pixels)) = placeholders.get(&cell.image_id) else {
+                continue;
+            };
+            if let Some(item) = placeholder_item(cell, row, column, placement, texture, pixels, grid)
+            {
+                layered.push((0, item));
+            }
+        }
         // The lower layer first: the scene keeps one list with the upper layer at its
         // end, so a later layer cannot split an earlier one in two (see
         // [`Scene::above_start`]).
@@ -2429,6 +2444,169 @@ pub fn image_item(
     Some(ImageItem::new(id, placed.rect, Arc::clone(pixels), IMAGE_GENERATION).with_uv(placed.uv))
 }
 
+// --- Unicode placeholders (S6, S7, S8) --------------------------------------
+
+/// One placeholder cell resolved against its diacritics and its neighbours.
+///
+/// `image_id` is the image the cell names and `row`/`column` are the cell's
+/// coordinates inside that image's grid — in other words, which slice of the picture
+/// the cell shows (S8).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PlaceholderCell {
+    pub image_id: u32,
+    pub row: u32,
+    pub column: u32,
+}
+
+/// The image id a placeholder cell's foreground colour names (S6).
+///
+/// A palette index is the id's low byte, because 256-colour mode has only eight bits
+/// to spend on it; a truecolour value is the whole 24-bit id. A cell left at the
+/// theme's default foreground names no image at all, and draws nothing.
+fn placeholder_image_id(color: SnapshotColor) -> Option<u32> {
+    match color {
+        SnapshotColor::Default => None,
+        SnapshotColor::Indexed(index) => Some(u32::from(index)),
+        SnapshotColor::Rgb(r, g, b) => {
+            Some((u32::from(r) << 16) | (u32::from(g) << 8) | u32::from(b))
+        }
+    }
+}
+
+/// Resolves one placeholder cell, applying the protocol's left-to-right inheritance
+/// for missing trailing diacritics (S6).
+///
+/// The spec document states the rule as: "Missing trailing diacritics are inherited
+/// from the cell to the left, under three conditions spelled out in the protocol
+/// (same foreground and underline colours, and the expected row/column
+/// continuation). Left-to-right application means a client may send only the row
+/// diacritic of the first column." All three are enforced here:
+///
+/// * the foreground colour — the image id — must be the same as the left cell's;
+/// * the underline colour — the placement id — is not recorded per cell by this
+///   terminal, so it is the same everywhere and the condition holds by construction;
+/// * the continuation must be the expected one: an inherited column is the left
+///   cell's column plus one in the same row, so a jump is not a continuation.
+///
+/// `left` is the resolved placeholder of the cell immediately to the left and its
+/// foreground colour, or `None` when that cell was not a placeholder.
+fn resolve_placeholder(
+    cell: &CellSnapshot,
+    left: Option<(SnapshotColor, PlaceholderCell)>,
+) -> Option<PlaceholderCell> {
+    let low = placeholder_image_id(cell.fg)?;
+    // Up to three diacritics, in the order the protocol gives them: row, column and
+    // the most significant byte of the image id. An index past the end of the table
+    // is not a diacritic this terminal knows, so the cell draws nothing (S6).
+    let mut given: [Option<u32>; 3] = [None; 3];
+    for (slot, diacritic) in given.iter_mut().zip(cell.zerowidth()) {
+        *slot = Some(u32::try_from(kitty_diacritics::index_of(*diacritic)?).ok()?);
+    }
+    let left = left.filter(|(fg, _)| *fg == cell.fg).map(|(_, cell)| cell);
+    let row = match given[0] {
+        Some(row) => row,
+        // Not even a row diacritic: the run continues the row to the left, and with
+        // no cell to the left there is nothing to continue.
+        None => left?.row,
+    };
+    // A row starts a new run, so a cell with no diacritic and no cell to its left is
+    // column 0 — the form kitty's documentation sends for the first cell of a line.
+    let column = match given[1] {
+        Some(column) => column,
+        None => match left {
+            Some(left) if left.row == row => left.column.checked_add(1)?,
+            // A left cell in another row is a jump, not a continuation.
+            Some(_) => return None,
+            None => 0,
+        },
+    };
+    // A missing third diacritic is the left cell's most significant byte, which is
+    // zero for every id a 24-bit colour or a palette index can name.
+    let msb = match given[2] {
+        Some(msb) => msb,
+        None => left.map_or(0, |left| left.image_id >> 24),
+    };
+    Some(PlaceholderCell {
+        image_id: low | (msb << 24),
+        row,
+        column,
+    })
+}
+
+/// Every placeholder cell of the visible rows, in reading order (S6).
+///
+/// One entry per cell at most, so the result is bounded by the grid the pane shows —
+/// at most `rows × cols` entries — and the vector grows only for cells that resolve,
+/// which is what keeps a frame with no placeholders from allocating at all (S8).
+/// Inverse and a `zerowidth` that does not decode are the cell's own problem: neither
+/// stops the run, because the cell to the left of a broken one is still a
+/// placeholder.
+pub fn placeholder_cells(snapshot: &Snapshot) -> Vec<(usize, usize, PlaceholderCell)> {
+    let mut cells = Vec::new();
+    for (row, line) in snapshot.lines.iter().enumerate() {
+        // Inheritance is left to right inside one row and never across rows: a run
+        // that wrapped would have sent the row diacritic again.
+        let mut left: Option<(SnapshotColor, PlaceholderCell)> = None;
+        for (column, cell) in line.cells.iter().enumerate() {
+            if cell.ch != paint::PLACEHOLDER_GLYPH {
+                left = None;
+                continue;
+            }
+            let resolved = resolve_placeholder(cell, left);
+            if let Some(placeholder) = resolved {
+                cells.push((row, column, placeholder));
+            }
+            left = resolved.map(|placeholder| (cell.fg, placeholder));
+        }
+    }
+    cells
+}
+
+/// Scene item for one placeholder cell, or `None` when it draws nothing (S6, S8).
+///
+/// The cell's own screen position is the rectangle: the client moved the image by
+/// moving the text, and the diacritics only say which slice goes in that cell. The
+/// slice is the cell's fraction of the box — not of the picture — so a box larger than
+/// the image's natural cell count simply shows each slice in a larger cell, and a cell
+/// whose coordinates fall outside the box is skipped rather than clamped.
+pub fn placeholder_item(
+    cell: PlaceholderCell,
+    screen_row: usize,
+    screen_column: usize,
+    placement: &VirtualPlacement,
+    texture: u64,
+    pixels: &Arc<ImagePixels>,
+    grid: ImageGrid,
+) -> Option<ImageItem> {
+    if screen_row >= grid.rows as usize || screen_column >= grid.cols as usize {
+        return None;
+    }
+    // `c=`/`r=` are the box the sender named; an absent one is the cell count the
+    // pixels imply, which is the default the protocol gives it (S5).
+    let (natural_columns, natural_rows) = image_cells((pixels.width, pixels.height), grid.metrics);
+    let columns = u32::from(hint_cells(placement.columns, natural_columns)).max(1);
+    let rows = u32::from(hint_cells(placement.rows, natural_rows)).max(1);
+    if cell.column >= columns || cell.row >= rows {
+        return None;
+    }
+
+    let cell_width = grid.metrics.width.max(1.0);
+    let cell_height = grid.metrics.height.max(1);
+    let rect = Rect::new(
+        grid.origin.0 + (screen_column as f32 * cell_width) as i32,
+        grid.origin.1 + screen_row as i32 * cell_height as i32,
+        cell_width.ceil() as u32,
+        cell_height as u32,
+    );
+    let uv = [
+        cell.column as f32 / columns as f32,
+        cell.row as f32 / rows as f32,
+        (cell.column + 1) as f32 / columns as f32,
+        (cell.row + 1) as f32 / rows as f32,
+    ];
+    Some(ImageItem::new(texture, rect, Arc::clone(pixels), IMAGE_GENERATION).with_uv(uv))
+}
+
 /// Splits one pane's images into the layer under the glyphs and the layer over
 /// them, each ordered by `z` ascending (S4.5, S4.6).
 ///
@@ -2762,6 +2940,39 @@ impl SessionImages {
     #[cfg_attr(not(test), allow(dead_code))]
     pub fn virtual_placements(&self) -> &[VirtualPlacement] {
         self.store.virtual_placements()
+    }
+
+    /// The virtual placement each image id draws, keyed by that id, with the texture
+    /// that draws it and the pixels themselves (S6).
+    ///
+    /// Built once per compose pass instead of once per cell: one walk over the
+    /// recorded virtual placements — a list the store already caps at
+    /// `MAX_VIRTUAL_PLACEMENTS` — and then a cell costs one hash lookup. That is what
+    /// bounds a frame by the cells the pane shows plus one pass over the placements,
+    /// rather than by cells × placements.
+    ///
+    /// A cell's underline colour would select among an image's virtual placements;
+    /// this terminal keeps no per-cell underline colour, so the id alone is the key —
+    /// the case the protocol answers with "any virtual placement of that image" — and
+    /// the first one recorded is the one used. An image with no virtual placement, or
+    /// one whose pixels are gone, is absent from the index and its cells draw nothing.
+    #[allow(clippy::type_complexity)]
+    pub fn placeholder_index(&self) -> HashMap<u32, (&VirtualPlacement, u64, &Arc<ImagePixels>)> {
+        let mut index: HashMap<u32, (&VirtualPlacement, u64, &Arc<ImagePixels>)> =
+            HashMap::with_capacity(self.store.virtual_placements().len());
+        for placement in self.store.virtual_placements() {
+            let image_id = placement.image_id;
+            // The oldest virtual placement of an image is the one that draws, so a
+            // later one never replaces it.
+            if index.contains_key(&image_id) {
+                continue;
+            }
+            let Some(stored) = self.position(image_id).and_then(|at| self.images.get(at)) else {
+                continue;
+            };
+            index.insert(image_id, (placement, stored.id, &stored.pixels));
+        }
+        index
     }
 
     pub fn is_empty(&self) -> bool {
@@ -3261,7 +3472,7 @@ mod tests {
     use super::*;
     use astraterm_terminal::TerminalEngine;
     use astraterm_terminal::engine::EngineOptions;
-    use astraterm_terminal::image::ImageProtocol;
+    use astraterm_terminal::image::{ImageProtocol, MAX_VIRTUAL_PLACEMENTS};
 
     fn snapshot(text: &str) -> Snapshot {
         let mut engine = TerminalEngine::new(EngineOptions {
@@ -4763,6 +4974,52 @@ mod tests {
         format!("\x1b_Ga=p,U=1,i={image_id}{hints}\x1b\\").into_bytes()
     }
 
+    /// One placeholder cell whose foreground names image `index`, followed by the
+    /// diacritics `diacritics` as table indices (S6).
+    fn placeholder_cell(index: u8, diacritics: &[usize]) -> String {
+        let mut text = format!("\x1b[38;5;{index}m\u{10EEEE}");
+        for index in diacritics {
+            text.push(kitty_diacritics::diacritic_at(*index).expect("a table entry"));
+        }
+        text
+    }
+
+    /// A session holding the image `image_id` and the virtual placement `hints`
+    /// describes, ready for a placeholder stream to be written into it.
+    fn placeholder_session(image_id: u32, hints: &str) -> (TerminalEngine, SessionImages) {
+        let mut engine = image_engine();
+        let mut images = SessionImages::new(SessionId::from_raw(80), engine.line_range().0);
+        engine.process(&kitty_zeros_as("t", 16, 32, &format!("i={image_id}")));
+        engine.process(&kitty_virtual_placement(image_id, hints));
+        images.intake(&mut engine, image_metrics(), true);
+        (engine, images)
+    }
+
+    /// The placeholder items `compose_images` queues for one pane.
+    ///
+    /// A faithful copy of that loop's body: it builds no `WindowUi` (composing one
+    /// needs a real window), so the index, the scan, the lookup and the geometry under
+    /// test are exactly the ones the composer runs, reached with a snapshot from a real
+    /// engine.
+    fn placeholder_items(
+        snapshot: &Snapshot,
+        images: &SessionImages,
+        grid: ImageGrid,
+    ) -> Vec<ImageItem> {
+        let mut items = Vec::new();
+        let placeholders = images.placeholder_index();
+        for (row, column, cell) in placeholder_cells(snapshot) {
+            let Some(&(placement, texture, pixels)) = placeholders.get(&cell.image_id) else {
+                continue;
+            };
+            if let Some(item) = placeholder_item(cell, row, column, placement, texture, pixels, grid)
+            {
+                items.push(item);
+            }
+        }
+        items
+    }
+
     /// The probe every client sends to find out whether this terminal speaks kitty
     /// graphics: a query carrying a real 1x1 RGB image.
     fn kitty_query_probe(image_id: u32, quiet: Option<u8>) -> Vec<u8> {
@@ -5116,6 +5373,278 @@ mod tests {
             snapshot.lines[0].text().trim_end(),
             "beforeafter",
             "the grid is exactly the text, with nothing drawn over it"
+        );
+    }
+
+    #[test]
+    fn a_placeholder_grid_draws_one_slice_per_cell() {
+        // S6 with S8: four cells naming a 2x2 virtual placement draw four slices, each
+        // in its own cell and each one quarter of the picture. The diacritics of the
+        // later cells are inherited from the cell to the left, which is the form a
+        // client actually sends.
+        let (mut engine, images) = placeholder_session(7, "");
+        let text = format!(
+            "{}{}\r\n{}{}",
+            placeholder_cell(7, &[0, 0, 0]),
+            placeholder_cell(7, &[0, 1]),
+            placeholder_cell(7, &[1, 0, 0]),
+            placeholder_cell(7, &[1]),
+        );
+        engine.process(text.as_bytes());
+        let snapshot = engine.snapshot();
+
+        let cells: Vec<PlaceholderCell> = placeholder_cells(&snapshot)
+            .into_iter()
+            .map(|(_, _, cell)| cell)
+            .collect();
+        assert_eq!(
+            cells,
+            [
+                PlaceholderCell {
+                    image_id: 7,
+                    row: 0,
+                    column: 0,
+                },
+                PlaceholderCell {
+                    image_id: 7,
+                    row: 0,
+                    column: 1,
+                },
+                PlaceholderCell {
+                    image_id: 7,
+                    row: 1,
+                    column: 0,
+                },
+                PlaceholderCell {
+                    image_id: 7,
+                    row: 1,
+                    column: 1,
+                },
+            ],
+            "the run is complete once the missing diacritics are inherited"
+        );
+
+        let items = placeholder_items(&snapshot, &images, image_grid());
+        let rects: Vec<Rect> = items.iter().map(|item| item.rect).collect();
+        assert_eq!(
+            rects,
+            [
+                Rect::new(10, 20, 8, 16),
+                Rect::new(18, 20, 8, 16),
+                Rect::new(10, 36, 8, 16),
+                Rect::new(18, 36, 8, 16),
+            ],
+            "one slice per placeholder cell, in the cell the glyph occupies"
+        );
+        let uvs: Vec<[f32; 4]> = items.iter().map(|item| item.uv).collect();
+        assert_close(uvs[0][2], 0.5);
+        assert_close(uvs[1][0], 0.5);
+        assert_close(uvs[2][3], 1.0);
+        assert_close(uvs[3][2], 1.0);
+        assert_eq!(uvs[0], [0.0, 0.0, 0.5, 0.5], "the top left quarter");
+        assert_eq!(uvs[3], [0.5, 0.5, 1.0, 1.0], "the bottom right quarter");
+        assert_eq!(
+            ids(&items),
+            [items[0].id; 4],
+            "one texture key for the image, so four slices upload nothing"
+        );
+    }
+
+    #[test]
+    fn a_placeholder_grid_larger_than_its_box_draws_only_the_cells_inside() {
+        // S8: the box is `c=`x`r=`. A cell whose coordinates fall outside it shows no
+        // slice of the picture, while the cells inside keep their own.
+        let (mut engine, images) = placeholder_session(7, "c=1,r=1");
+        let text = format!(
+            "{}{}\r\n{}{}",
+            placeholder_cell(7, &[0, 0, 0]),
+            placeholder_cell(7, &[0, 1]),
+            placeholder_cell(7, &[1, 0, 0]),
+            placeholder_cell(7, &[1]),
+        );
+        engine.process(text.as_bytes());
+        let snapshot = engine.snapshot();
+
+        assert_eq!(placeholder_cells(&snapshot).len(), 4, "four cells decode");
+        let items = placeholder_items(&snapshot, &images, image_grid());
+        assert_eq!(items.len(), 1, "only the cell inside the 1x1 box draws");
+        assert_eq!(items[0].rect, Rect::new(10, 20, 8, 16));
+        assert_eq!(
+            items[0].uv,
+            [0.0, 0.0, 1.0, 1.0],
+            "the box is the whole image"
+        );
+    }
+
+    #[test]
+    fn a_placeholder_naming_an_unknown_image_draws_nothing() {
+        // S6: an image id no virtual placement names has no pixels to show, so the
+        // cells that refer to it draw nothing rather than the first image at hand.
+        let (mut engine, images) = placeholder_session(7, "");
+        engine.process(
+            format!(
+                "{}{}",
+                placeholder_cell(9, &[0, 0, 0]),
+                placeholder_cell(9, &[0, 1]),
+            )
+            .as_bytes(),
+        );
+        let snapshot = engine.snapshot();
+
+        assert_eq!(
+            placeholder_cells(&snapshot).len(),
+            2,
+            "both cells decode: the id is readable, only its image is missing"
+        );
+        assert!(
+            placeholder_items(&snapshot, &images, image_grid()).is_empty(),
+            "an unknown image draws nothing"
+        );
+    }
+
+    #[test]
+    fn a_placeholder_run_inherits_its_neighbours_diacritics() {
+        // S6: a client sends the full triple once and lets the rest inherit. A cell
+        // with no diacritics at all inherits the row and takes the next column, which
+        // is the whole point of applying the run left to right.
+        let (mut engine, images) = placeholder_session(7, "");
+        let mut text = placeholder_cell(7, &[0, 0, 0]);
+        text.push_str(&placeholder_cell(7, &[]));
+        engine.process(text.as_bytes());
+        let snapshot = engine.snapshot();
+
+        let cells: Vec<PlaceholderCell> = placeholder_cells(&snapshot)
+            .into_iter()
+            .map(|(_, _, cell)| cell)
+            .collect();
+        assert_eq!(
+            cells,
+            [
+                PlaceholderCell {
+                    image_id: 7,
+                    row: 0,
+                    column: 0,
+                },
+                PlaceholderCell {
+                    image_id: 7,
+                    row: 0,
+                    column: 1,
+                },
+            ],
+            "the second cell inherits the row and takes the next column"
+        );
+        assert_eq!(
+            placeholder_items(&snapshot, &images, image_grid()).len(),
+            2,
+            "and both cells draw"
+        );
+    }
+
+    #[test]
+    fn a_placeholder_row_whose_first_cell_carries_only_the_row_diacritic_draws() {
+        // S6: this is the form kitty's own documentation sends — the row diacritic on
+        // the first cell of the line and no diacritics on the cells after it. With no
+        // cell to the left there is nothing to inherit the column from, so the cell
+        // starts its row at column 0 instead of being dropped.
+        let (mut engine, images) = placeholder_session(7, "c=3,r=2");
+        let text = format!(
+            "{}{}{}\r\n{}{}{}",
+            placeholder_cell(7, &[0]),
+            placeholder_cell(7, &[]),
+            placeholder_cell(7, &[]),
+            placeholder_cell(7, &[1]),
+            placeholder_cell(7, &[]),
+            placeholder_cell(7, &[]),
+        );
+        engine.process(text.as_bytes());
+        let snapshot = engine.snapshot();
+
+        let cells: Vec<PlaceholderCell> = placeholder_cells(&snapshot)
+            .into_iter()
+            .map(|(_, _, cell)| cell)
+            .collect();
+        let expected: Vec<PlaceholderCell> = (0..2)
+            .flat_map(|row| (0..3).map(move |column| (row, column)))
+            .map(|(row, column)| PlaceholderCell {
+                image_id: 7,
+                row,
+                column,
+            })
+            .collect();
+        assert_eq!(
+            cells, expected,
+            "both rows decode from a lone row diacritic, three columns each"
+        );
+
+        let items = placeholder_items(&snapshot, &images, image_grid());
+        let rects: Vec<Rect> = items.iter().map(|item| item.rect).collect();
+        assert_eq!(
+            rects,
+            [
+                Rect::new(10, 20, 8, 16),
+                Rect::new(18, 20, 8, 16),
+                Rect::new(26, 20, 8, 16),
+                Rect::new(10, 36, 8, 16),
+                Rect::new(18, 36, 8, 16),
+                Rect::new(26, 36, 8, 16),
+            ],
+            "all six cells draw their slice where the glyph sits"
+        );
+        for (index, item) in items.iter().enumerate() {
+            let (row, column) = (index / 3, index % 3);
+            let expected = [
+                column as f32 / 3.0,
+                row as f32 / 2.0,
+                (column + 1) as f32 / 3.0,
+                (row + 1) as f32 / 2.0,
+            ];
+            for (actual, expected) in item.uv.iter().zip(expected) {
+                assert_close(*actual, expected);
+            }
+        }
+    }
+
+    #[test]
+    fn a_placeholder_with_no_virtual_placement_draws_nothing_among_many() {
+        // S6: the cells name image 9, which has no virtual placement at all, while the
+        // session holds a full complement of them for image 7. Nothing draws. The
+        // composer answers that with one map from image id to placement, built once
+        // per frame over the virtual placements, so a screen full of these cells costs
+        // the cells themselves plus that one pass and never cells × placements.
+        let mut engine = image_engine();
+        let mut images = SessionImages::new(SessionId::from_raw(82), engine.line_range().0);
+        engine.process(&kitty_zeros_as("t", 16, 32, "i=7"));
+        for placement_id in 0..MAX_VIRTUAL_PLACEMENTS {
+            engine.process(&kitty_virtual_placement(7, &format!("p={placement_id}")));
+        }
+        images.intake(&mut engine, image_metrics(), true);
+        assert_eq!(
+            images.virtual_placements().len(),
+            MAX_VIRTUAL_PLACEMENTS,
+            "a full complement of virtual placements is recorded"
+        );
+
+        // The whole visible grid, every cell naming the image that is not there.
+        let mut text = String::new();
+        for row in 0..5 {
+            if row > 0 {
+                text.push_str("\r\n");
+            }
+            for column in 0..20 {
+                text.push_str(&placeholder_cell(9, &[row, column, 0]));
+            }
+        }
+        engine.process(text.as_bytes());
+        let snapshot = engine.snapshot();
+
+        assert_eq!(
+            placeholder_cells(&snapshot).len(),
+            100,
+            "every cell of the visible grid decodes: only its image is missing"
+        );
+        assert!(
+            placeholder_items(&snapshot, &images, image_grid()).is_empty(),
+            "an image with no virtual placement draws nothing, however many others exist"
         );
     }
 
