@@ -137,3 +137,36 @@ plus placements after P5 added decode errors. T6 makes exactly those four
 corrections; the same pass states the `a=q` oracle in `docs/SECURITY.md`, since an
 `a=q` carrying `t=f`/`t=t` runs the same read and `a=q` with `t=t` unlinks the
 client's temporary file without drawing anything.
+
+**L6** (native review closed, 2026-12-08): validator approved the trimmed correction
+and `review.acknowledge-approved` burned the authority. The vendor refused the first,
+full correction because it was 512 changed lines against a frozen budget of 200; the
+trim kept the whole implementation and three of six P7 tests, and this commit restores
+the trimmed-out half. Non-blocking findings the review left, all recorded here so they
+are not lost:
+
+R1-001 (CRITICAL, **refuted**): `t=t` could delete an arbitrary file under the temp
+roots. The refuter showed the policy only unlinks the path it just read.
+
+R3-001 (CRITICAL, **refuted**): `canonicalize` then `remove_file` could be raced to
+delete a file that was not read.
+
+R1-002 (WARNING, open): the path is opened before its type is checked, so a payload
+can open a device node and trigger open-time side effects before `fstat` refuses it.
+The fix is an `O_PATH` probe, `fstat`, then a reopen for reading; it is a code change
+of its own.
+
+R1-003 (WARNING, documented): `a=q` with `t=f`/`t=t` is an existence-and-decodability
+oracle. Within P1-P4; `docs/SECURITY.md` now says so.
+
+R3-002, R3-003 (WARNING, fixed by this commit): the docs overstated `O_NOFOLLOW` and
+named the wrong error class for a chunked file transport. Both are the D1/D2 items of
+the documentation pass restored here.
+
+**L7** (T8, four review advisories closed): `docs/SECURITY.md` and `CHANGELOG.md` now
+say the cap is process-wide and that the place travels with the worker (a timeout does
+not give it back), the kitty row names `a_hung_reader_keeps_its_place_after_the_deadline`
+instead of a test that no longer exists, and the accounting test gates its reader on an
+`mpsc` channel instead of sleeping 300 ms, so it is deterministic (20 consecutive runs,
+42 green each time). R1-002 stays open: the path is still opened before its type is
+checked, so a device node can be opened once before `fstat` refuses it.

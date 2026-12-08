@@ -211,11 +211,16 @@ untrusted as any other terminal output, so the whole path is gated and bounded.
   mount that has hung, is refused as a dropped image instead of stalling the terminal,
   so input and rendering keep going. `O_NONBLOCK` does not make a regular file's `open`
   or `read` non-blocking, and the size cap bounds bytes rather than time, which is why
-  the deadline exists at all. At most two file-transport reads are in flight per
-  session; a third is refused immediately with its own reason, before any thread is
-  started, and the path checks stay in the caller, so a cheap refusal costs no thread.
-  The place a read holds is given back when the caller stops waiting, so a worker stuck
-  on a hung mount cannot refuse every later transfer for the rest of the session.
+  the deadline exists at all. At most two file-transport reads are in flight at once
+  across the whole process, because the resource is the process's: every session's
+  messages are decoded on the same UI thread. A third is refused immediately with its
+  own reason, before any thread is started, and the path checks stay in the caller, so
+  a cheap refusal costs no thread. The place a read holds travels with the worker that
+  owns it and is returned when that worker ends — after an answer, after a refusal, or
+  while unwinding from a panic. A timeout does not give it back: releasing it there
+  would start a fresh worker on every deadline, and a program naming paths on a hung
+  mount would accumulate stuck threads for as long as the mount hangs. So a hung mount
+  refuses later file transports until it answers.
 - **Nothing is fetched; one file per `t=t` may be removed.** There is no network path
   on the image path: iTerm2's `inline=0` ("save the file instead of showing it") is
   refused, and no URL from a payload is ever opened. AstraTerm never downloads an
