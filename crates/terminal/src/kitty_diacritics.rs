@@ -382,6 +382,27 @@ mod tests {
         assert_eq!(index_of('\u{0300}'), None);
     }
 
+    // The table is the protocol's numbering, so it has to be the vendored file's
+    // sequence entry for entry: a swapped or mistyped middle entry would still
+    // round-trip against itself while renumbering every placeholder cell it encodes.
+    #[test]
+    fn the_table_is_the_vendored_reference_sequence() {
+        const REFERENCE: &str =
+            include_str!("../../../odd/reference/kitty-rowcolumn-diacritics.txt");
+        let expected: Vec<char> = REFERENCE
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty() && !line.starts_with('#'))
+            .map(|line| {
+                let code = line.split(';').next().unwrap_or(line);
+                let value = u32::from_str_radix(code, 16).expect("a hex codepoint");
+                char::from_u32(value).expect("a codepoint Unicode 6.0.0 defines")
+            })
+            .collect();
+        assert_eq!(expected.len(), 297, "the reference is the whole table");
+        assert_eq!(ROW_COLUMN_DIACRITICS.as_slice(), expected.as_slice());
+    }
+
     // Every entry answers with its own index, which is what makes one copy of the data
     // serve both directions.
     #[test]

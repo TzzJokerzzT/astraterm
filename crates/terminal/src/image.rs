@@ -979,6 +979,13 @@ impl ImageStore {
                 .unwrap_or(0);
             let evicted = self.images.remove(victim);
             self.bytes -= evicted.bytes;
+            // S5: a virtual placement is only the prototype of the placeholder
+            // cells that would read the evicted pixels, so it goes with them. A
+            // record left behind would advertise a grid nothing can draw, and an
+            // image that later reuses the id would inherit it.
+            if let Some(image_id) = evicted.image_id {
+                self.forget_virtual_placements(image_id);
+            }
         }
     }
 
@@ -1544,6 +1551,30 @@ mod store_tests {
             store.virtual_placements().last().map(|p| p.placement_id),
             Some(Some(1000 + MAX_VIRTUAL_PLACEMENTS as u32 + 3)),
             "the newest record is the last one kept"
+        );
+    }
+
+    #[test]
+    fn an_evicted_image_takes_its_virtual_placements_with_it() {
+        // S5: the prototype is useless without the pixels the placeholder cells
+        // would show, so the budget removes the record together with the image.
+        // Left behind, it would report a grid for an image nothing holds, and an
+        // image that later reused the id would find the old one waiting.
+        let mut store = ImageStore::new(40);
+        assert!(store.insert(Some(1), 40, placement(1)));
+        assert!(store.place_virtual(virtual_placement(1, Some(9))));
+        assert_eq!(store.virtual_placements().len(), 1);
+
+        assert!(store.insert(Some(2), 40, placement(2)));
+        let ids: Vec<Option<u32>> = store.images().iter().map(|image| image.image_id).collect();
+        assert_eq!(
+            ids,
+            vec![Some(2)],
+            "the budget evicted the only older image"
+        );
+        assert!(
+            store.virtual_placements().is_empty(),
+            "and the virtual placement of the evicted image went with it"
         );
     }
 

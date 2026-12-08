@@ -5154,6 +5154,31 @@ mod tests {
     }
 
     #[test]
+    fn a_virtual_placement_of_an_unknown_image_is_counted_as_dropped() {
+        // S3.4 with S5: a `U=1` naming an image the registry never received has no
+        // pixels for its cells to show, so it is discarded and counted like any
+        // other anchor the session could not keep — and the intended list stays empty.
+        let mut engine = image_engine();
+        let mut images = SessionImages::new(SessionId::from_raw(77), engine.line_range().0);
+
+        engine.process(&kitty_virtual_placement(8, "c=2,r=1,p=3"));
+        assert_eq!(
+            images.intake(&mut engine, image_metrics(), true),
+            0,
+            "a virtual placement anchors nothing"
+        );
+        assert_eq!(
+            images.dropped_anchors(),
+            1,
+            "the refused record is counted, not discarded in silence"
+        );
+        assert!(
+            images.virtual_placements().is_empty(),
+            "an image nobody stored has no prototype"
+        );
+    }
+
+    #[test]
     fn a_move_or_a_delete_of_one_identity_leaves_the_sibling_placement_alone() {
         // S2 with S3: two placements of one image, `p=3` and `p=4`. Re-placing one
         // and deleting the other must each touch only the pair it names; a single
