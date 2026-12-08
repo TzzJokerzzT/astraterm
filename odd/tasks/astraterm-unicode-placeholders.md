@@ -116,3 +116,12 @@ the glyph nor its diacritics reach the shaper. Tests:
 the change (the S7 pin against the old row walk: the placeholder glyph and its three
 diacritics reached the shaper as one segment), and
 `cargo test -p astraterm-terminal -p astraterm-renderer -p astraterm` is green.
+
+**L7** (review of `0f6cc64`, two CRITICAL findings, one bounded correction): the per-cell
+resolution scanned every virtual placement, so a client could make the compose cost
+O(cells × placements) per frame; it is now an index built once per pass, and the sentence
+in the changelog says that instead of promising a bound the code did not have. The other
+finding was a real drop: a row whose first cell carries only the row diacritic — the
+encoding kitty's own example uses — resolved to nothing, because a missing column
+diacritic demanded a left neighbour. A row starts a new run, so its first cell is column
+0. Both pinned, both observed red before the fix.

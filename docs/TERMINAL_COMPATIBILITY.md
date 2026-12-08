@@ -488,7 +488,12 @@ or the application.
     value its 24 bits) and its diacritics as row, column and the id's most significant
     byte, applies the protocol's left-to-right inheritance for missing trailing
     diacritics, and queues one image item per cell — the cell's own rectangle, and that
-    cell's fraction of the `c=`x`r=` box as texture coordinates. A cell outside the box,
+    cell's fraction of the `c=`x`r=` box as texture coordinates. The lookup from image id
+    to virtual placement is built once per compose pass, so a frame costs the cells the
+    pane shows plus one pass over the recorded placements rather than cells ×
+    placements. A cell with no diacritic and no cell to its left starts its row at
+    column 0, which is the form kitty's documentation sends for the first cell of a
+    line. A cell outside the box,
     a cell naming an image with no virtual placement or no pixels left, and a diacritic
     index past the end of the table all draw nothing. The placeholder character and its
     diacritics never reach the shaper, which is what used to hang the renderer, and the
@@ -511,6 +516,8 @@ or the application.
     `a_placeholder_grid_larger_than_its_box_draws_only_the_cells_inside`,
     `a_placeholder_naming_an_unknown_image_draws_nothing`,
     `a_placeholder_run_inherits_its_neighbours_diacritics`,
+    `a_placeholder_row_whose_first_cell_carries_only_the_row_diacritic_draws`,
+    `a_placeholder_with_no_virtual_placement_draws_nothing_among_many`,
     `a_placeholder_cell_and_its_diacritics_are_not_text`.
   - An image is anchored to the buffer line the cursor was on when it arrived.
     When the screen scrolls, the anchors move with the lines, so an image follows
