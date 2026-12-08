@@ -233,7 +233,9 @@ pub enum DecodeError {
     /// A `t=f`/`t=t` payload named something the file-transport policy refuses
     /// (P1): a path that is not absolute, carries a `..` component or a NUL, is
     /// longer than 4096 bytes, or does not open as a regular file (a symlink, a
-    /// FIFO, a device, a directory, a socket).
+    /// FIFO, a device, a directory, a socket), or whose filesystem work did not
+    /// finish within [`FILE_TRANSPORT_DEADLINE`] or was refused by the in-flight cap
+    /// (P7).
     ///
     /// The variant exists so the accounting one layer up can attribute the refusal
     /// without parsing the reason: the file transports are the only place where the
@@ -940,12 +942,20 @@ fn decode_kitty_data(
 const MAX_TRANSPORT_PATH_BYTES: usize = 4096;
 
 /// How long the caller waits for one file transport's filesystem work (P7).
+///
+/// P1 already checked the path, so this wait covers only the calls a hung mount can
+/// block: `open`, `fstat`, `read` and the `t=t` unlink.
 const FILE_TRANSPORT_DEADLINE: Duration = Duration::from_millis(100);
 
 /// File-transport reads allowed in flight at once, process-wide (P7).
 const MAX_FILE_TRANSPORT_READS: usize = 2;
 
-/// The places live file-transport workers hold, at most [`MAX_FILE_TRANSPORT_READS`].
+/// The places a live file-transport worker holds, at most [`MAX_FILE_TRANSPORT_READS`].
+///
+/// The budget is process-wide because the resource is: every session's messages are
+/// decoded on the same UI thread, so the threads a stuck mount leaves behind belong to
+/// one process, not to one session. A per-decoder budget would let two sessions park
+/// four stuck workers while still describing neither.
 static TRANSPORT_READS: AtomicUsize = AtomicUsize::new(0);
 
 /// The eight-byte PNG signature.
@@ -961,7 +971,8 @@ const PNG_SIGNATURE: &[u8] = b"\x89PNG\r\n\x1a\n";
 /// Every rule of the policy is a refusal path, so each failure is an error and
 /// nothing is drawn: P1 decides the path, P2 the size, P3 the format, and P4 is the
 /// only filesystem mutation in this module — the unlink of the client's own
-/// temporary file, best effort, inside the roots the policy names.
+/// temporary file, best effort, inside the roots the policy names. P7 is where that
+/// work runs: on a worker, with a deadline the caller does not wait past.
 fn decode_file_transport(
     transport: KittyTransport,
     data: &[u8],
@@ -1007,8 +1018,14 @@ fn transport_path(bytes: &[u8]) -> Result<PathBuf, DecodeError> {
     Ok(path.to_path_buf())
 }
 
-/// Runs one file transport's blocking work on a worker, waiting at most
-/// [`FILE_TRANSPORT_DEADLINE`] (P7).
+/// Runs one file transport's blocking work, waiting no longer than
+/// [`FILE_TRANSPORT_DEADLINE`] for it (P7).
+///
+/// `O_NONBLOCK` does not make a regular file's `open` or `read` non-blocking, and the
+/// size cap bounds bytes rather than time, so a path on an unresponsive network or
+/// FUSE mount would hold the thread that owns the terminal for as long as the mount
+/// stays stuck: no input, no rendering. The work runs on a detached worker instead, and
+/// the caller gives up on it at the deadline.
 fn read_transport_file(
     transport: KittyTransport,
     path: &Path,
@@ -1020,7 +1037,9 @@ fn read_transport_file(
         move || {
             let bytes = read_transport_path(&path, &limits)?;
             if transport == KittyTransport::TempFile {
-                // P4: the unlink blocks on a hung mount like the `open` itself.
+                // P4, still right after the successful read and before anything else
+                // can fail, but on the worker as well: an unlink on a hung mount
+                // blocks exactly like the `open` that precedes it.
                 unlink_temp_transport(&path, &temp_transport_roots());
             }
             Ok(bytes)
@@ -1029,43 +1048,67 @@ fn read_transport_file(
     )
 }
 
-/// Runs `read` on a detached worker and waits for it at most `deadline` (P7); the reader
-/// is a parameter so a test can hand in one that blocks.
+/// Runs `read` on a detached worker and waits for it at most `deadline` (P7).
+///
+/// The reader is a parameter so a test can hand in one that blocks and prove the
+/// deadline without a real hung mount. Nothing joins the worker, so nothing it does
+/// can hold the caller past the deadline.
 fn read_transport_within<F>(read: F, deadline: Duration) -> Result<Vec<u8>, DecodeError>
 where
     F: FnOnce() -> Result<Vec<u8>, DecodeError> + Send + 'static,
 {
-    // The place is taken before any worker exists, so a refused transfer spawns no thread.
+    // The place is taken before any worker exists, so a refused third transfer spawns no
+    // thread at all.
     let place = FileTransportSlot::acquire()?;
     let (sender, receiver) = mpsc::channel();
-    // Dropping the handle keeps the worker detached; a failed spawn drops `sender` too.
+    // Dropping the handle instead of joining it is what makes the worker detached. A
+    // spawn that fails drops `sender` too, and the `Disconnected` arm below turns that
+    // into a refusal rather than a panic on the caller's thread.
     let _ = std::thread::Builder::new().spawn(move || {
-        // The place travels with this closure and comes back when it ends: after an
-        // answer, after a refusal, and by unwinding if `read` panics.
+        // The place travels with the work and comes back when this closure ends: after an
+        // answer, after a refusal, and while unwinding if `read` panics. The binding is
+        // not decoration — a `move` closure captures only what its body mentions, so this
+        // line is what hands the place to the worker instead of dropping it here.
         let _place = place;
+        // A failed send means the caller already stopped waiting; the bytes are gone.
         let _ = sender.send(read());
     });
     match receiver.recv_timeout(deadline) {
         Ok(result) => result,
-        // P7: the place is deliberately not released here. Releasing it on timeout would
-        // spawn a fresh worker per deadline and leak a stuck thread on a hung mount.
+        // P7: the transfer is refused, the session counts it, and the caller moves on to
+        // the next message. The place is deliberately **not** released here, because the
+        // worker still holds a thread on a mount that has not answered. Releasing it on
+        // timeout would spawn a fresh worker on every deadline, and a program naming
+        // paths on a hung mount would then accumulate stuck threads for ever — which is
+        // the one thing this cap exists to prevent. So at most `MAX_FILE_TRANSPORT_READS`
+        // workers can ever be stuck, a third transfer is refused immediately with
+        // `too many file transports are in flight`, and the UI thread keeps running
+        // either way. A stuck mount therefore disables file transports until it answers,
+        // and that is the correct degradation: the alternative is a process that answers
+        // every later path by leaking another thread into a kernel that never returns.
         Err(mpsc::RecvTimeoutError::Timeout) => Err(DecodeError::Refused(
             "file transport read did not finish in time",
         )),
-        // The worker panicked or none could start, so nothing is coming.
+        // The worker panicked, or no thread could be started. Nothing is coming, so the
+        // transfer is refused like any other; the place went with the worker's unwind, or
+        // with the closure a failed spawn dropped.
         Err(mpsc::RecvTimeoutError::Disconnected) => Err(DecodeError::Refused(
             "file transport read worker ended without an answer",
         )),
     }
 }
 
-/// One place in the process-wide file-transport cap, held by its worker (P7).
+/// One place in the process-wide file-transport cap, returned when dropped (P7).
+///
+/// A guard is held by the worker that owns the read, never by the caller that waits for
+/// it: the place describes a thread that exists, not a wait somebody is sitting in.
 struct FileTransportSlot;
 
 impl FileTransportSlot {
     /// Takes a place, or refuses when every place is taken.
     fn acquire() -> Result<Self, DecodeError> {
-        // Compare-and-set: read-then-add would let two callers both see a free place.
+        // Compare-and-set rather than load-then-add: two callers reading the same
+        // count would both see a free place and the cap would be exceeded.
         TRANSPORT_READS
             .try_update(Ordering::AcqRel, Ordering::Acquire, |taken| {
                 (taken < MAX_FILE_TRANSPORT_READS).then_some(taken + 1)
@@ -1083,12 +1126,13 @@ impl Drop for FileTransportSlot {
 
 /// Opens the path P1 allows and reads at most `MAX_IMAGE_BYTES + 1` bytes of it (P2).
 ///
-/// The flag set is P1's: `.read(true)` is the `O_RDONLY` half (it is zero), plus
-/// `O_NOFOLLOW`, which refuses a link at the last component instead of following it,
-/// and `O_CLOEXEC`, which keeps the descriptor out of any child. `O_NONBLOCK` is the
-/// one flag P1 does not spell out and this needs anyway: opening a FIFO read-only
-/// without it blocks until a writer appears, which would stall whoever decodes the
-/// stream, and `fstat` refuses the FIFO a moment later regardless.
+/// This is the blocking half of a file transport, and it runs on the worker (P7); the
+/// order of its checks is the policy's. The flag set is P1's: `.read(true)` is the
+/// `O_RDONLY` half (it is zero), plus `O_NOFOLLOW`, which refuses a link at the last
+/// component instead of following it, and `O_CLOEXEC`, which keeps the descriptor out
+/// of any child. `O_NONBLOCK` is the one flag P1 does not spell out and this needs
+/// anyway: opening a FIFO read-only without it blocks until a writer appears, and
+/// `fstat` refuses the FIFO a moment later regardless.
 fn read_transport_path(path: &Path, limits: &DecodeLimits) -> Result<Vec<u8>, DecodeError> {
     let file = OpenOptions::new()
         .read(true)
@@ -2816,7 +2860,8 @@ mod tests {
         // path the program could already read — and `U=1` is a placeholder run, which
         // this branch does not implement. Both stay refused, as they were before this
         // slice, and so does a transport nobody defined.
-        // A real read takes a place in the process-wide cap, so this case is serialised.
+        // A real read takes a place in the process-wide cap, so this case runs under the
+        // lock that keeps every such case apart.
         let _serial = file_transport_case();
         let scratch = ScratchDir::new("transport-and-placeholder");
         let png = png_bytes(1, 1, &[1, 2, 3, 4]);
@@ -3211,11 +3256,25 @@ mod tests {
 
     // --- the file-transport deadline and in-flight cap (P7) -----------------
 
-    /// Serialises every case in this module that can take a place in the P7 cap.
+    // The cap is process-wide now, so every case that takes a place shares it with every
+    // other case in this process, including the P1-P6 cases that read a real file; the
+    // cases below run one at a time under one lock for that reason.
+
+    /// Orders every case in this module that can take a place in the P7 cap.
+    ///
+    /// The cap is a process-wide static and the cases that read a real file share it, so
+    /// two of them running at once could refuse each other's transfer for a reason that
+    /// has nothing to do with the case. This lock exists only to keep them apart; it
+    /// guards no data of its own.
     static FILE_TRANSPORT_CASES: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-    /// Takes the case lock, once every place an earlier case left with a worker is back.
+    /// Takes the file-transport case lock, once every place an earlier case left with a
+    /// worker has come back.
+    ///
+    /// The waiting happens first because a place is returned by the worker that held it,
+    /// and that worker can outlive the case that started it.
     fn file_transport_case() -> std::sync::MutexGuard<'static, ()> {
+        // A case that panicked while holding the lock must not fail the ones after it.
         let guard = FILE_TRANSPORT_CASES
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -3223,20 +3282,35 @@ mod tests {
         guard
     }
 
-    /// Waits up to a second for `expected` places; a place comes back on the worker.
+    /// The places the process-wide file-transport cap has taken right now.
+    fn places_taken() -> usize {
+        TRANSPORT_READS.load(Ordering::SeqCst)
+    }
+
+    /// Asserts that `expected` places are taken, polling for up to a second for them.
+    ///
+    /// A place is returned by the worker that held it — when the worker answers, or while
+    /// it unwinds — so reading the count once would race that thread instead of testing
+    /// it. The wait is bounded, so a place nobody returns fails the case instead of
+    /// hanging it.
     fn expect_places(expected: usize) {
         let started = std::time::Instant::now();
-        let mut seen = TRANSPORT_READS.load(Ordering::SeqCst);
+        let mut seen = places_taken();
         while seen != expected && started.elapsed() < Duration::from_secs(1) {
             std::thread::sleep(Duration::from_millis(1));
-            seen = TRANSPORT_READS.load(Ordering::SeqCst);
+            seen = places_taken();
         }
-        assert_eq!(seen, expected, "the places settled elsewhere");
+        assert_eq!(
+            seen, expected,
+            "the file-transport places settled elsewhere"
+        );
     }
 
     #[test]
     fn a_fast_transport_reader_still_decodes_the_png() {
-        // P7 only moves where the work runs: the same bytes still decode.
+        // P7 only moves where the work runs: a reader that answers inside the deadline
+        // hands back the same bytes, and they still decode. The whole way through a real
+        // file is `a_file_transport_png_decodes_to_the_same_pixels_as_a_direct_one`.
         let _serial = file_transport_case();
         let png = png_bytes(1, 1, &[1, 2, 3, 4]);
         let bytes = read_transport_within(move || Ok(png), FILE_TRANSPORT_DEADLINE)
@@ -3247,7 +3321,9 @@ mod tests {
 
     #[test]
     fn a_transport_read_that_outlives_the_deadline_is_refused_at_once() {
-        // P7: the caller waits for the deadline and not for the read, which takes 400 ms.
+        // P7: a regular file on a hung mount blocks `open` and `read` whatever
+        // `O_NONBLOCK` says, so the caller waits for the deadline and not for the read.
+        // The elapsed time is the assertion that matters: the reader takes 400 ms.
         let _serial = file_transport_case();
         let started = std::time::Instant::now();
         let error = read_transport_within(
@@ -3267,13 +3343,104 @@ mod tests {
             elapsed < Duration::from_millis(200),
             "the caller gave up on the deadline, not on the 400 ms read: {elapsed:?}"
         );
+        // The place is not the caller's to release: the worker that is still sleeping
+        // gives it back when it ends, so the case finishes by waiting for that rather
+        // than reading the count.
+        expect_places(0);
+    }
+
+    #[test]
+    fn a_third_concurrent_file_transport_is_refused() {
+        // P7: two reads may be in flight at once across the whole process. The two places
+        // are taken at the guard the decoder itself goes through, so the case is
+        // deterministic and no test needs a real slow file; a reader that must not run
+        // proves the refusal happens before a worker starts.
+        let _serial = file_transport_case();
+        let first = FileTransportSlot::acquire().expect("the first read is admitted");
+        let second = FileTransportSlot::acquire().expect("the second is too");
+        assert_eq!(
+            places_taken(),
+            MAX_FILE_TRANSPORT_READS,
+            "both places are taken"
+        );
+        // A reader that would return at once: had a worker started, the seam would have
+        // its bytes instead of this refusal, so the reason proves nothing was spawned.
+        let error = read_transport_within(|| Ok(Vec::new()), FILE_TRANSPORT_DEADLINE)
+            .expect_err("the third read is refused");
+        assert_eq!(
+            error,
+            DecodeError::Refused("too many file transports are in flight")
+        );
+        drop((first, second));
+        assert_eq!(places_taken(), 0, "the guards gave the places back");
+
+        // A real decoder refuses with the same reason while the places are taken, and the
+        // same message decodes once they are free, so the refusal was the cap and not the
+        // path. The cap is filled at the slot now that no decoder holds a counter.
+        let scratch = ScratchDir::new("in-flight-cap");
+        let path = scratch.file("image.png", &png_bytes(1, 1, &[1, 2, 3, 4]));
+        let limits = DecodeLimits::default();
+        let mut decoder = ImageDecoder::new();
+        let filled = [
+            FileTransportSlot::acquire().expect("a place is free"),
+            FileTransportSlot::acquire().expect("the other is too"),
+        ];
+        assert_eq!(
+            decoder.decode(&kitty_file_transport(b"f=100,t=f", &path), &limits),
+            Err(DecodeError::Refused(
+                "too many file transports are in flight"
+            ))
+        );
+        drop(filled);
+        let image = expect_image(
+            decoder
+                .decode(&kitty_file_transport(b"f=100,t=f", &path), &limits)
+                .expect("the cap is free again")
+                .expect("a complete transfer, not a chunk"),
+        );
+        assert_eq!((image.width, image.height), (1, 1));
+        assert_eq!(image.pixel(0, 0), Some([1, 2, 3, 4]));
+    }
+
+    #[test]
+    fn a_deadline_refusal_is_accounted_like_any_other_refusal() {
+        // P5 and P7: the decoder keeps no drop counter of its own to bump, because the
+        // session counts every `DecodeError` it returns (`SessionImages::dropped`,
+        // `crates/app/src/ui.rs`). A deadline refusal therefore leaves through the same
+        // `Refused` variant, with the reason P7 names, as every other refusal — and it
+        // does not release the place it held on the way out, because that place is the
+        // worker's (`a_hung_reader_keeps_its_place_after_the_deadline` states that).
+        let _serial = file_transport_case();
+        let error = read_transport_within(
+            || {
+                std::thread::sleep(Duration::from_millis(300));
+                Ok(b"too late".to_vec())
+            },
+            Duration::from_millis(10),
+        )
+        .expect_err("a reader past the deadline is refused");
+        assert!(
+            matches!(error, DecodeError::Refused(_)),
+            "the session's counter attributes this refusal: {error:?}"
+        );
+        assert_eq!(
+            error,
+            DecodeError::Refused("file transport read did not finish in time")
+        );
+        // The worker is still inside its sleep, so it still holds its place.
+        expect_places(1);
+        // And it is the worker's own end that returns it, which is why the count is polled.
         expect_places(0);
     }
 
     #[test]
     fn a_hung_reader_keeps_its_place_after_the_deadline() {
-        // P7: the stuck worker keeps its place, so the other place still admits a later
-        // transfer and a hung mount cannot leak a fresh thread per deadline.
+        // P7, the truth the cap now rests on: the worker that is stuck on a mount that
+        // never answers keeps its place after the caller stops waiting. That is what stops
+        // a program naming such paths from spawning a fresh stuck thread on every
+        // deadline. With two places, one stuck read still leaves room for exactly one more
+        // transfer; the second stuck read is what disables file transports until the mount
+        // answers, and that degradation is the point.
         let _serial = file_transport_case();
         let (gate, blocked) = std::sync::mpsc::channel::<()>();
         let error = read_transport_within(
@@ -3288,13 +3455,34 @@ mod tests {
             error,
             DecodeError::Refused("file transport read did not finish in time")
         );
-        let kept = TRANSPORT_READS.load(Ordering::SeqCst);
-        assert_eq!(kept, 1, "the hung worker kept its place");
+        // Right after the call returns, the stuck worker still holds its place.
+        assert_eq!(places_taken(), 1, "the hung worker kept its place");
+        // The other place is free, so a later transfer is still admitted.
         let bytes = read_transport_within(|| Ok(b"later".to_vec()), FILE_TRANSPORT_DEADLINE)
             .expect("the other place is free");
         assert_eq!(bytes, b"later");
-        // Only the stuck worker's own end gives the place back, on its thread.
+        // Releasing the stuck worker is what gives the place back, on that thread, so the
+        // count is polled rather than read once.
         drop(gate);
+        expect_places(0);
+    }
+
+    #[test]
+    fn a_worker_that_panics_is_refused_and_releases_its_place() {
+        // P7: the worker owns the place, so a panic unwinds through it and the place comes
+        // back on that thread — eventually, once the unwind has run, which is why the count
+        // is polled. The panic the worker prints is this test's own and it does not fail
+        // the test.
+        let _serial = file_transport_case();
+        let error = read_transport_within(
+            || -> Result<Vec<u8>, DecodeError> { panic!("worker panics on purpose") },
+            FILE_TRANSPORT_DEADLINE,
+        )
+        .expect_err("a worker that never answers is refused");
+        assert_eq!(
+            error,
+            DecodeError::Refused("file transport read worker ended without an answer")
+        );
         expect_places(0);
     }
 }

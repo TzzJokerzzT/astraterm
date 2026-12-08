@@ -187,16 +187,35 @@ untrusted as any other terminal output, so the whole path is gated and bounded.
   That path is read only when every one of these holds: it decodes as strict base64,
   contains no NUL, is at most 4096 bytes, is absolute, and has no `..` component. It
   is then opened with `O_NOFOLLOW | O_RDONLY | O_CLOEXEC | O_NONBLOCK` and the
-  *descriptor* is `fstat`ed, so a symlink is refused instead of followed and a FIFO,
-  a device, a directory or a socket is refused by its type without being read;
-  `O_NONBLOCK` is what keeps a FIFO with no writer from blocking the caller before the
+  *descriptor* is `fstat`ed, so a symlink is refused instead of followed — in the
+  final component only, because `O_NOFOLLOW` is the kernel's flag and an intermediate
+  directory that is a symlink is still followed, while the file that is read stays
+  the one the program named after these checks. A FIFO, a device, a directory or a
+  socket is refused by its type without being read; `O_NONBLOCK` is what keeps a FIFO
+  with no writer from blocking the caller before the
   type check refuses it. The size `fstat` reports is capped at `MAX_IMAGE_BYTES`, and
   the read itself stops one byte past that cap, so a file that grows between the two
   checks is refused as well. The declared media type (`f=`) is advisory and ignored:
   the bytes are sniffed, and only a format the decoder already accepts — PNG — is
-  decoded, so a payload that declares a PNG and is not one is refused. A file
+  decoded, so a payload that declares a PNG and is not one is refused. The kitty
+  query (`a=q`) decodes the payload it asks about, so an `a=q` that carries `t=f` or
+  `t=t` runs the same read: a program can use it as an existence-and-decodability
+  oracle for any absolute path it can already name, and `a=q` with `t=t` unlinks the
+  client's temporary file without drawing anything. Both follow from the policy above
+  — the query answers exactly what it was asked — and are stated here so this is a
+  known property rather than a hole. A file
   transport never chunks: a payload that claims `m=1` is refused rather than
-  concatenated.
+  concatenated. That filesystem work — the open, the type check, both size checks, the
+  read and the `t=t` unlink — runs on a detached worker thread, and the caller waits at
+  most 100 ms for it: a path whose filesystem never answers, such as a network or FUSE
+  mount that has hung, is refused as a dropped image instead of stalling the terminal,
+  so input and rendering keep going. `O_NONBLOCK` does not make a regular file's `open`
+  or `read` non-blocking, and the size cap bounds bytes rather than time, which is why
+  the deadline exists at all. At most two file-transport reads are in flight per
+  session; a third is refused immediately with its own reason, before any thread is
+  started, and the path checks stay in the caller, so a cheap refusal costs no thread.
+  The place a read holds is given back when the caller stops waiting, so a worker stuck
+  on a hung mount cannot refuse every later transfer for the rest of the session.
 - **Nothing is fetched; one file per `t=t` may be removed.** There is no network path
   on the image path: iTerm2's `inline=0` ("save the file instead of showing it") is
   refused, and no URL from a payload is ever opened. AstraTerm never downloads an

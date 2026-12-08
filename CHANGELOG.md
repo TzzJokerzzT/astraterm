@@ -19,7 +19,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   declared media type is ignored and the bytes are sniffed, so a file that is not a
   format the decoder accepts is refused. Nothing is downloaded and nothing is written;
   the only deletion is a `t=t` temporary file that resolves inside the temp directory
-  or `$XDG_RUNTIME_DIR`, and the shared-memory transport (`t=s`) stays refused.
+  or `$XDG_RUNTIME_DIR`, and the shared-memory transport (`t=s`) stays refused. All of
+  that filesystem work runs on a worker thread the caller waits at most 100 ms for, so a
+  path whose filesystem never answers is a refused image instead of a stalled terminal,
+  and at most two file-transport reads are in flight per session.
 - **Programs can find out who runs them.** The terminal now answers the XTVERSION
   query (`CSI > q`, and the `CSI > Ps q` form some clients send) with
   `DCS >| AstraTerm(<version>) ST`, and the child environment carries

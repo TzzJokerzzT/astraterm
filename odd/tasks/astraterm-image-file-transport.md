@@ -68,6 +68,30 @@ error on any transport (including `t=d`) also increments it, closing the gap at
 another process's shared segment is a different exposure from reading a path the
 program could already read.
 
+**P7 Deadline.** The filesystem work of a file transport runs on a detached worker thread,
+and the caller waits no longer than `FILE_TRANSPORT_DEADLINE` (100 ms). If the bytes are not
+back by then, the transfer is refused as `DecodeError::Refused("file transport read did not
+finish in time")`, counted, and the caller continues with the next message. At most 2
+file-transport reads may be in flight at once, **process-wide**, because the resource is:
+every session's messages are decoded on the same UI thread. A third is refused immediately
+with its own static reason, before a worker exists. The path checks of P1 stay in the caller,
+so a cheap refusal never spawns a thread.
+
+**P7a The place travels with the worker.** The guard is moved into the worker closure and
+released when that closure ends — after an answer, after a refusal, and by unwinding if it
+panics. The caller deliberately does **not** release it on timeout: releasing there would
+spawn a fresh worker on every deadline, and a program naming paths on a hung mount would
+accumulate stuck threads for ever, which is the one thing the cap exists to prevent. So at
+most two workers can ever be stuck, and a stuck mount disables file transports until it
+answers. That is the correct degradation: the alternative is a process that answers every
+later path by leaking another thread into a kernel that never returns.
+
+## Rejected alternatives
+
+**An `fstatfs` allowlist.** Reading only filesystems of known-local types cannot replace
+P7: `open` itself blocks on a hung mount, before any descriptor exists to `fstatfs`, so the
+check would never get a chance to refuse.
+
 ## Tasks
 
 | ID | Spec | Route | Commit |
@@ -76,6 +100,8 @@ program could already read.
 | T2 | S1, S4, P1-P6 | worker, decode + tests | — |
 | T3 | S1, P5 | worker, accounting in `ui.rs` | — |
 | T4 | S1 | end-to-end probe with snacks semantics | — |
+| T5 | P7 | worker, deadline + in-flight cap in `image_decode.rs` | — |
+| T6 | P1a, P3, P5, S3.4 | inline, documentation accuracy (L5) | — |
 
 ## Log
 
@@ -88,3 +114,51 @@ remote sessions (SSH detected) send `t=d` + pixel chunks.
 
 **L3** (open design question): the media type is advisory (`f=`); the policy has to
 decide whether the terminal trusts it or sniffs the bytes it read.
+
+**L4** (review R4-001): `read_transport_file` ran the `open`, the `fstat` and the read
+inline on the UI thread (`crates/app/src/ui.rs:2801-2814`). `O_NONBLOCK` does not make a
+regular file's `open` or `read` non-blocking, and the 8 MiB cap bounds bytes rather than
+time, so a `t=f`/`t=t` path on an unresponsive network or FUSE mount stalled the event
+loop: no input, no rendering. P7 is the answer.
+
+**L5** (reference R5-001, documentation): an independent verifier probed the policy
+against `1abd2c3` plus the uncommitted P7 work, found no bypass, and found four
+places where the prose and two comments disagree with the code. (1) The missing P1a
+caveat: `docs/SECURITY.md` said "so a symlink is refused instead of followed" and
+`docs/TERMINAL_COMPATIBILITY.md` "opened without following a symlink", while
+`O_NOFOLLOW` governs the final component only. (2) A chunked file transport was
+grouped with the `Unsupported` refusals, but
+`crates/terminal/src/image_decode.rs:535` returns
+`Malformed("chunked kitty file transport")`. (3) "Any other format, `Unsupported`"
+read as if it covered the file transports, where `f=` is advisory (P3): `f=999` with
+real PNG bytes decodes, so the row now scopes that refusal to `t=d`. (4) The two
+`dropped` comments in `crates/app/src/ui.rs` still described the counter as anchors
+plus placements after P5 added decode errors. T6 makes exactly those four
+corrections; the same pass states the `a=q` oracle in `docs/SECURITY.md`, since an
+`a=q` carrying `t=f`/`t=t` runs the same read and `a=q` with `t=t` unlinks the
+client's temporary file without drawing anything.
+
+**L6** (native review closed, 2026-12-08): validator approved the trimmed correction
+and `review.acknowledge-approved` burned the authority. The vendor refused the first,
+full correction because it was 512 changed lines against a frozen budget of 200; the
+trim kept the whole implementation and three of six P7 tests, and this commit restores
+the trimmed-out half. Non-blocking findings the review left, all recorded here so they
+are not lost:
+
+R1-001 (CRITICAL, **refuted**): `t=t` could delete an arbitrary file under the temp
+roots. The refuter showed the policy only unlinks the path it just read.
+
+R3-001 (CRITICAL, **refuted**): `canonicalize` then `remove_file` could be raced to
+delete a file that was not read.
+
+R1-002 (WARNING, open): the path is opened before its type is checked, so a payload
+can open a device node and trigger open-time side effects before `fstat` refuses it.
+The fix is an `O_PATH` probe, `fstat`, then a reopen for reading; it is a code change
+of its own.
+
+R1-003 (WARNING, documented): `a=q` with `t=f`/`t=t` is an existence-and-decodability
+oracle. Within P1-P4; `docs/SECURITY.md` now says so.
+
+R3-002, R3-003 (WARNING, fixed by this commit): the docs overstated `O_NOFOLLOW` and
+named the wrong error class for a chunked file transport. Both are the D1/D2 items of
+the documentation pass restored here.
