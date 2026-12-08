@@ -22,7 +22,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   or `$XDG_RUNTIME_DIR`, and the shared-memory transport (`t=s`) stays refused. All of
   that filesystem work runs on a worker thread the caller waits at most 100 ms for, so a
   path whose filesystem never answers is a refused image instead of a stalled terminal,
-  and at most two file-transport reads are in flight per session.
+  and at most two file-transport reads are in flight across the whole process.
 - **Programs can find out who runs them.** The terminal now answers the XTVERSION
   query (`CSI > q`, and the `CSI > Ps q` form some clients send) with
   `DCS >| AstraTerm(<version>) ST`, and the child environment carries

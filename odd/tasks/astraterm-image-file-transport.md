@@ -162,3 +162,11 @@ oracle. Within P1-P4; `docs/SECURITY.md` now says so.
 R3-002, R3-003 (WARNING, fixed by this commit): the docs overstated `O_NOFOLLOW` and
 named the wrong error class for a chunked file transport. Both are the D1/D2 items of
 the documentation pass restored here.
+
+**L7** (T8, four review advisories closed): `docs/SECURITY.md` and `CHANGELOG.md` now
+say the cap is process-wide and that the place travels with the worker (a timeout does
+not give it back), the kitty row names `a_hung_reader_keeps_its_place_after_the_deadline`
+instead of a test that no longer exists, and the accounting test gates its reader on an
+`mpsc` channel instead of sleeping 300 ms, so it is deterministic (20 consecutive runs,
+42 green each time). R1-002 stays open: the path is still opened before its type is
+checked, so a device node can be opened once before `fstat` refuses it.

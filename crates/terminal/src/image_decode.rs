@@ -3411,9 +3411,13 @@ mod tests {
         // does not release the place it held on the way out, because that place is the
         // worker's (`a_hung_reader_keeps_its_place_after_the_deadline` states that).
         let _serial = file_transport_case();
+        // The reader is held on a gate instead of a sleep: the place has to be provably
+        // still held when the count is asserted, and a sleep only makes that likely — a
+        // test thread descheduled past it would see the worker end first.
+        let (gate, blocked) = std::sync::mpsc::channel::<()>();
         let error = read_transport_within(
-            || {
-                std::thread::sleep(Duration::from_millis(300));
+            move || {
+                let _ = blocked.recv();
                 Ok(b"too late".to_vec())
             },
             Duration::from_millis(10),
@@ -3427,9 +3431,11 @@ mod tests {
             error,
             DecodeError::Refused("file transport read did not finish in time")
         );
-        // The worker is still inside its sleep, so it still holds its place.
-        expect_places(1);
-        // And it is the worker's own end that returns it, which is why the count is polled.
+        // The worker is still inside the gate, so it still holds its place.
+        assert_eq!(places_taken(), 1, "the gated worker holds its place");
+        // Dropping the gate lets that worker end and return the place on its own thread,
+        // which is why the count is polled rather than read once. Nothing is left behind.
+        drop(gate);
         expect_places(0);
     }
 
