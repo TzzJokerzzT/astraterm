@@ -192,6 +192,17 @@ fn build_spec(
         "ASTRATERM_VERSION".to_owned(),
         env!("CARGO_PKG_VERSION").to_owned(),
     );
+    // Clients that cannot parse an XTVERSION reply still ask this pair who runs
+    // them; it is the same naming WezTerm, Ghostty and kitty use, and the same name
+    // the version reply carries.
+    env.insert(
+        "TERM_PROGRAM".to_owned(),
+        astraterm_terminal::PROGRAM_NAME.to_owned(),
+    );
+    env.insert(
+        "TERM_PROGRAM_VERSION".to_owned(),
+        env!("CARGO_PKG_VERSION").to_owned(),
+    );
     insert_askpass_env(
         &mut env,
         config,
@@ -438,6 +449,22 @@ mod tests {
         let (program, args) = resolve_shell(&config, Some(&profile));
         assert_eq!(program, "/bin/zsh");
         assert_eq!(args, vec!["-l".to_owned()]);
+    }
+
+    #[test]
+    fn session_spec_identifies_astraterm_to_the_child() {
+        // Clients ask who runs them before trusting a capability: `TERM_PROGRAM` and
+        // its version are what they read when they cannot parse an XTVERSION reply.
+        let config = Config::default();
+        let spec = session_spec(&config, None, None, None, 80, 24, (8, 16));
+        assert_eq!(
+            spec.pty.env.get("TERM_PROGRAM").map(String::as_str),
+            Some("AstraTerm")
+        );
+        assert_eq!(
+            spec.pty.env.get("TERM_PROGRAM_VERSION").map(String::as_str),
+            Some(env!("CARGO_PKG_VERSION"))
+        );
     }
 
     #[test]

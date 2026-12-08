@@ -28,7 +28,16 @@
 //! protocols all wrap their payload in the standard alphabet, so the decoder is
 //! a few dozen lines and keeps the dependency graph flat.
 
+use std::ffi::OsStr;
 use std::fmt;
+use std::fs::OpenOptions;
+use std::io::Read;
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc;
+use std::time::Duration;
 
 use crate::image::{ImageMessage, ImageProtocol, MAX_IMAGE_BYTES};
 
@@ -221,6 +230,18 @@ pub enum DecodeError {
         max_dimension: u32,
         max_pixels: usize,
     },
+    /// A `t=f`/`t=t` payload named something the file-transport policy refuses
+    /// (P1): a path that is not absolute, carries a `..` component or a NUL, is
+    /// longer than 4096 bytes, or does not open as a regular file (a symlink, a
+    /// FIFO, a device, a directory, a socket), or whose filesystem work did not
+    /// finish within [`FILE_TRANSPORT_DEADLINE`] or was refused by the in-flight cap
+    /// (P7).
+    ///
+    /// The variant exists so the accounting one layer up can attribute the refusal
+    /// without parsing the reason: the file transports are the only place where the
+    /// bytes name something on the filesystem, and that is the refusal a reader of
+    /// the drop counter is looking for.
+    Refused(&'static str),
     /// The base64 wrapper is not valid standard base64.
     Base64,
     /// The payload decodes to nothing.
@@ -241,6 +262,7 @@ impl fmt::Display for DecodeError {
                 f,
                 "image {width}x{height} exceeds limits (max dimension {max_dimension}, max pixels {max_pixels})"
             ),
+            Self::Refused(reason) => write!(f, "refused image transport: {reason}"),
             Self::Base64 => f.write_str("invalid base64 payload"),
             Self::Empty => f.write_str("empty image payload"),
         }
@@ -280,6 +302,9 @@ struct KittyHeader {
     action: KittyAction,
     /// `f=`: 100 is PNG, 24 raw RGB, 32 raw RGBA.
     format: u32,
+    /// `t=`: how the payload travels — the pixels themselves, or the base64 of a
+    /// path policy P reads (S1, P1-P4).
+    transport: KittyTransport,
     /// `s=`: pixels per row, required by the raw formats.
     width: Option<u32>,
     /// `v=`: rows, required by the raw formats.
@@ -322,6 +347,23 @@ enum KittyAction {
     Query,
     /// `a=d`: remove one image or all of them and draw nothing (S5.2).
     Delete,
+}
+
+/// Which transport a kitty APC asks its payload to travel by (S1).
+///
+/// Only a file transport makes the terminal touch the filesystem, so it is the only
+/// one policy P governs: there the payload is not pixels but the base64 of a path
+/// the *program* chose, which is why every rule of P1-P4 is a refusal path.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum KittyTransport {
+    /// `t=d`, or no `t=` at all: the payload is the image itself.
+    #[default]
+    Direct,
+    /// `t=f`: the payload is the base64 of a path to read once (P1-P3).
+    File,
+    /// `t=t`: like [`KittyTransport::File`], and the path is unlinked afterwards
+    /// when it resolves inside a directory the terminal owns (P4).
+    TempFile,
 }
 
 /// One kitty transfer being reassembled from `m=1` chunks.
@@ -479,6 +521,12 @@ impl ImageDecoder {
         }
 
         if header.more == Some(true) {
+            // A file transport's payload is a path, and a path arrives whole: there is
+            // no second half to concatenate, so a chunked file transport is refused
+            // instead of being spliced into a pixel transfer (P1).
+            if header.transport != KittyTransport::Direct {
+                return Err(DecodeError::Malformed("chunked kitty file transport"));
+            }
             // Only the first chunk of a transfer carries `i=`: every later chunk
             // carries `m` and optionally `q` and nothing else, and the protocol makes
             // the sender finish a transfer before any other graphics command. The id
@@ -505,12 +553,19 @@ impl ImageDecoder {
         // A terminator that names no image belongs to the transfer in flight: that is
         // how a sender spells it (`_Gq=2,m=0`). A message with **no** `m` at all is a
         // whole image of its own and is never spliced into a stray transfer.
-        let closing = match header.id {
-            Some(id) => self.position(id),
-            None if header.more == Some(false) => {
-                (!self.transfers.is_empty()).then(|| self.transfers.len() - 1)
+        // A file transport never continues a transfer in flight: a path is not pixels,
+        // so such a terminator is decoded on its own and never appended to a
+        // transfer's base64.
+        let closing = if header.transport == KittyTransport::Direct {
+            match header.id {
+                Some(id) => self.position(id),
+                None if header.more == Some(false) => {
+                    (!self.transfers.is_empty()).then(|| self.transfers.len() - 1)
+                }
+                None => None,
             }
-            None => None,
+        } else {
+            None
         };
         if let Some(index) = closing {
             let mut transfer = self.transfers.remove(index);
@@ -618,6 +673,7 @@ fn finish_transfer(
     let header = KittyHeader {
         action: KittyAction::Transfer,
         format: transfer.format,
+        transport: KittyTransport::Direct,
         width: transfer.width,
         height: transfer.height,
         id: Some(transfer.id),
@@ -852,6 +908,12 @@ fn decode_kitty_data(
         return Err(DecodeError::Empty);
     }
 
+    // A file transport's payload is the base64 of a path, not pixels, so it goes
+    // through the policy before any format dispatch of this function (P1-P3).
+    if header.transport != KittyTransport::Direct {
+        return decode_file_transport(header.transport, data, limits);
+    }
+
     match header.format {
         100 => {
             let png = decode_base64(data)?;
@@ -870,6 +932,272 @@ fn decode_kitty_data(
     }
 }
 
+// --- kitty file transports ----------------------------------------------------
+
+/// Largest path a `t=f`/`t=t` payload may name, in bytes (P1).
+///
+/// A path the program named is untrusted input, so it is bounded before it reaches
+/// the filesystem; 4096 is `PATH_MAX` on Linux, and the kernel refuses a longer one
+/// anyway.
+const MAX_TRANSPORT_PATH_BYTES: usize = 4096;
+
+/// How long the caller waits for one file transport's filesystem work (P7).
+///
+/// P1 already checked the path, so this wait covers only the calls a hung mount can
+/// block: `open`, `fstat`, `read` and the `t=t` unlink.
+const FILE_TRANSPORT_DEADLINE: Duration = Duration::from_millis(100);
+
+/// File-transport reads allowed in flight at once, process-wide (P7).
+const MAX_FILE_TRANSPORT_READS: usize = 2;
+
+/// The places a live file-transport worker holds, at most [`MAX_FILE_TRANSPORT_READS`].
+///
+/// The budget is process-wide because the resource is: every session's messages are
+/// decoded on the same UI thread, so the threads a stuck mount leaves behind belong to
+/// one process, not to one session. A per-decoder budget would let two sessions park
+/// four stuck workers while still describing neither.
+static TRANSPORT_READS: AtomicUsize = AtomicUsize::new(0);
+
+/// The eight-byte PNG signature.
+///
+/// Sniffing it is all P3 needs: PNG is the only format this decoder accepts that
+/// carries a signature in its bytes. The raw RGB/RGBA formats are recognised by
+/// `s=`/`v=` alone and have nothing to sniff, so a file transport — where `f=` is
+/// advisory — is either a PNG or refused.
+const PNG_SIGNATURE: &[u8] = b"\x89PNG\r\n\x1a\n";
+
+/// Decodes a `t=f`/`t=t` payload: the base64 of a path, read under policy P.
+///
+/// Every rule of the policy is a refusal path, so each failure is an error and
+/// nothing is drawn: P1 decides the path, P2 the size, P3 the format, and P4 is the
+/// only filesystem mutation in this module — the unlink of the client's own
+/// temporary file, best effort, inside the roots the policy names. P7 is where that
+/// work runs: on a worker, with a deadline the caller does not wait past.
+fn decode_file_transport(
+    transport: KittyTransport,
+    data: &[u8],
+    limits: &DecodeLimits,
+) -> Result<DecodedImage, DecodeError> {
+    let path = transport_path(&decode_base64(data)?)?;
+    let bytes = read_transport_file(transport, &path, limits)?;
+    if !bytes.starts_with(PNG_SIGNATURE) {
+        return Err(DecodeError::Unsupported);
+    }
+    decode_png(&bytes, limits)
+}
+
+/// Applies P1 to the path a file transport named, before anything is opened.
+///
+/// Every rule is checked here rather than left to the filesystem: a relative path
+/// would be resolved against the terminal's own working directory, which is not the
+/// program's, and a `..` would make the policy reason about a different path than
+/// the one the program wrote.
+fn transport_path(bytes: &[u8]) -> Result<PathBuf, DecodeError> {
+    if bytes.contains(&0) {
+        return Err(DecodeError::Refused(
+            "file transport path contains a NUL byte",
+        ));
+    }
+    if bytes.len() > MAX_TRANSPORT_PATH_BYTES {
+        return Err(DecodeError::Refused(
+            "file transport path is longer than 4096 bytes",
+        ));
+    }
+    let path = Path::new(OsStr::from_bytes(bytes));
+    if !path.is_absolute() {
+        return Err(DecodeError::Refused("file transport path is not absolute"));
+    }
+    if path
+        .components()
+        .any(|component| component == Component::ParentDir)
+    {
+        return Err(DecodeError::Refused(
+            "file transport path has a `..` component",
+        ));
+    }
+    Ok(path.to_path_buf())
+}
+
+/// Runs one file transport's blocking work, waiting no longer than
+/// [`FILE_TRANSPORT_DEADLINE`] for it (P7).
+///
+/// `O_NONBLOCK` does not make a regular file's `open` or `read` non-blocking, and the
+/// size cap bounds bytes rather than time, so a path on an unresponsive network or
+/// FUSE mount would hold the thread that owns the terminal for as long as the mount
+/// stays stuck: no input, no rendering. The work runs on a detached worker instead, and
+/// the caller gives up on it at the deadline.
+fn read_transport_file(
+    transport: KittyTransport,
+    path: &Path,
+    limits: &DecodeLimits,
+) -> Result<Vec<u8>, DecodeError> {
+    let path = path.to_path_buf();
+    let limits = *limits;
+    read_transport_within(
+        move || {
+            let bytes = read_transport_path(&path, &limits)?;
+            if transport == KittyTransport::TempFile {
+                // P4, still right after the successful read and before anything else
+                // can fail, but on the worker as well: an unlink on a hung mount
+                // blocks exactly like the `open` that precedes it.
+                unlink_temp_transport(&path, &temp_transport_roots());
+            }
+            Ok(bytes)
+        },
+        FILE_TRANSPORT_DEADLINE,
+    )
+}
+
+/// Runs `read` on a detached worker and waits for it at most `deadline` (P7).
+///
+/// The reader is a parameter so a test can hand in one that blocks and prove the
+/// deadline without a real hung mount. Nothing joins the worker, so nothing it does
+/// can hold the caller past the deadline.
+fn read_transport_within<F>(read: F, deadline: Duration) -> Result<Vec<u8>, DecodeError>
+where
+    F: FnOnce() -> Result<Vec<u8>, DecodeError> + Send + 'static,
+{
+    // The place is taken before any worker exists, so a refused third transfer spawns no
+    // thread at all.
+    let place = FileTransportSlot::acquire()?;
+    let (sender, receiver) = mpsc::channel();
+    // Dropping the handle instead of joining it is what makes the worker detached. A
+    // spawn that fails drops `sender` too, and the `Disconnected` arm below turns that
+    // into a refusal rather than a panic on the caller's thread.
+    let _ = std::thread::Builder::new().spawn(move || {
+        // The place travels with the work and comes back when this closure ends: after an
+        // answer, after a refusal, and while unwinding if `read` panics. The binding is
+        // not decoration — a `move` closure captures only what its body mentions, so this
+        // line is what hands the place to the worker instead of dropping it here.
+        let _place = place;
+        // A failed send means the caller already stopped waiting; the bytes are gone.
+        let _ = sender.send(read());
+    });
+    match receiver.recv_timeout(deadline) {
+        Ok(result) => result,
+        // P7: the transfer is refused, the session counts it, and the caller moves on to
+        // the next message. The place is deliberately **not** released here, because the
+        // worker still holds a thread on a mount that has not answered. Releasing it on
+        // timeout would spawn a fresh worker on every deadline, and a program naming
+        // paths on a hung mount would then accumulate stuck threads for ever — which is
+        // the one thing this cap exists to prevent. So at most `MAX_FILE_TRANSPORT_READS`
+        // workers can ever be stuck, a third transfer is refused immediately with
+        // `too many file transports are in flight`, and the UI thread keeps running
+        // either way. A stuck mount therefore disables file transports until it answers,
+        // and that is the correct degradation: the alternative is a process that answers
+        // every later path by leaking another thread into a kernel that never returns.
+        Err(mpsc::RecvTimeoutError::Timeout) => Err(DecodeError::Refused(
+            "file transport read did not finish in time",
+        )),
+        // The worker panicked, or no thread could be started. Nothing is coming, so the
+        // transfer is refused like any other; the place went with the worker's unwind, or
+        // with the closure a failed spawn dropped.
+        Err(mpsc::RecvTimeoutError::Disconnected) => Err(DecodeError::Refused(
+            "file transport read worker ended without an answer",
+        )),
+    }
+}
+
+/// One place in the process-wide file-transport cap, returned when dropped (P7).
+///
+/// A guard is held by the worker that owns the read, never by the caller that waits for
+/// it: the place describes a thread that exists, not a wait somebody is sitting in.
+struct FileTransportSlot;
+
+impl FileTransportSlot {
+    /// Takes a place, or refuses when every place is taken.
+    fn acquire() -> Result<Self, DecodeError> {
+        // Compare-and-set rather than load-then-add: two callers reading the same
+        // count would both see a free place and the cap would be exceeded.
+        TRANSPORT_READS
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |taken| {
+                (taken < MAX_FILE_TRANSPORT_READS).then_some(taken + 1)
+            })
+            .map(|_| Self)
+            .map_err(|_| DecodeError::Refused("too many file transports are in flight"))
+    }
+}
+
+impl Drop for FileTransportSlot {
+    fn drop(&mut self) {
+        TRANSPORT_READS.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// Opens the path P1 allows and reads at most `MAX_IMAGE_BYTES + 1` bytes of it (P2).
+///
+/// This is the blocking half of a file transport, and it runs on the worker (P7); the
+/// order of its checks is the policy's. The flag set is P1's: `.read(true)` is the
+/// `O_RDONLY` half (it is zero), plus `O_NOFOLLOW`, which refuses a link at the last
+/// component instead of following it, and `O_CLOEXEC`, which keeps the descriptor out
+/// of any child. `O_NONBLOCK` is the one flag P1 does not spell out and this needs
+/// anyway: opening a FIFO read-only without it blocks until a writer appears, and
+/// `fstat` refuses the FIFO a moment later regardless.
+fn read_transport_path(path: &Path, limits: &DecodeLimits) -> Result<Vec<u8>, DecodeError> {
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
+        .open(path)
+        .map_err(|_| DecodeError::Refused("file transport could not be opened"))?;
+    // P1: `fstat` on the descriptor, never a `stat` on the path, so the type check
+    // describes the file that was actually opened.
+    let metadata = file
+        .metadata()
+        .map_err(|_| DecodeError::Refused("file transport could not be inspected"))?;
+    if !metadata.is_file() {
+        return Err(DecodeError::Refused("file transport is not a regular file"));
+    }
+    // P2: the size `fstat` reported refuses the file before a single byte is read.
+    if metadata.len() > MAX_IMAGE_BYTES as u64 {
+        return Err(too_large(limits));
+    }
+    // P2 again, for a file that grew between `fstat` and the read: the read is
+    // bounded to one byte past the cap, so such a file is refused rather than read
+    // whole. Nothing is ever written here.
+    let mut bytes = Vec::new();
+    let read = (&file)
+        .take(MAX_IMAGE_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| DecodeError::Refused("file transport could not be read"))?;
+    if read > MAX_IMAGE_BYTES {
+        return Err(too_large(limits));
+    }
+    Ok(bytes)
+}
+
+/// The directories P4 lets a `t=t` unlink reach into.
+///
+/// Two roots and no more: the system temp dir the client is expected to use, and
+/// the per-user runtime dir when the session has one. Outside both, a payload
+/// cannot make the terminal delete anything.
+fn temp_transport_roots() -> Vec<PathBuf> {
+    let mut roots = vec![std::env::temp_dir()];
+    if let Some(runtime) = std::env::var_os("XDG_RUNTIME_DIR") {
+        roots.push(PathBuf::from(runtime));
+    }
+    roots
+}
+
+/// Unlinks a `t=t` path the terminal just read, only when it resolves inside one of
+/// `roots` (P4).
+///
+/// The roots are a parameter rather than read from the environment here so the rule
+/// is testable without rewriting `TMPDIR` or `XDG_RUNTIME_DIR` for a whole test
+/// process. Both sides are canonicalised first, so a symlinked temp dir (or a `..`
+/// hidden behind one) cannot make a path look like it is inside a root when it is
+/// not. Best effort by design: P4 ignores the result, and the file simply stays.
+fn unlink_temp_transport(path: &Path, roots: &[PathBuf]) {
+    let Ok(resolved) = std::fs::canonicalize(path) else {
+        return;
+    };
+    let inside = roots
+        .iter()
+        .any(|root| std::fs::canonicalize(root).is_ok_and(|root| resolved.starts_with(&root)));
+    if inside {
+        let _ = std::fs::remove_file(&resolved);
+    }
+}
+
 /// Parses the `key=value` fields of a kitty APC header.
 ///
 /// `m=` is kept rather than judged here, because whether `m=0` is legal depends on
@@ -878,6 +1206,7 @@ fn parse_kitty_header(header: &[u8]) -> Result<KittyHeader, DecodeError> {
     let mut parsed = KittyHeader {
         action: KittyAction::Transfer,
         format: 32,
+        transport: KittyTransport::Direct,
         width: None,
         height: None,
         id: None,
@@ -935,10 +1264,15 @@ fn parse_kitty_header(header: &[u8]) -> Result<KittyHeader, DecodeError> {
                 }
                 _ => return Err(DecodeError::Unsupported),
             },
-            // Only the direct transport is read. `t=f` (a file), `t=t` (a temporary
-            // file) and `t=s` (shared memory) would make the image path open
-            // something, which it never does (S5.4, `docs/SECURITY.md`).
+            // `t=` is the transport. `t=d` sends the pixels themselves; `t=f` names a
+            // file and `t=t` a temporary one the client expects the terminal to
+            // remove, and both are read only under policy P (S1, P1-P4). `t=s` reads
+            // another process's shared segment — a different exposure from a path the
+            // program could already read — so it stays refused, as does a transport
+            // nobody defined (P6).
             b"t" if value == b"d" => {}
+            b"t" if value == b"f" => parsed.transport = KittyTransport::File,
+            b"t" if value == b"t" => parsed.transport = KittyTransport::TempFile,
             b"t" => return Err(DecodeError::Unsupported),
             // A Unicode placeholder is a run of grid cells, not an anchored image
             // (S6.2), so it is refused rather than drawn at the cursor.
@@ -2520,12 +2854,29 @@ mod tests {
     }
 
     #[test]
-    fn kitty_transport_and_unicode_placeholder_are_refused() {
-        // S2.1 and S6.2: only the direct transport is read, and a Unicode
-        // placeholder is not an anchored image. Both were silently swallowed and
-        // the payload decoded as if it were a direct transfer.
+    fn a_file_transport_decodes_while_shared_memory_and_placeholders_stay_refused() {
+        // S1, S6.2 and P6: `t=f` names a path the policy reads, so it decodes now.
+        // `t=s` reads another process's shared segment — a different exposure from a
+        // path the program could already read — and `U=1` is a placeholder run, which
+        // this branch does not implement. Both stay refused, as they were before this
+        // slice, and so does a transport nobody defined.
+        // A real read takes a place in the process-wide cap, so this case runs under the
+        // lock that keeps every such case apart.
+        let _serial = file_transport_case();
+        let scratch = ScratchDir::new("transport-and-placeholder");
         let png = png_bytes(1, 1, &[1, 2, 3, 4]);
-        for header in [&b"f=100,t=f"[..], &b"f=100,t=s"[..], &b"f=100,U=1"[..]] {
+        let path = scratch.file("image.png", &png);
+        let image = decoded_image(
+            &kitty_file_transport(b"f=100,t=f", &path),
+            &DecodeLimits::default(),
+        );
+        assert_eq!(
+            image.pixel(0, 0),
+            Some([1, 2, 3, 4]),
+            "t=f reads a file now"
+        );
+
+        for header in [&b"f=100,t=s"[..], &b"f=100,U=1"[..], &b"f=100,t=x"[..]] {
             assert_eq!(
                 decode(
                     &kitty_png_with_header(header, &png),
@@ -2535,5 +2886,603 @@ mod tests {
                 "{header:?}"
             );
         }
+    }
+
+    // --- kitty file transports (S1, P1-P4) ----------------------------------
+
+    /// A scratch directory under the system temp dir, removed when the test ends.
+    ///
+    /// P4 only unlinks a `t=t` path that resolves inside `std::env::temp_dir()` or
+    /// `$XDG_RUNTIME_DIR`, so the fixtures have to live in the temp dir; nothing is
+    /// ever written inside the worktree.
+    struct ScratchDir {
+        path: std::path::PathBuf,
+    }
+
+    impl ScratchDir {
+        fn new(label: &str) -> Self {
+            static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let unique = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "astraterm-transport-{}-{unique}-{label}",
+                std::process::id()
+            ));
+            std::fs::create_dir_all(&path).expect("scratch directory in the temp dir");
+            Self { path }
+        }
+
+        fn path(&self) -> &std::path::Path {
+            &self.path
+        }
+
+        /// Writes `bytes` inside the directory and returns the path it landed on.
+        fn file(&self, name: &str, bytes: &[u8]) -> std::path::PathBuf {
+            let path = self.path.join(name);
+            std::fs::write(&path, bytes).expect("scratch file");
+            path
+        }
+    }
+
+    impl Drop for ScratchDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
+    }
+
+    /// One kitty APC whose payload is the base64 of `path`, which is the form
+    /// `snacks.nvim` uses for a local image: `t=f` plus the media type it guessed.
+    fn kitty_path_transport(header: &[u8], path: &[u8]) -> ImageMessage {
+        let mut payload = header.to_vec();
+        payload.push(b';');
+        payload.extend_from_slice(&b64_encode(path));
+        message(ImageProtocol::Kitty, payload)
+    }
+
+    fn kitty_file_transport(header: &[u8], path: &std::path::Path) -> ImageMessage {
+        use std::os::unix::ffi::OsStrExt;
+
+        kitty_path_transport(header, path.as_os_str().as_bytes())
+    }
+
+    /// Decodes one sequence that must be refused and returns the error it produced.
+    ///
+    /// A refusal is the whole observable effect at this layer: the decoder returns an
+    /// error and nothing to draw, so no placement is created and no cell changes. P5
+    /// is accounted one layer up, in `SessionImages::dropped`
+    /// (`crates/app/src/ui.rs`), which counts every `DecodeError`; the decoder has no
+    /// counter of its own to bump, so each refusal is a distinct variant (`Refused`,
+    /// `TooLarge`, `Unsupported`, `Base64`) for that counter to attribute. Asserting
+    /// the counter itself belongs with the caller that owns it.
+    fn refusal(sequence: &ImageMessage) -> DecodeError {
+        match decode(sequence, &DecodeLimits::default()) {
+            Err(error) => error,
+            Ok(decoded) => panic!("expected a refusal, got {decoded:?}"),
+        }
+    }
+
+    #[test]
+    fn a_file_transport_png_decodes_to_the_same_pixels_as_a_direct_one() {
+        // S1: the transport snacks.nvim uses for a local image. The payload is the
+        // base64 of the path, so the pixels can only come from the file.
+        let _serial = file_transport_case();
+        let scratch = ScratchDir::new("same-pixels");
+        let rgba = [9, 8, 7, 255, 6, 5, 4, 3, 2, 1, 0, 255, 100, 110, 120, 130];
+        let png = png_bytes(2, 2, &rgba);
+        let path = scratch.file("image.png", &png);
+        let limits = DecodeLimits::default();
+
+        let direct = decoded_image(&kitty_png(&png), &limits);
+        let from_file = decoded_image(&kitty_file_transport(b"f=100,t=f", &path), &limits);
+        assert_eq!((from_file.width, from_file.height), (2, 2));
+        assert_eq!(
+            from_file.rgba, direct.rgba,
+            "the same bytes give the same pixels"
+        );
+        assert_eq!(from_file.pixel(1, 1), Some([100, 110, 120, 130]));
+        assert!(path.exists(), "t=f is read, never removed");
+    }
+
+    #[test]
+    fn a_relative_file_transport_path_is_refused() {
+        // P1: a program names the path, so only an absolute one is read — the
+        // terminal never resolves it against whatever its own working directory
+        // happens to be.
+        let error = refusal(&kitty_path_transport(b"f=100,t=f", b"local/image.png"));
+        assert!(matches!(error, DecodeError::Refused(_)), "got {error:?}");
+    }
+
+    #[test]
+    fn a_file_transport_path_with_a_parent_component_is_refused() {
+        // P1: `..` is refused even when the path resolves to a file the policy would
+        // otherwise allow, because the rule reasons about the path the program wrote,
+        // not about where it lands.
+        let scratch = ScratchDir::new("parent-component");
+        let png = png_bytes(1, 1, &[1, 2, 3, 4]);
+        let path = scratch.file("image.png", &png);
+        let with_parent = scratch
+            .path()
+            .join("..")
+            .join(scratch.path().file_name().expect("a scratch name"))
+            .join("image.png");
+        assert_eq!(
+            std::fs::canonicalize(&with_parent).expect("the fixture resolves"),
+            std::fs::canonicalize(&path).expect("the direct path resolves"),
+            "the fixture has to name the same file, or it proves nothing"
+        );
+        let error = refusal(&kitty_file_transport(b"f=100,t=f", &with_parent));
+        assert!(matches!(error, DecodeError::Refused(_)), "got {error:?}");
+    }
+
+    #[test]
+    fn a_file_transport_path_with_a_nul_byte_is_refused() {
+        // P1: a NUL inside the path would truncate it at the `open`, so the policy
+        // refuses it before anything reaches the filesystem.
+        let error = refusal(&kitty_path_transport(b"f=100,t=f", b"/tmp/has\0nul.png"));
+        assert!(matches!(error, DecodeError::Refused(_)), "got {error:?}");
+    }
+
+    #[test]
+    fn a_file_transport_path_over_4096_bytes_is_refused() {
+        // P1 caps the path at 4096 bytes. The admitting side of that boundary is not
+        // exercised: Linux counts the terminating NUL inside `PATH_MAX`, so a path of
+        // exactly 4096 bytes cannot be opened anyway. A normal-length path is already
+        // covered by the decoding tests above.
+        let mut path = vec![b'/'];
+        path.resize(4097, b'a');
+        let error = refusal(&kitty_path_transport(b"f=100,t=f", &path));
+        assert!(matches!(error, DecodeError::Refused(_)), "got {error:?}");
+    }
+
+    #[test]
+    fn a_file_transport_symlink_is_refused() {
+        // P1: `O_NOFOLLOW` refuses the last component when it is a link, so a payload
+        // cannot reach a target the policy would not have allowed by name.
+        let _serial = file_transport_case();
+        let scratch = ScratchDir::new("symlink");
+        let png = png_bytes(1, 1, &[1, 2, 3, 4]);
+        let target = scratch.file("image.png", &png);
+        let direct = decoded_image(
+            &kitty_file_transport(b"f=100,t=f", &target),
+            &DecodeLimits::default(),
+        );
+        assert_eq!(
+            direct.pixel(0, 0),
+            Some([1, 2, 3, 4]),
+            "the target is readable"
+        );
+
+        let link = scratch.path().join("link.png");
+        std::os::unix::fs::symlink(&target, &link).expect("symlink");
+        let error = refusal(&kitty_file_transport(b"f=100,t=f", &link));
+        assert!(matches!(error, DecodeError::Refused(_)), "got {error:?}");
+    }
+
+    #[test]
+    fn a_file_transport_fifo_is_refused_without_blocking() {
+        // P1: the descriptor opens with `O_NONBLOCK`, so a FIFO with no writer returns
+        // instead of stalling the caller, and `fstat` then refuses it because it is
+        // not `S_IFREG`. A blocking open would hang this test forever, which is the
+        // failure the flag exists to prevent.
+        use std::os::unix::ffi::OsStrExt;
+
+        let _serial = file_transport_case();
+        let scratch = ScratchDir::new("fifo");
+        let fifo = scratch.path().join("pipe");
+        let c_path =
+            std::ffi::CString::new(fifo.as_os_str().as_bytes()).expect("no NUL in the path");
+        // SAFETY: `mkfifo` only reads the NUL-terminated path and the mode.
+        let created = unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) };
+        assert_eq!(created, 0, "mkfifo: {}", std::io::Error::last_os_error());
+
+        let error = refusal(&kitty_file_transport(b"f=100,t=f", &fifo));
+        assert!(matches!(error, DecodeError::Refused(_)), "got {error:?}");
+    }
+
+    #[test]
+    fn a_file_transport_directory_is_refused() {
+        // P1: a directory opens read-only on Linux, so the descriptor type is what
+        // refuses it, and no directory listing is ever produced.
+        let _serial = file_transport_case();
+        let scratch = ScratchDir::new("directory");
+        let directory = scratch.path().join("folder");
+        std::fs::create_dir(&directory).expect("scratch directory");
+        let error = refusal(&kitty_file_transport(b"f=100,t=f", &directory));
+        assert!(matches!(error, DecodeError::Refused(_)), "got {error:?}");
+    }
+
+    #[test]
+    fn a_file_transport_character_device_is_refused() {
+        // P1 accepts `S_IFREG` and nothing else, so `/dev/null` — openable, readable
+        // and never an image — is refused as a device rather than read.
+        let _serial = file_transport_case();
+        let error = refusal(&kitty_file_transport(
+            b"f=100,t=f",
+            std::path::Path::new("/dev/null"),
+        ));
+        assert!(matches!(error, DecodeError::Refused(_)), "got {error:?}");
+    }
+
+    #[test]
+    fn a_file_transport_over_the_size_cap_is_refused_before_it_is_read() {
+        // P2: `st_size` refuses the file before the read. The fixture is a sparse
+        // file one byte past the cap whose access time is set to the past: under the
+        // default `relatime` mount option a read updates an access time older than
+        // the modification time, so the unchanged time proves the bytes were never
+        // read. (On a `noatime` mount that half is vacuous; the `TooLarge` assertion
+        // still carries the rule, and the file still existing proves P2 wrote
+        // nothing.)
+        let _serial = file_transport_case();
+        let scratch = ScratchDir::new("size-cap");
+        let path = scratch.path().join("over-the-cap.png");
+        let file = std::fs::File::create(&path).expect("scratch file");
+        file.set_len(u64::try_from(MAX_IMAGE_BYTES).expect("fits in u64") + 1)
+            .expect("a sparse file one byte past the cap");
+        let ancient = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000);
+        file.set_times(std::fs::FileTimes::new().set_accessed(ancient))
+            .expect("set the access time");
+        drop(file);
+
+        let error = refusal(&kitty_file_transport(b"f=100,t=f", &path));
+        assert!(
+            matches!(error, DecodeError::TooLarge { .. }),
+            "got {error:?}"
+        );
+        assert!(path.exists(), "P2 writes nothing and removes nothing");
+        let after_refusal = std::fs::metadata(&path)
+            .expect("the file is still there")
+            .accessed()
+            .expect("an access time");
+
+        // Positive control: one byte through a fresh descriptor tells whether this
+        // mount records accesses at all, and so whether the check below is armed. On
+        // `relatime` (the Linux default) that read moves an access time older than the
+        // modification time, which is exactly the change the refusal would have caused
+        // had it read the file; on `noatime` nothing moves and the `TooLarge` assertion
+        // above is what carries P2 on its own.
+        let control = std::fs::File::open(&path).expect("reopen the fixture");
+        (&control)
+            .take(1)
+            .read_to_end(&mut Vec::new())
+            .expect("read one byte as the control");
+        let armed = std::fs::metadata(&path)
+            .expect("the file is still there")
+            .accessed()
+            .expect("an access time")
+            != ancient;
+
+        assert_eq!(
+            after_refusal, ancient,
+            "P2 refuses from `st_size`, so nothing was read (access-time probe armed: {armed})"
+        );
+    }
+
+    #[test]
+    fn a_file_transport_ignores_the_declared_media_type() {
+        // P3: `f=` is advisory. A declared PNG whose bytes are not one is refused…
+        let _serial = file_transport_case();
+        let scratch = ScratchDir::new("sniff");
+        let not_png = scratch.file("notes.png", b"this is not a png at all");
+        let error = refusal(&kitty_file_transport(b"f=100,t=f", &not_png));
+        assert!(matches!(error, DecodeError::Unsupported), "got {error:?}");
+
+        // …and a declared raw format whose bytes sniff as PNG is accepted, because the
+        // sniffed format is what the decoder dispatches on, not the header.
+        let png = png_bytes(1, 1, &[1, 2, 3, 4]);
+        let path = scratch.file("actually.png", &png);
+        let image = decoded_image(
+            &kitty_file_transport(b"f=24,s=1,v=1,t=f", &path),
+            &DecodeLimits::default(),
+        );
+        assert_eq!((image.width, image.height), (1, 1));
+        assert_eq!(image.pixel(0, 0), Some([1, 2, 3, 4]));
+    }
+
+    #[test]
+    fn a_chunked_file_transport_is_refused() {
+        // A file transport carries a path, and a path arrives whole. `m=1` would
+        // otherwise start concatenating a path into the base64 of a pixel transfer.
+        let scratch = ScratchDir::new("chunked");
+        let path = scratch.file("image.png", &png_bytes(1, 1, &[1, 2, 3, 4]));
+        let mut decoder = ImageDecoder::new();
+        let error = decoder
+            .decode(
+                &kitty_file_transport(b"f=100,t=f,i=1,m=1", &path),
+                &DecodeLimits::default(),
+            )
+            .expect_err("a chunked file transport is refused");
+        assert_eq!(
+            error,
+            DecodeError::Malformed("chunked kitty file transport")
+        );
+        assert_eq!(
+            decoder.pending_transfers(),
+            0,
+            "nothing is held for a later chunk"
+        );
+        assert!(
+            path.exists(),
+            "the payload was refused before the path was read"
+        );
+    }
+
+    #[test]
+    fn a_temp_file_transport_unlinks_the_path_it_read() {
+        // P4: the kitty spec has the terminal remove the client's temporary file.
+        // This one lives inside `std::env::temp_dir()`, so it goes after the read; a
+        // `t=f` payload in the same directory is read and kept.
+        let _serial = file_transport_case();
+        let scratch = ScratchDir::new("temp-unlink");
+        let png = png_bytes(1, 1, &[1, 2, 3, 4]);
+        let limits = DecodeLimits::default();
+        let removed = scratch.file("temp.png", &png);
+        let image = decoded_image(&kitty_file_transport(b"f=100,t=t", &removed), &limits);
+        assert_eq!(
+            image.pixel(0, 0),
+            Some([1, 2, 3, 4]),
+            "the file was read first"
+        );
+        assert!(
+            !removed.exists(),
+            "the temporary file is removed after the read"
+        );
+
+        let kept = scratch.file("direct.png", &png);
+        decoded_image(&kitty_file_transport(b"f=100,t=f", &kept), &limits);
+        assert!(kept.exists(), "t=f is read, never removed");
+    }
+
+    #[test]
+    fn a_temp_file_outside_the_unlink_roots_is_kept() {
+        // P4 confines the unlink to `std::env::temp_dir()` and `$XDG_RUNTIME_DIR`, so
+        // a payload cannot delete an arbitrary path. The roots are a parameter of the
+        // helper instead of being read from the environment, which is what makes the
+        // "outside" case testable without rewriting `TMPDIR` for every other test in
+        // this process.
+        let root = ScratchDir::new("unlink-root");
+        let elsewhere = ScratchDir::new("unlink-outside");
+        let roots = [root.path().to_path_buf()];
+
+        let outside = elsewhere.file("kept.png", b"kept");
+        unlink_temp_transport(&outside, &roots);
+        assert!(
+            outside.exists(),
+            "a path outside every root is never deleted"
+        );
+
+        let inside = root.file("deleted.png", b"deleted");
+        unlink_temp_transport(&inside, &roots);
+        assert!(!inside.exists(), "a path inside a root is removed");
+    }
+
+    // --- the file-transport deadline and in-flight cap (P7) -----------------
+
+    // The cap is process-wide now, so every case that takes a place shares it with every
+    // other case in this process, including the P1-P6 cases that read a real file; the
+    // cases below run one at a time under one lock for that reason.
+
+    /// Orders every case in this module that can take a place in the P7 cap.
+    ///
+    /// The cap is a process-wide static and the cases that read a real file share it, so
+    /// two of them running at once could refuse each other's transfer for a reason that
+    /// has nothing to do with the case. This lock exists only to keep them apart; it
+    /// guards no data of its own.
+    static FILE_TRANSPORT_CASES: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// Takes the file-transport case lock, once every place an earlier case left with a
+    /// worker has come back.
+    ///
+    /// The waiting happens first because a place is returned by the worker that held it,
+    /// and that worker can outlive the case that started it.
+    fn file_transport_case() -> std::sync::MutexGuard<'static, ()> {
+        // A case that panicked while holding the lock must not fail the ones after it.
+        let guard = FILE_TRANSPORT_CASES
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        expect_places(0);
+        guard
+    }
+
+    /// The places the process-wide file-transport cap has taken right now.
+    fn places_taken() -> usize {
+        TRANSPORT_READS.load(Ordering::SeqCst)
+    }
+
+    /// Asserts that `expected` places are taken, polling for up to a second for them.
+    ///
+    /// A place is returned by the worker that held it — when the worker answers, or while
+    /// it unwinds — so reading the count once would race that thread instead of testing
+    /// it. The wait is bounded, so a place nobody returns fails the case instead of
+    /// hanging it.
+    fn expect_places(expected: usize) {
+        let started = std::time::Instant::now();
+        let mut seen = places_taken();
+        while seen != expected && started.elapsed() < Duration::from_secs(1) {
+            std::thread::sleep(Duration::from_millis(1));
+            seen = places_taken();
+        }
+        assert_eq!(
+            seen, expected,
+            "the file-transport places settled elsewhere"
+        );
+    }
+
+    #[test]
+    fn a_fast_transport_reader_still_decodes_the_png() {
+        // P7 only moves where the work runs: a reader that answers inside the deadline
+        // hands back the same bytes, and they still decode. The whole way through a real
+        // file is `a_file_transport_png_decodes_to_the_same_pixels_as_a_direct_one`.
+        let _serial = file_transport_case();
+        let png = png_bytes(1, 1, &[1, 2, 3, 4]);
+        let bytes = read_transport_within(move || Ok(png), FILE_TRANSPORT_DEADLINE)
+            .expect("a reader inside the deadline is accepted");
+        let image = decode_png(&bytes, &DecodeLimits::default()).expect("the bytes still decode");
+        assert_eq!(image.pixel(0, 0), Some([1, 2, 3, 4]));
+    }
+
+    #[test]
+    fn a_transport_read_that_outlives_the_deadline_is_refused_at_once() {
+        // P7: a regular file on a hung mount blocks `open` and `read` whatever
+        // `O_NONBLOCK` says, so the caller waits for the deadline and not for the read.
+        // The elapsed time is the assertion that matters: the reader takes 400 ms.
+        let _serial = file_transport_case();
+        let started = std::time::Instant::now();
+        let error = read_transport_within(
+            || {
+                std::thread::sleep(Duration::from_millis(400));
+                Ok(Vec::new())
+            },
+            Duration::from_millis(20),
+        )
+        .expect_err("a reader past the deadline is refused");
+        let elapsed = started.elapsed();
+        assert_eq!(
+            error,
+            DecodeError::Refused("file transport read did not finish in time")
+        );
+        assert!(
+            elapsed < Duration::from_millis(200),
+            "the caller gave up on the deadline, not on the 400 ms read: {elapsed:?}"
+        );
+        // The place is not the caller's to release: the worker that is still sleeping
+        // gives it back when it ends, so the case finishes by waiting for that rather
+        // than reading the count.
+        expect_places(0);
+    }
+
+    #[test]
+    fn a_third_concurrent_file_transport_is_refused() {
+        // P7: two reads may be in flight at once across the whole process. The two places
+        // are taken at the guard the decoder itself goes through, so the case is
+        // deterministic and no test needs a real slow file; a reader that must not run
+        // proves the refusal happens before a worker starts.
+        let _serial = file_transport_case();
+        let first = FileTransportSlot::acquire().expect("the first read is admitted");
+        let second = FileTransportSlot::acquire().expect("the second is too");
+        assert_eq!(
+            places_taken(),
+            MAX_FILE_TRANSPORT_READS,
+            "both places are taken"
+        );
+        // A reader that would return at once: had a worker started, the seam would have
+        // its bytes instead of this refusal, so the reason proves nothing was spawned.
+        let error = read_transport_within(|| Ok(Vec::new()), FILE_TRANSPORT_DEADLINE)
+            .expect_err("the third read is refused");
+        assert_eq!(
+            error,
+            DecodeError::Refused("too many file transports are in flight")
+        );
+        drop((first, second));
+        assert_eq!(places_taken(), 0, "the guards gave the places back");
+
+        // A real decoder refuses with the same reason while the places are taken, and the
+        // same message decodes once they are free, so the refusal was the cap and not the
+        // path. The cap is filled at the slot now that no decoder holds a counter.
+        let scratch = ScratchDir::new("in-flight-cap");
+        let path = scratch.file("image.png", &png_bytes(1, 1, &[1, 2, 3, 4]));
+        let limits = DecodeLimits::default();
+        let mut decoder = ImageDecoder::new();
+        let filled = [
+            FileTransportSlot::acquire().expect("a place is free"),
+            FileTransportSlot::acquire().expect("the other is too"),
+        ];
+        assert_eq!(
+            decoder.decode(&kitty_file_transport(b"f=100,t=f", &path), &limits),
+            Err(DecodeError::Refused(
+                "too many file transports are in flight"
+            ))
+        );
+        drop(filled);
+        let image = expect_image(
+            decoder
+                .decode(&kitty_file_transport(b"f=100,t=f", &path), &limits)
+                .expect("the cap is free again")
+                .expect("a complete transfer, not a chunk"),
+        );
+        assert_eq!((image.width, image.height), (1, 1));
+        assert_eq!(image.pixel(0, 0), Some([1, 2, 3, 4]));
+    }
+
+    #[test]
+    fn a_deadline_refusal_is_accounted_like_any_other_refusal() {
+        // P5 and P7: the decoder keeps no drop counter of its own to bump, because the
+        // session counts every `DecodeError` it returns (`SessionImages::dropped`,
+        // `crates/app/src/ui.rs`). A deadline refusal therefore leaves through the same
+        // `Refused` variant, with the reason P7 names, as every other refusal — and it
+        // does not release the place it held on the way out, because that place is the
+        // worker's (`a_hung_reader_keeps_its_place_after_the_deadline` states that).
+        let _serial = file_transport_case();
+        let error = read_transport_within(
+            || {
+                std::thread::sleep(Duration::from_millis(300));
+                Ok(b"too late".to_vec())
+            },
+            Duration::from_millis(10),
+        )
+        .expect_err("a reader past the deadline is refused");
+        assert!(
+            matches!(error, DecodeError::Refused(_)),
+            "the session's counter attributes this refusal: {error:?}"
+        );
+        assert_eq!(
+            error,
+            DecodeError::Refused("file transport read did not finish in time")
+        );
+        // The worker is still inside its sleep, so it still holds its place.
+        expect_places(1);
+        // And it is the worker's own end that returns it, which is why the count is polled.
+        expect_places(0);
+    }
+
+    #[test]
+    fn a_hung_reader_keeps_its_place_after_the_deadline() {
+        // P7, the truth the cap now rests on: the worker that is stuck on a mount that
+        // never answers keeps its place after the caller stops waiting. That is what stops
+        // a program naming such paths from spawning a fresh stuck thread on every
+        // deadline. With two places, one stuck read still leaves room for exactly one more
+        // transfer; the second stuck read is what disables file transports until the mount
+        // answers, and that degradation is the point.
+        let _serial = file_transport_case();
+        let (gate, blocked) = std::sync::mpsc::channel::<()>();
+        let error = read_transport_within(
+            move || {
+                let _ = blocked.recv();
+                Ok(Vec::new())
+            },
+            Duration::from_millis(20),
+        )
+        .expect_err("a reader that never answers is refused");
+        assert_eq!(
+            error,
+            DecodeError::Refused("file transport read did not finish in time")
+        );
+        // Right after the call returns, the stuck worker still holds its place.
+        assert_eq!(places_taken(), 1, "the hung worker kept its place");
+        // The other place is free, so a later transfer is still admitted.
+        let bytes = read_transport_within(|| Ok(b"later".to_vec()), FILE_TRANSPORT_DEADLINE)
+            .expect("the other place is free");
+        assert_eq!(bytes, b"later");
+        // Releasing the stuck worker is what gives the place back, on that thread, so the
+        // count is polled rather than read once.
+        drop(gate);
+        expect_places(0);
+    }
+
+    #[test]
+    fn a_worker_that_panics_is_refused_and_releases_its_place() {
+        // P7: the worker owns the place, so a panic unwinds through it and the place comes
+        // back on that thread — eventually, once the unwind has run, which is why the count
+        // is polled. The panic the worker prints is this test's own and it does not fail
+        // the test.
+        let _serial = file_transport_case();
+        let error = read_transport_within(
+            || -> Result<Vec<u8>, DecodeError> { panic!("worker panics on purpose") },
+            FILE_TRANSPORT_DEADLINE,
+        )
+        .expect_err("a worker that never answers is refused");
+        assert_eq!(
+            error,
+            DecodeError::Refused("file transport read worker ended without an answer")
+        );
+        expect_places(0);
     }
 }

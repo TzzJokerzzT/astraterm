@@ -30,9 +30,13 @@
 //!   sequence is abandoned once it reaches [`MAX_PENDING_BYTES`], which is what
 //!   keeps a malformed sequence from swallowing the text that follows it (S5.3).
 //!
-//! Only the five sequences above are buffered. Every other escape sequence — CSI,
-//! any other OSC, any other APC or DCS — is streamed through byte for byte as it
-//! arrives, so a `CSI ? u` or an `OSC 8` hyperlink costs no allocation.
+//! Those five are buffered in full. The `XTVERSION` query (`CSI > q`) is the one
+//! other sequence the scanner answers, because the VT parser cannot: it is held
+//! for the few bytes it takes to recognise it, replied to over the PTY and passed
+//! on unchanged.
+//! Every other escape sequence — any other CSI, any other OSC, any other APC or
+//! DCS — is streamed through byte for byte as it arrives, so a `CSI ? u` or an
+//! `OSC 8` hyperlink costs no allocation.
 
 /// Largest image payload the scanner will hand to a decoder.
 ///
@@ -60,6 +64,17 @@ const SUB: u8 = 0x1a;
 const APC_INTRO: u8 = b'_';
 const OSC_INTRO: u8 = b']';
 const DCS_INTRO: u8 = b'P';
+const CSI_INTRO: u8 = b'[';
+
+/// `>` opens the XTVERSION parameter: the only CSI this scanner answers.
+const XTVERSION_PARAM: u8 = b'>';
+/// `q` closes it, so `CSI > q` asks for the terminal's name and version.
+const XTVERSION_FINAL: u8 = b'q';
+/// Longest parameter run held before the CSI is handed back to the VT parser.
+const MAX_XTVERSION_PARAMS: usize = 8;
+/// Version queries answered per call. A program cannot need more, and the bound
+/// keeps a flood from growing the reply list without end.
+const MAX_XTVERSION_REPLIES: usize = 8;
 
 /// kitty graphics is the only APC body this scanner owns.
 const KITTY_APC_BODY: u8 = b'G';
@@ -165,11 +180,25 @@ pub struct ScanOutput {
     pub messages: Vec<ImageMessage>,
     /// Notification sequences completed during this call, in stream order.
     pub notifications: Vec<TerminalNotification>,
+    /// Bytes owed to the program over the PTY, in stream order. The `XTVERSION`
+    /// query is answered here; the query itself still reaches the parser unchanged.
+    pub replies: Vec<Vec<u8>>,
     /// Sequences discarded during this call: over [`MAX_IMAGE_BYTES`],
     /// unterminated past [`MAX_PENDING_BYTES`], empty, or cancelled with
     /// `CAN`/`SUB`. Foreign sequences are never counted here, and a notification
     /// whose body is empty is ignored without being counted.
     pub dropped: usize,
+}
+
+/// The answer to `CSI > q`, in the `DCS >| name(version) ST` form xterm and kitty
+/// use, so a client that already parses either of them reads this one too.
+fn xtversion_reply() -> Vec<u8> {
+    format!(
+        "\x1bP>|{}({})\x1b\\",
+        crate::PROGRAM_NAME,
+        env!("CARGO_PKG_VERSION")
+    )
+    .into_bytes()
 }
 
 /// State of the incremental scan, persisted between calls.
@@ -180,6 +209,9 @@ enum State {
     Ground,
     /// Consumed `ESC`; the next byte decides whether a sequence we own starts.
     Escape,
+    /// Consumed `ESC [`; holding the bytes while the CSI is still a candidate
+    /// XTVERSION query.
+    Csi,
     /// Consumed `ESC _`; the next byte decides between kitty and a foreign APC.
     Apc,
     /// Consumed `ESC ]`; buffering the `1337;File=` candidate.
@@ -243,6 +275,7 @@ impl ImageScanner {
             pos = match self.state {
                 State::Ground => self.step_ground(bytes, pos, &mut out),
                 State::Escape => self.step_escape(bytes, pos, &mut out),
+                State::Csi => self.step_csi(bytes, pos, &mut out),
                 State::Apc => self.step_apc(bytes, pos, &mut out),
                 State::Osc => self.step_osc(bytes, pos, &mut out),
                 State::DcsHeader => self.step_dcs_header(bytes, pos, &mut out),
@@ -294,6 +327,11 @@ impl ImageScanner {
                 self.saw_intermediate = false;
                 self.state = State::DcsHeader;
             }
+            CSI_INTRO => {
+                self.scratch.clear();
+                self.scratch.extend_from_slice(&[ESC, CSI_INTRO]);
+                self.state = State::Csi;
+            }
             // `ESC ESC`: the first one is a printed escape, the second may still
             // open a sequence we own.
             ESC => out.passthrough.push(ESC),
@@ -303,6 +341,43 @@ impl ImageScanner {
             }
         }
         pos + 1
+    }
+
+    /// The `ESC [` has been consumed but not emitted: it may open the XTVERSION
+    /// query, which is the one CSI this scanner answers.
+    ///
+    /// The bytes held so far are only ever *delayed*. Anything that turns out not to
+    /// be the query is handed to the parser in stream order and unmodified, and the
+    /// byte that ruled it out is read again from the ground state, so a foreign CSI
+    /// arrives exactly as the program wrote it.
+    fn step_csi(&mut self, bytes: &[u8], pos: usize, out: &mut ScanOutput) -> usize {
+        let byte = bytes[pos];
+        // `ESC [ >` is what makes a `q` here the version query; without it `CSI q`
+        // is a foreign sequence (DECSCUSR and friends).
+        if byte == XTVERSION_FINAL && self.scratch.len() > 2 {
+            // Answer the query without hiding it: the parser receives these exact
+            // bytes and ignores them, so a pending `ESC [` stays abortable.
+            out.passthrough.append(&mut self.scratch);
+            out.passthrough.push(byte);
+            if out.replies.len() < MAX_XTVERSION_REPLIES {
+                out.replies.push(xtversion_reply());
+            }
+            self.scratch.clear();
+            self.state = State::Ground;
+            return pos + 1;
+        }
+        let candidate = if self.scratch.len() == 2 {
+            byte == XTVERSION_PARAM
+        } else {
+            byte.is_ascii_digit() && self.scratch.len() <= 2 + MAX_XTVERSION_PARAMS
+        };
+        if candidate {
+            self.scratch.push(byte);
+            return pos + 1;
+        }
+        out.passthrough.append(&mut self.scratch);
+        self.state = State::Ground;
+        pos
     }
 
     fn step_apc(&mut self, bytes: &[u8], pos: usize, out: &mut ScanOutput) -> usize {
@@ -1200,6 +1275,7 @@ mod notification_tests {
             merged.passthrough.extend(output.passthrough);
             merged.messages.extend(output.messages);
             merged.notifications.extend(output.notifications);
+            merged.replies.extend(output.replies);
             merged.dropped += output.dropped;
         }
         merged
@@ -1298,6 +1374,86 @@ link\x1b]8;;\x1b\\\x1b]1337;SetMark\x07\x1b]52;c;YWJj\x07text";
         );
         let notification = only_notification(&output);
         assert_eq!(notification.body, "note");
+    }
+
+    #[test]
+    fn the_xtversion_query_is_answered_and_passed_through_unchanged() {
+        // Clients ask `CSI > q` to learn who runs them. The scanner answers it and
+        // still hands the query to the parser, which ignores it, so the passthrough
+        // stays byte-identical.
+        let output = scan(&[b"\x1b[>q"]);
+        assert_eq!(output.passthrough, b"\x1b[>q");
+        let expected = format!("\x1bP>|AstraTerm({})\x1b\\", env!("CARGO_PKG_VERSION"));
+        assert_eq!(output.replies, vec![expected.into_bytes()]);
+    }
+
+    #[test]
+    fn the_xtversion_query_is_answered_however_the_stream_is_cut() {
+        // The four bytes can arrive in any number of reads; the hold is bounded and
+        // survives the cuts exactly like the `ESC` before an owned sequence does.
+        const INPUT: &[u8] = b"ab\x1b[>qcd";
+        let whole = scan(&[INPUT]);
+        for cut in 1..INPUT.len() {
+            let (head, tail) = INPUT.split_at(cut);
+            let split = scan(&[head, tail]);
+            assert_eq!(
+                split.passthrough, whole.passthrough,
+                "cut at {cut} changed the passthrough"
+            );
+            assert_eq!(
+                split.replies, whole.replies,
+                "cut at {cut} changed the replies"
+            );
+        }
+        assert_eq!(whole.passthrough, INPUT);
+        let one_byte_chunks: Vec<&[u8]> = INPUT.chunks(1).collect();
+        assert_eq!(scan(&one_byte_chunks).replies, whole.replies);
+    }
+
+    #[test]
+    fn a_foreign_csi_still_passes_through_byte_identical() {
+        // Holding `ESC [` must delay bytes, never rewrite them: every CSI that is
+        // not the version query is the parser's business, unchanged.
+        const INPUT: &[u8] = b"\x1b[0m\x1b[?u\x1b[>1m\x1b[q\x1b[>5;2q\x1b[1;2Htext";
+        let output = scan(&[INPUT]);
+        assert_eq!(
+            output.passthrough,
+            INPUT,
+            "got {:?}",
+            String::from_utf8_lossy(&output.passthrough)
+        );
+        assert!(
+            output.replies.is_empty(),
+            "only `ESC [ > digits? q` is a version query: {:?}",
+            output.replies
+        );
+    }
+
+    #[test]
+    fn an_over_long_parameter_run_and_a_query_flood_stay_bounded() {
+        // Nothing here is unbounded: a parameter longer than the hold is a foreign
+        // CSI and reaches the parser as written...
+        let long: &[u8] = b"\x1b[>123456789q";
+        let output = scan(&[long]);
+        assert_eq!(output.passthrough, long);
+        assert!(output.replies.is_empty(), "{:?}", output.replies);
+
+        // ...and a stream of queries gets a bounded number of answers instead of one
+        // reply per query.
+        let flood: Vec<u8> = b"\x1b[>q".repeat(64);
+        let output = scan(&[&flood]);
+        assert_eq!(output.passthrough, flood);
+        assert_eq!(output.replies.len(), 8, "the reply list is capped");
+    }
+
+    #[test]
+    fn an_abandoned_csi_before_the_query_does_not_swallow_the_next_byte() {
+        // S4: hiding the query left the parser mid-CSI, so `X` became the final byte
+        // of `CSI X` (ECH) and was never printed. The query is answered, not removed.
+        const INPUT: &[u8] = b"\x1b[\x1b[>qX";
+        let output = scan(&[INPUT]);
+        assert_eq!(output.passthrough, INPUT);
+        assert_eq!(output.replies.len(), 1);
     }
 
     #[test]
