@@ -9,6 +9,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **A Unicode placeholder placement is accepted instead of refused.** Kitty's
+  `a=p,U=1` now records a virtual placement — the prototype the `U+10EEEE` cells of
+  an image refer to, kept with its image id, the requested `c=`/`r=` box and the
+  optional `p=` — and draws nothing by itself, so `snacks.nvim` with
+  `placeholders = true` no longer sends a sequence this terminal rejects and the grid
+  it comes with is untouched. The record lives beside the anchored placements instead
+  of among them, so nothing that draws can see it; `d=i` (and its `d=i` with a `p=`
+  form) removes it, and `d=a` leaves it standing, as the protocol defines.
 - **Images can name a file, under a policy.** The kitty graphics protocol's file
   transports (`t=f`, and `t=t` for a client's temporary file) are accepted now: the
   payload is the base64 of a path instead of pixels, which is what `snacks.nvim`

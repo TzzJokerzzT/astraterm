@@ -22,7 +22,9 @@ use astraterm_renderer::paint::{self, ImageItem, ImagePixels, PaintOptions, Scen
 use astraterm_session::SessionManager;
 use astraterm_settings_ui::panel::{PanelStyle, SettingsPanel};
 use astraterm_terminal::TerminalEngine;
-use astraterm_terminal::image::{ImagePlacement, ImageProtocol, ImageStore, SourceRect};
+use astraterm_terminal::image::{
+    ImagePlacement, ImageProtocol, ImageStore, SourceRect, VirtualPlacement,
+};
 use astraterm_terminal::image_decode::{
     DecodeLimits, Decoded, DeleteSelector, ImageDecoder, PlacementHints,
 };
@@ -2735,6 +2737,9 @@ impl SessionImages {
     /// sorts by `z` before it hands anything to the renderer (S4.6). Every placement
     /// of one image carries the same `Arc` and the same texture key, so drawing it
     /// twice uploads nothing (S3.2).
+    ///
+    /// A virtual placement (`U=1`) is not one of these: it has no anchor, so it never
+    /// joins this iterator and a stream that only creates them draws nothing.
     pub fn items(&self) -> impl Iterator<Item = (&ImagePlacement, u64, &Arc<ImagePixels>)> + '_ {
         self.store
             .images()
@@ -2748,13 +2753,30 @@ impl SessionImages {
             })
     }
 
+    /// The virtual placements recorded so far, oldest first (S5).
+    ///
+    /// These draw nothing on their own: they are the prototypes the `U+10EEEE` cells
+    /// of their image refer to, so the cell scan of a later slice is what reads this
+    /// list. Until then it is the one place a `U=1` sequence is visible, which is why
+    /// [`SessionImages::items`] stays empty for one.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn virtual_placements(&self) -> &[VirtualPlacement] {
+        self.store.virtual_placements()
+    }
+
     pub fn is_empty(&self) -> bool {
         self.store.is_empty()
     }
 
-    /// Drops every anchor and its pixels.
+    /// Drops every anchor and its pixels, and every virtual placement.
+    ///
+    /// This is the policy entry point — `terminal.images` is off — so it forgets
+    /// everything the program asked for, including the `U=1` prototypes a kitty
+    /// delete selector would leave standing (S9). `d=a` does **not** come through
+    /// here: it clears the registry with [`ImageStore::clear`] and leaves them alone.
     pub fn clear(&mut self) {
         self.store.clear();
+        self.store.clear_virtual_placements();
         self.images.clear();
     }
 
@@ -2832,6 +2854,16 @@ impl SessionImages {
                         metrics,
                         hints,
                     ) {
+                        self.dropped += 1;
+                    }
+                    continue;
+                }
+                // S5: `a=p,U=1` asks for a virtual placement, the prototype the
+                // placeholder cells of that image refer to. It is recorded apart from
+                // the anchored placements and the cursor is not touched, so a `U=1`
+                // stream changes nothing on screen (S10).
+                Decoded::VirtualPlacement { image_id, hints } => {
+                    if !self.record_virtual(image_id, hints) {
                         self.dropped += 1;
                     }
                     continue;
@@ -2970,7 +3002,11 @@ impl SessionImages {
         match selector {
             DeleteSelector::All => {
                 self.dropped += self.anchor_count();
-                self.clear();
+                // S9: `d=a` is a selector, and no selector but `d=i` reaches a virtual
+                // placement, so the registry is cleared here instead of through
+                // `clear`, which is the session policy and does forget them.
+                self.store.clear();
+                self.images.clear();
             }
             DeleteSelector::Image(image_id) => {
                 // An image registered without a placement goes too: it is registered
@@ -3030,6 +3066,22 @@ impl SessionImages {
         }
         let placement = placement_from_hints(protocol, anchor_line, column, hints, pixels, metrics);
         self.store.place(image_id, placement)
+    }
+
+    /// Records the virtual placement a kitty `a=p,U=1` names (S5).
+    ///
+    /// The image keeps its pixels and gains no anchor: the record goes to the virtual
+    /// list, which [`SessionImages::items`] does not iterate, so the sequence draws
+    /// nothing until the placeholder cells are mapped. A virtual placement that names
+    /// an image the registry never received has nothing to refer to, so it is
+    /// discarded and the caller counts it (S3.4).
+    fn record_virtual(&mut self, image_id: u32, hints: PlacementHints) -> bool {
+        self.store.place_virtual(VirtualPlacement {
+            image_id,
+            placement_id: hints.placement_id,
+            columns: hints.columns,
+            rows: hints.rows,
+        })
     }
 
     /// Drops the anchors when the screen underneath them changed.
@@ -4700,6 +4752,17 @@ mod tests {
         kitty_zeros(2, 2, &format!("i={image_id}"))
     }
 
+    /// A kitty `a=p,U=1` virtual placement of `image_id`, with `hints` appended to
+    /// the header. It has no anchor and draws nothing (S5).
+    fn kitty_virtual_placement(image_id: u32, hints: &str) -> Vec<u8> {
+        let hints = if hints.is_empty() {
+            String::new()
+        } else {
+            format!(",{hints}")
+        };
+        format!("\x1b_Ga=p,U=1,i={image_id}{hints}\x1b\\").into_bytes()
+    }
+
     /// The probe every client sends to find out whether this terminal speaks kitty
     /// graphics: a query carrying a real 1x1 RGB image.
     fn kitty_query_probe(image_id: u32, quiet: Option<u8>) -> Vec<u8> {
@@ -5010,6 +5073,83 @@ mod tests {
             images.dropped_anchors(),
             1,
             "placing an image drops nothing"
+        );
+    }
+
+    #[test]
+    fn a_unicode_placeholder_stream_draws_nothing_and_leaves_the_grid_intact() {
+        // S5 with S10: `U=1` used to be refused. It is accepted now and still draws
+        // nothing — the cells that would show the image are what the next slice maps —
+        // so the anchored items stay empty and the text around the sequences is what
+        // the grid shows.
+        let mut engine = image_engine();
+        let mut images = SessionImages::new(SessionId::from_raw(75), engine.line_range().0);
+
+        engine.process(b"before");
+        engine.process(&kitty_zeros_as("t", 16, 16, "i=7"));
+        engine.process(&kitty_virtual_placement(7, "c=2,r=1,p=3"));
+        engine.process(b"after");
+
+        assert_eq!(
+            images.intake(&mut engine, image_metrics(), true),
+            0,
+            "a virtual placement anchors nothing"
+        );
+        assert_eq!(images.items().count(), 0, "nothing that draws can see it");
+        assert_eq!(
+            images.dropped_anchors(),
+            0,
+            "it is not a placement that went missing either"
+        );
+        assert_eq!(
+            images.virtual_placements(),
+            [VirtualPlacement {
+                image_id: 7,
+                placement_id: Some(3),
+                columns: Some(2),
+                rows: Some(1),
+            }],
+            "the prototype the cells of image 7 refer to"
+        );
+        let snapshot = engine.snapshot();
+        assert_eq!(
+            snapshot.lines[0].text().trim_end(),
+            "beforeafter",
+            "the grid is exactly the text, with nothing drawn over it"
+        );
+    }
+
+    #[test]
+    fn a_virtual_placement_survives_delete_all_and_dies_with_the_image() {
+        // S9: `d=a` clears the registry and never touches a virtual placement, while
+        // `d=i` names the image and removes it with its pixels.
+        let mut engine = image_engine();
+        let mut images = SessionImages::new(SessionId::from_raw(76), engine.line_range().0);
+
+        engine.process(&kitty_zeros_as("t", 16, 16, "i=7"));
+        engine.process(&kitty_virtual_placement(7, "p=3"));
+        images.intake(&mut engine, image_metrics(), true);
+        assert_eq!(images.virtual_placements().len(), 1);
+
+        engine.process(b"\x1b_Ga=d,d=a\x1b\\");
+        assert_eq!(images.intake(&mut engine, image_metrics(), true), 0);
+        assert_eq!(images.items().count(), 0, "d=a cleared every image");
+        assert_eq!(
+            images.virtual_placements().len(),
+            1,
+            "and left the virtual placement it never named"
+        );
+
+        engine.process(&kitty_delete(7));
+        assert_eq!(images.intake(&mut engine, image_metrics(), true), 0);
+        assert!(
+            images.virtual_placements().is_empty(),
+            "d=i removes it, registered image or not"
+        );
+        assert_eq!(
+            images.dropped_anchors(),
+            0,
+            "a virtual placement drew nothing, so its removal counts nothing"
         );
     }
 

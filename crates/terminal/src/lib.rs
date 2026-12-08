@@ -11,6 +11,7 @@ pub mod engine;
 pub mod image;
 pub mod image_decode;
 pub mod input;
+pub mod kitty_diacritics;
 pub mod search;
 pub mod shell;
 pub mod snapshot;
