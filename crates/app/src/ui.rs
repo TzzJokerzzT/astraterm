@@ -2526,6 +2526,12 @@ fn resolve_placeholder(
         Some(msb) => msb,
         None => left.map_or(0, |left| left.image_id >> 24),
     };
+    // The third diacritic is a byte of the id, so an index past 255 is not one: the
+    // table runs to 296, and shifting that into the top byte of a `u32` would wrap it
+    // into a different image id instead of drawing nothing (S6).
+    if msb > u8::MAX as u32 {
+        return None;
+    }
     Some(PlaceholderCell {
         image_id: low | (msb << 24),
         row,
@@ -5473,6 +5479,30 @@ mod tests {
             items[0].uv,
             [0.0, 0.0, 1.0, 1.0],
             "the box is the whole image"
+        );
+    }
+
+    #[test]
+    fn a_placeholder_whose_high_byte_is_not_a_byte_draws_nothing() {
+        // S6: the third diacritic carries a byte of the image id. The diacritic table has
+        // 297 entries, so index 296 is a valid diacritic and still not a byte; shifting it
+        // into the top byte of a `u32` wraps it into a different image id instead of
+        // drawing nothing, and this cell would then show another image's pixels.
+        let (mut engine, images) = placeholder_session(7, "c=1,r=1");
+        engine.process(placeholder_cell(7, &[0, 0, 0]).as_bytes());
+        let snapshot = engine.snapshot();
+        assert_eq!(
+            placeholder_items(&snapshot, &images, image_grid()).len(),
+            1,
+            "a high byte of zero names this image"
+        );
+
+        let (mut engine, images) = placeholder_session(7, "c=1,r=1");
+        engine.process(placeholder_cell(7, &[0, 0, 296]).as_bytes());
+        let snapshot = engine.snapshot();
+        assert!(
+            placeholder_items(&snapshot, &images, image_grid()).is_empty(),
+            "an index past 255 is not a byte of the id"
         );
     }
 
