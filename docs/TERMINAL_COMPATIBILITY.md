@@ -457,14 +457,15 @@ or the application.
 
   | Protocol | Accepted | Refused |
   |---|---|---|
-  | kitty graphics (APC `ESC _ G`) | `a=T` / `a=t` with `f=100` (one PNG) or `f=24`/`f=32` (raw RGB/RGBA with `s=` and `v=`), plus transfers chunked with `m=1` and keyed on `i=`, `a=p` to place an image that was already sent or to move the placement a repeated `p=` names, `a=q` to ask whether an image is loaded (answered over the PTY), `a=d` to delete one image, one of its placements (`d=i` with a `p=`) or all of them, and the file transports `t=f`/`t=t`, whose payload is the base64 of a path and whose bytes are sniffed instead of trusted from `f=`, so an unknown `f=` there is never consulted; the placement and display hints (`c=`, `r=`, `x=`, `y=`, `X=`, `Y=`, `z=`, `p=`, `q=`, `C=`, `I=`, `S=`, `O=`, `H=`, `V=`) are parsed and validated | any other `f=` format of a direct transport (`t=d`), which is the only transport whose declared type picks the decoder, any other delete selector (`d=p`, `d=c`, `d=x`, `d=y`, `d=z`), the shared-memory transport (`t=s`), a Unicode placeholder (`U=1`), and any header key the decoder does not know, all `Unsupported`; a chunked file transport (`m=1`), which is `Malformed` instead, because a path arrives whole and there is no second half to concatenate; and, for a file transport only, a path that is relative, carries a `..` component or a NUL, is longer than 4096 bytes or does not open as a regular file (`Refused`), or a file over 8 MiB (`TooLarge`) |
+  | kitty graphics (APC `ESC _ G`) | `a=T` / `a=t` with `f=100` (one PNG) or `f=24`/`f=32` (raw RGB/RGBA with `s=` and `v=`), plus transfers chunked with `m=1` and keyed on `i=`, `a=p` to place an image that was already sent or to move the placement a repeated `p=` names, `a=p` with `U=1` to record a **virtual placement** — the prototype the Unicode placeholder cells of that image refer to, accepted with the image id, the requested `c=`/`r=` box and the optional `p=`, and drawing nothing by itself and showing its slices through the `U+10EEEE` cells that name it, and superseding the anchored placements of that same image that are already there, which are forgotten when it is recorded because the cells draw it from then on (a virtual placement declared before an anchor does not take it away) — `a=q` to ask whether an image is loaded (answered over the PTY), `a=d` to delete one image, one of its placements (`d=i` with a `p=`) or all of them, and the file transports `t=f`/`t=t`, whose payload is the base64 of a path and whose bytes are sniffed instead of trusted from `f=`, so an unknown `f=` there is never consulted; the placement and display hints (`c=`, `r=`, `x=`, `y=`, `X=`, `Y=`, `z=`, `p=`, `q=`, `U=`, `C=`, `I=`, `S=`, `O=`, `H=`, `V=`) are parsed and validated | any other `f=` format of a direct transport (`t=d`), which is the only transport whose declared type picks the decoder, any other delete selector (`d=p`, `d=c`, `d=x`, `d=y`, `d=z`), the shared-memory transport (`t=s`), a `U=1` on anything other than `a=p`, and any header key the decoder does not know, all `Unsupported`; a chunked file transport (`m=1`), which is `Malformed` instead, because a path arrives whole and there is no second half to concatenate; and, for a file transport only, a path that is relative, carries a `..` component or a NUL, is longer than 4096 bytes or does not open as a regular file (`Refused`), or a file over 8 MiB (`TooLarge`) |
   | iTerm2 inline image (`OSC 1337;File=`) | `name=`, `width=`, `height=`, `preserveAspectRatio=` arguments (parsed; the display ones are ignored) with a base64 PNG body | `inline=0` (download-only) |
   | sixel (DCS `ESC P … q`) | RGB (`#Pc;2;Pr;Pg;Pb`) and HLS (`#Pc;1;Ph;Pl;Ps`) colour definitions, raster attributes | any other colour space |
 
   Limits, all enforced before any allocation: 8 MiB per payload, 4096 pixels on
   either axis, 2048x2048 pixels (16 MiB RGBA) per image, a 64 MiB decoded
-  budget per session with oldest-first eviction, and at most 256 registered
-  images. An image occupies whole cells
+  budget per session with oldest-first eviction, at most 256 registered images,
+  and at most 256 `U=1` virtual placements, which cost no budget of their own. An
+  image occupies whole cells
   (`ceil(px / cell)` with the pane's font metrics) and is clipped to the pane, so
   it never overflows the grid or a neighbouring pane.
 
@@ -480,6 +481,44 @@ or the application.
 
   What does **not** work, and why:
 
+  - Unicode placeholders are **drawn, and never shaped as text**. A kitty `a=p,U=1`
+    records the virtual placement the protocol's `U+10EEEE` cells refer to, and the
+    cells that name it now show it: the composer scans the visible rows, reads the
+    cell's foreground as the image id (a palette index is its low byte, a truecolour
+    value its 24 bits) and its diacritics as row, column and the id's most significant
+    byte, applies the protocol's left-to-right inheritance for missing trailing
+    diacritics, and queues one image item per cell — the cell's own rectangle, and that
+    cell's fraction of the `c=`x`r=` box as texture coordinates. The lookup from image id
+    to virtual placement is built once per compose pass, so a frame costs the cells the
+    pane shows plus one pass over the recorded placements rather than cells ×
+    placements. A cell with no diacritic and no cell to its left starts its row at
+    column 0, which is the form kitty's documentation sends for the first cell of a
+    line. A cell outside the box,
+    a cell naming an image with no virtual placement or no pixels left, and a diacritic
+    index past the end of the table all draw nothing. The placeholder character and its
+    diacritics never reach the shaper, which is what used to hang the renderer, and the
+    cell paints only its background. One cell's underline colour would select among the
+    image's virtual placements; this terminal keeps no per-cell underline colour, so a
+    cell always takes the first virtual placement of its image, which the protocol
+    allows when the placement id is absent. Only `d=i`/`d=I` reaches a virtual placement,
+    including the `d=i` with a `p=` form; `d=a` and the selectors the decoder does not
+    implement (`d=r`, `d=R`, `d=n`, `d=N`, …) leave it standing, the latter because they
+    are still `Unsupported` and delete nothing at all.
+    Tests: `a_unicode_placeholder_placement_is_reported_without_pixels`,
+    `a_virtual_placement_without_a_placement_id_or_a_box_is_accepted`,
+    `a_virtual_placement_without_an_image_id_is_malformed`,
+    `only_zero_and_one_are_unicode_placeholder_values`,
+    `a_virtual_placement_is_recorded_where_no_drawing_reaches_it`,
+    `only_an_image_delete_removes_a_virtual_placement`,
+    `a_unicode_placeholder_stream_draws_nothing_and_leaves_the_grid_intact`,
+    `a_virtual_placement_survives_delete_all_and_dies_with_the_image`,
+    `a_placeholder_grid_draws_one_slice_per_cell`,
+    `a_placeholder_grid_larger_than_its_box_draws_only_the_cells_inside`,
+    `a_placeholder_naming_an_unknown_image_draws_nothing`,
+    `a_placeholder_run_inherits_its_neighbours_diacritics`,
+    `a_placeholder_row_whose_first_cell_carries_only_the_row_diacritic_draws`,
+    `a_placeholder_with_no_virtual_placement_draws_nothing_among_many`,
+    `a_placeholder_cell_and_its_diacritics_are_not_text`.
   - An image is anchored to the buffer line the cursor was on when it arrived.
     When the screen scrolls, the anchors move with the lines, so an image follows
     its line into the scrollback and disappears only when that line is dropped.

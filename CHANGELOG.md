@@ -9,6 +9,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **A Unicode placeholder placement is accepted instead of refused.** Kitty's
+  `a=p,U=1` now records a virtual placement — the prototype the `U+10EEEE` cells of
+  an image refer to, kept with its image id, the requested `c=`/`r=` box and the
+  optional `p=` — and draws nothing by itself, so `snacks.nvim` with
+  `placeholders = true` no longer sends a sequence this terminal rejects and the grid
+  it comes with is untouched. The record lives beside the anchored placements instead
+  of among them, so nothing that draws can see it; `d=i` (and its `d=i` with a `p=`
+  form) removes it, and `d=a` leaves it standing, as the protocol defines.
+- **Unicode placeholder grids are drawn, and never shaped as text.** The `U+10EEEE`
+  cells a kitty client lays an image out with now show it: each cell's foreground is
+  the image id, its diacritics give the row, the column and the id's most significant
+  byte, and missing trailing diacritics are inherited from the cell to the left as the
+  protocol describes. Every cell queues its own slice of the image, a cell outside the
+  placement's `c=`x`r=` box or naming an unknown image draws nothing, and the
+  placeholder character and its diacritics are no longer handed to the shaper — which
+  is what froze the renderer when `snacks.nvim` sent such a grid — so the cell paints
+  only its background. One cell is one item and the image id to placement lookup is
+  built once per frame, so the work per frame is bounded by the cells the pane shows
+  plus one pass over the recorded virtual placements.
 - **Images can name a file, under a policy.** The kitty graphics protocol's file
   transports (`t=f`, and `t=t` for a client's temporary file) are accepted now: the
   payload is the base64 of a path instead of pixels, which is what `snacks.nvim`
@@ -47,6 +66,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   a placement with no `p=` behaves as it always did, `d=i` without one still releases the
   image and its bytes, `d=a` still clears everything, and the dropped-anchor counter still
   counts the anchors a delete stopped drawing.
+- **A virtual placement supersedes the anchors its image already had.** A client that
+  declares an image virtual (`a=p,U=1`) is saying its Unicode placeholder cells draw it,
+  but an anchor of the same image stayed registered, so the picture was drawn twice at
+  two scales — the anchor and the cell grid over one another. Recording the virtual
+  placement now forgets the anchors of that image that are already there, keeping its
+  pixels, its registration and its virtual placements, and leaving every other image's
+  placements where they were — an anchor that arrives afterwards is not superseded, so
+  the order the client declares them in decides.
 
 ## [1.5.0] - 2026-12-03
 

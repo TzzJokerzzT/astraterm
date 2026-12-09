@@ -784,6 +784,27 @@ pub struct ImagePlacement {
     pub placement_id: Option<u32>,
 }
 
+/// A kitty `U=1` placement: the prototype a run of Unicode placeholder cells
+/// refers to (S5).
+///
+/// It has no anchor and draws nothing, which is why it is a type of its own and not
+/// an [`ImagePlacement`]: everything that draws iterates the anchored placements, so
+/// a record kept here cannot reach a drawing pass, and a stream of `U=1` sequences
+/// leaves the screen alone by construction rather than through a branch every
+/// drawing loop would have to remember.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VirtualPlacement {
+    /// `i=`: the image whose placeholder cells refer to this placement.
+    pub image_id: u32,
+    /// `p=`: which of that image's virtual placements the cells' underline colour
+    /// selects, `None` when the sender named none.
+    pub placement_id: Option<u32>,
+    /// `c=`: the cell box width the sender asked for, `None` when absent or `0`.
+    pub columns: Option<u32>,
+    /// `r=`: the cell box height the sender asked for, `None` when absent or `0`.
+    pub rows: Option<u32>,
+}
+
 /// One image registered with the store: its identity, the decoded bytes it
 /// accounts for, and every placement that draws it.
 ///
@@ -821,6 +842,13 @@ pub struct StoredImage {
 /// the 64 MiB budget as the bound that bites first for normal-size images.
 pub const MAX_IMAGES: usize = 256;
 
+/// Largest number of virtual placements one [`ImageStore`] records at once.
+///
+/// A virtual placement costs a few bytes rather than a picture, but it still comes
+/// from the program, so the count is bounded the way the registry is and the oldest
+/// goes first. No client needs more than one per image in practice.
+pub const MAX_VIRTUAL_PLACEMENTS: usize = 256;
+
 /// Registered images with a byte budget and oldest-first eviction.
 ///
 /// Decoded images are the largest untrusted allocation in the process (S5.2), so
@@ -836,6 +864,10 @@ pub struct ImageStore {
     images: Vec<StoredImage>,
     bytes: usize,
     budget: usize,
+    /// Virtual placements (`U=1`), oldest first. Kept apart from
+    /// [`StoredImage::placements`] because they have no anchor and draw nothing
+    /// (S5).
+    virtual_placements: Vec<VirtualPlacement>,
     /// Next registration key, handed out by [`ImageStore::insert`] and
     /// [`ImageStore::store`] and never reused.
     next_serial: u64,
@@ -847,6 +879,7 @@ impl ImageStore {
             images: Vec::new(),
             bytes: 0,
             budget,
+            virtual_placements: Vec::new(),
             next_serial: 0,
         }
     }
@@ -946,6 +979,13 @@ impl ImageStore {
                 .unwrap_or(0);
             let evicted = self.images.remove(victim);
             self.bytes -= evicted.bytes;
+            // S5: a virtual placement is only the prototype of the placeholder
+            // cells that would read the evicted pixels, so it goes with them. A
+            // record left behind would advertise a grid nothing can draw, and an
+            // image that later reuses the id would inherit it.
+            if let Some(image_id) = evicted.image_id {
+                self.forget_virtual_placements(image_id);
+            }
         }
     }
 
@@ -968,6 +1008,81 @@ impl ImageStore {
         self.bytes = self.bytes - previous + bytes;
         self.evict();
         true
+    }
+
+    /// Records the virtual placement a kitty `U=1` names (S5), returning whether the
+    /// image it belongs to is registered.
+    ///
+    /// The record is kept apart from the anchored placements, so nothing that draws
+    /// can see it: [`ImageStore::images`] hands out `StoredImage::placements`, and
+    /// this never joins them. A second `U=1` naming the same `(i=, p=)` is that
+    /// virtual placement asked for again — it replaces the first instead of stacking
+    /// a copy beside it, the rule [`ImageStore::place`] applies to an anchored one.
+    /// A sender that omits `p=` gets one virtual placement per image, because
+    /// without an id nothing could select between two of them.
+    ///
+    /// It costs no budget: the bytes belong to the image, which is already counted
+    /// (S3.7).
+    pub fn place_virtual(&mut self, placement: VirtualPlacement) -> bool {
+        if self.position(placement.image_id).is_none() {
+            return false;
+        }
+        let existing = self.virtual_placements.iter_mut().find(|existing| {
+            existing.image_id == placement.image_id
+                && existing.placement_id == placement.placement_id
+        });
+        match existing {
+            Some(existing) => *existing = placement,
+            None => {
+                // The count comes from the program like the registry does, so it is
+                // bounded the same way: the oldest record goes first.
+                if self.virtual_placements.len() >= MAX_VIRTUAL_PLACEMENTS {
+                    self.virtual_placements.remove(0);
+                }
+                self.virtual_placements.push(placement);
+            }
+        }
+        true
+    }
+
+    /// Virtual placements recorded so far, oldest first (S5).
+    pub fn virtual_placements(&self) -> &[VirtualPlacement] {
+        &self.virtual_placements
+    }
+
+    /// Drops every virtual placement of `image_id` (S9).
+    fn forget_virtual_placements(&mut self, image_id: u32) {
+        self.virtual_placements
+            .retain(|placement| placement.image_id != image_id);
+    }
+
+    /// Drops every anchored placement of `image_id` and returns how many it removed
+    /// (S5, S9).
+    ///
+    /// A kitty `a=p,U=1` says the cells that name the image draw it from now on, so an
+    /// anchor of the same image is not a second layer of the picture but the same
+    /// picture asked for twice: kept, it would show the image at two scales, one over
+    /// the other. Only the anchoring goes — the image keeps its bytes, its registration
+    /// and its virtual placements, and every other image keeps all of its placements.
+    /// An id the registry does not hold removes nothing.
+    pub fn forget_anchored_placements(&mut self, image_id: u32) -> usize {
+        let Some(index) = self.position(image_id) else {
+            return 0;
+        };
+        let placements = &mut self.images[index].placements;
+        let removed = placements.len();
+        placements.clear();
+        removed
+    }
+
+    /// Drops every virtual placement and keeps the registered images (S9).
+    ///
+    /// This is the session policy — `terminal.images` was turned off — and not one of
+    /// kitty's selectors: `d=a` clears the registry and leaves the virtual placements
+    /// standing, while turning the feature off forgets everything the program asked
+    /// for.
+    pub fn clear_virtual_placements(&mut self) {
+        self.virtual_placements.clear();
     }
 
     /// Adds a placement to the image `image_id` names, for `a=p` (S3.2).
@@ -1016,6 +1131,12 @@ impl ImageStore {
     /// nowhere is not lost by it either: it stays until a delete or the budget
     /// removes it, and it is the first thing eviction takes (S9.2, S9.3).
     pub fn remove_placement(&mut self, image_id: u32, placement_id: u32) -> usize {
+        // S9: a virtual placement is one of that image's placements too, so a `d=i`
+        // with a `p=` removes the one it names. It drew nothing, so the returned
+        // count — what the session stopped drawing — does not move for it.
+        self.virtual_placements.retain(|placement| {
+            placement.image_id != image_id || placement.placement_id != Some(placement_id)
+        });
         let Some(index) = self.position(image_id) else {
             return 0;
         };
@@ -1030,6 +1151,9 @@ impl ImageStore {
     ///
     /// Its bytes are released with it. Kitty's `a=d` is the only caller (S5.2).
     pub fn remove_image(&mut self, image_id: u32) -> usize {
+        // S9: `d=i` names the image, so its virtual placements go with it — even when
+        // the registry no longer holds the image, which `d=a` can leave behind.
+        self.forget_virtual_placements(image_id);
         let Some(index) = self.position(image_id) else {
             return 0;
         };
@@ -1059,9 +1183,12 @@ impl ImageStore {
 
     /// Drops every image, drawn or not.
     ///
-    /// Kitty's `a=d,d=a` deletes the whole registry with it (S5.8), and so does
-    /// turning images off for the session. The alternate screen does **not** use it:
-    /// that rule loses anchors, and an image with no anchor survives it (S9.2).
+    /// Kitty's `a=d,d=a` deletes the whole registry with it (S5.8). Virtual
+    /// placements are not images: `d=a` leaves them standing (S9), and the session
+    /// policy that turns images off drops them through
+    /// [`ImageStore::clear_virtual_placements`]. The alternate screen does **not**
+    /// use it: that rule loses anchors, and an image with no anchor survives it
+    /// (S9.2).
     pub fn clear(&mut self) {
         self.images.clear();
         self.bytes = 0;
@@ -1105,7 +1232,10 @@ impl Default for ImageStore {
 
 #[cfg(test)]
 mod store_tests {
-    use super::{ImagePlacement, ImageProtocol, ImageStore, MAX_IMAGES, SourceRect};
+    use super::{
+        ImagePlacement, ImageProtocol, ImageStore, MAX_IMAGES, MAX_VIRTUAL_PLACEMENTS, SourceRect,
+        VirtualPlacement,
+    };
 
     fn placement(anchor_line: i32) -> ImagePlacement {
         ImagePlacement {
@@ -1127,6 +1257,17 @@ mod store_tests {
     fn identified(mut placement: ImagePlacement, placement_id: u32) -> ImagePlacement {
         placement.placement_id = Some(placement_id);
         placement
+    }
+
+    /// A kitty `U=1` virtual placement of `image_id`, optionally under the `p=` that
+    /// names it among that image's virtual placements (S5).
+    fn virtual_placement(image_id: u32, placement_id: Option<u32>) -> VirtualPlacement {
+        VirtualPlacement {
+            image_id,
+            placement_id,
+            columns: Some(2),
+            rows: Some(1),
+        }
     }
 
     #[test]
@@ -1383,6 +1524,171 @@ mod store_tests {
             vec![Some(1), Some(3)],
             "the unplaced image made room; the older drawn one stayed"
         );
+    }
+
+    #[test]
+    fn a_virtual_placement_is_recorded_where_no_drawing_reaches_it() {
+        // S5: a virtual placement draws nothing by itself. It is recorded apart from
+        // the anchored placements, and everything that draws iterates those, so the
+        // record cannot reach a drawing pass at all.
+        let mut store = ImageStore::new(1024);
+        assert!(store.insert(Some(1), 4, placement(3)));
+        assert!(store.place_virtual(virtual_placement(1, Some(9))));
+        assert_eq!(store.virtual_placements().len(), 1);
+        assert_eq!(
+            store.images()[0].placements.len(),
+            1,
+            "the anchored placement is the only one that draws"
+        );
+        assert_eq!(
+            store.total_bytes(),
+            4,
+            "a virtual placement costs no budget of its own"
+        );
+
+        // A second `U=1` naming the same pair is that virtual placement asked for
+        // again, not a second copy of it.
+        assert!(store.place_virtual(VirtualPlacement {
+            image_id: 1,
+            placement_id: Some(9),
+            columns: Some(4),
+            rows: Some(2),
+        }));
+        assert_eq!(store.virtual_placements().len(), 1);
+        assert_eq!(store.virtual_placements()[0].columns, Some(4));
+
+        // A virtual placement whose image nobody stored refers to nothing.
+        assert!(!store.place_virtual(virtual_placement(2, None)));
+        assert_eq!(store.virtual_placements().len(), 1);
+
+        // The list is bounded like the registry, and the oldest goes first.
+        for id in 0..(MAX_VIRTUAL_PLACEMENTS as u32 + 4) {
+            assert!(store.place_virtual(virtual_placement(1, Some(1000 + id))));
+        }
+        assert_eq!(store.virtual_placements().len(), MAX_VIRTUAL_PLACEMENTS);
+        assert_eq!(
+            store.virtual_placements().last().map(|p| p.placement_id),
+            Some(Some(1000 + MAX_VIRTUAL_PLACEMENTS as u32 + 3)),
+            "the newest record is the last one kept"
+        );
+    }
+
+    #[test]
+    fn an_evicted_image_takes_its_virtual_placements_with_it() {
+        // S5: the prototype is useless without the pixels the placeholder cells
+        // would show, so the budget removes the record together with the image.
+        // Left behind, it would report a grid for an image nothing holds, and an
+        // image that later reused the id would find the old one waiting.
+        let mut store = ImageStore::new(40);
+        assert!(store.insert(Some(1), 40, placement(1)));
+        assert!(store.place_virtual(virtual_placement(1, Some(9))));
+        assert_eq!(store.virtual_placements().len(), 1);
+
+        assert!(store.insert(Some(2), 40, placement(2)));
+        let ids: Vec<Option<u32>> = store.images().iter().map(|image| image.image_id).collect();
+        assert_eq!(
+            ids,
+            vec![Some(2)],
+            "the budget evicted the only older image"
+        );
+        assert!(
+            store.virtual_placements().is_empty(),
+            "and the virtual placement of the evicted image went with it"
+        );
+    }
+
+    #[test]
+    fn only_an_image_delete_removes_a_virtual_placement() {
+        // S9: virtual placements die with `d=i` and survive `d=a`, the selector that
+        // clears the registry.
+        let mut store = ImageStore::new(1024);
+        assert!(store.insert(Some(1), 4, placement(3)));
+        assert!(store.place_virtual(virtual_placement(1, Some(9))));
+        assert!(store.place_virtual(virtual_placement(1, None)));
+        assert_eq!(store.virtual_placements().len(), 2);
+
+        store.clear();
+        assert!(store.is_empty(), "d=a clears every image");
+        assert_eq!(
+            store.virtual_placements().len(),
+            2,
+            "but never a virtual placement"
+        );
+
+        // `d=i` names the image, so its virtual placements go with it even when the
+        // registry no longer holds the image `d=a` already removed.
+        assert_eq!(
+            store.remove_image(1),
+            0,
+            "the anchors went with the registry"
+        );
+        assert!(store.virtual_placements().is_empty());
+
+        // A `d=i` narrowed by a `p=` removes the one virtual placement it names and
+        // counts nothing, because it drew nothing.
+        assert!(store.insert(Some(2), 4, placement(0)));
+        assert!(store.place_virtual(virtual_placement(2, Some(5))));
+        assert!(store.place_virtual(virtual_placement(2, Some(6))));
+        assert_eq!(store.remove_placement(2, 5), 0);
+        let left: Vec<Option<u32>> = store
+            .virtual_placements()
+            .iter()
+            .map(|placement| placement.placement_id)
+            .collect();
+        assert_eq!(left, vec![Some(6)], "only the pair it named went");
+
+        // Turning images off is a policy, not a selector, so it forgets them all.
+        store.clear_virtual_placements();
+        assert!(store.virtual_placements().is_empty());
+        assert_eq!(store.len(), 1, "the registered image is untouched");
+    }
+
+    #[test]
+    fn a_virtual_placement_supersedes_the_anchors_of_its_image() {
+        // S5 with S9: once the cells of an image draw it, an anchor of that image draws
+        // the same picture a second time, at another scale. Forgetting the anchors keeps
+        // the image, its bytes and its virtual placement, and touches no other image.
+        let mut store = ImageStore::new(1024);
+        assert!(store.insert(Some(7), 64, placement(1)));
+        assert!(store.place(7, placement(2)));
+        assert!(store.insert(Some(9), 32, placement(3)));
+        assert!(store.place(9, placement(4)));
+        assert!(store.place_virtual(virtual_placement(7, None)));
+        let bytes = store.total_bytes();
+
+        assert_eq!(
+            store.forget_anchored_placements(7),
+            2,
+            "both anchors of image 7 went"
+        );
+        assert_eq!(
+            store.images()[0].placements,
+            Vec::new(),
+            "the image draws through its placeholder cells now"
+        );
+        assert_eq!(
+            store.virtual_placements(),
+            [virtual_placement(7, None)],
+            "the prototype the cells refer to stays"
+        );
+        assert_eq!(store.len(), 2, "the image is still registered");
+        assert_eq!(
+            store.total_bytes(),
+            bytes,
+            "its pixels were never part of the placement"
+        );
+        assert_eq!(
+            store.images()[1].placements,
+            vec![placement(3), placement(4)],
+            "another image's placements are untouched"
+        );
+
+        assert_eq!(
+            store.forget_anchored_placements(11),
+            0,
+            "an unknown image removes nothing"
+        );
+        assert_eq!(store.images()[1].placements, vec![placement(3), placement(4)]);
     }
 }
 

@@ -174,6 +174,18 @@ pub enum Decoded {
         image_id: u32,
         hints: PlacementHints,
     },
+    /// `a=p,U=1`: the virtual placement a run of Unicode placeholder cells refers
+    /// to (S5).
+    ///
+    /// It carries the image id, the requested `c`/`r` box and the optional `p=`,
+    /// exactly like [`Decoded::Placement`], and what separates the two is what the
+    /// caller must not do with it: a virtual placement has no anchor and draws
+    /// nothing by itself. Reporting it apart is what keeps that decision in the
+    /// anchoring model instead of inside a drawing loop.
+    VirtualPlacement {
+        image_id: u32,
+        hints: PlacementHints,
+    },
     /// `a=q`: report whether the payload the sender attached would load.
     ///
     /// Carries no pixels: the payload is decoded and thrown away, because a query
@@ -290,7 +302,7 @@ impl std::error::Error for DecodeError {}
 ///
 /// `Ok(None)` still means the message only opened a chunked transfer; the buffer
 /// that would finish it does not outlive the call. Every other message produces
-/// [`Decoded::Image`] or [`Decoded::Placement`].
+/// [`Decoded::Image`], [`Decoded::Placement`] or [`Decoded::VirtualPlacement`].
 ///
 /// The payload length is checked first, then the protocol decides. Nothing is
 /// allocated from a dimension the payload merely declares: every decoder checks
@@ -334,6 +346,9 @@ struct KittyHeader {
     /// `d=`: which images an `a=d` selects. `None` when the sender named none, and
     /// then the `i=` decides (S5.9).
     delete: Option<DeleteField>,
+    /// `U=1`: the placement is virtual, the prototype a run of Unicode placeholder
+    /// cells refers to, and it draws nothing by itself (S5).
+    placeholder: bool,
     /// `c=`, `r=`, `x=`, `y=`, `z=` and `p=`, carried to the anchoring model.
     hints: PlacementHints,
 }
@@ -434,9 +449,9 @@ impl ImageDecoder {
     ///
     /// `Ok(None)` means "accepted, but the transfer is not complete yet": a
     /// `m=1` chunk is neither an image nor an error. A transfer produces
-    /// [`Decoded::Image`] and a kitty `a=p` produces [`Decoded::Placement`]; a
-    /// refusal is the same error the equivalent single-message [`decode`] would
-    /// give.
+    /// [`Decoded::Image`] and a kitty `a=p` produces [`Decoded::Placement`], or
+    /// [`Decoded::VirtualPlacement`] when it also carries `U=1`; a refusal is the
+    /// same error the equivalent single-message [`decode`] would give.
     pub fn decode(
         &mut self,
         message: &ImageMessage,
@@ -525,6 +540,16 @@ impl ImageDecoder {
             let image_id = header.id.ok_or(DecodeError::Malformed(
                 "kitty placement without an image id",
             ))?;
+            // S5: `U=1` asks for a virtual placement, so it is reported apart from a
+            // placement that draws. The anchoring model records it where nothing that
+            // draws can reach it, which is what makes a `U=1` stream change no pixels
+            // on screen; the cells that refer to it are mapped by a later slice.
+            if header.placeholder {
+                return Ok(Some(Decoded::VirtualPlacement {
+                    image_id,
+                    hints: header.hints,
+                }));
+            }
             return Ok(Some(Decoded::Placement {
                 image_id,
                 hints: header.hints,
@@ -692,6 +717,7 @@ fn finish_transfer(
         quiet: 0,
         delete: None,
         display: transfer.display,
+        placeholder: false,
         hints: transfer.hints,
     };
     decode_kitty_data(&header, &transfer.data, limits)
@@ -1225,6 +1251,7 @@ fn parse_kitty_header(header: &[u8]) -> Result<KittyHeader, DecodeError> {
         quiet: 0,
         delete: None,
         display: true,
+        placeholder: false,
         hints: PlacementHints::default(),
     };
     // `d=` is parsed wherever it appears, because a header may put its fields in
@@ -1285,11 +1312,13 @@ fn parse_kitty_header(header: &[u8]) -> Result<KittyHeader, DecodeError> {
             b"t" if value == b"f" => parsed.transport = KittyTransport::File,
             b"t" if value == b"t" => parsed.transport = KittyTransport::TempFile,
             b"t" => return Err(DecodeError::Unsupported),
-            // A Unicode placeholder is a run of grid cells, not an anchored image
-            // (S6.2), so it is refused rather than drawn at the cursor.
+            // `U=` marks a placement as a virtual one: the prototype a run of
+            // `U+10EEEE` cells refers to, which draws nothing on its own (S5). `U=0`
+            // is an ordinary placement, the same as a header that names no `U=` at
+            // all, and any other value is malformed rather than silently dropped.
             b"U" => match value {
                 b"0" => {}
-                b"1" => return Err(DecodeError::Unsupported),
+                b"1" => parsed.placeholder = true,
                 _ => return Err(DecodeError::Malformed("kitty U")),
             },
             // Placement fields (S4). `c=0` and `r=0` mean "automatic", so they are
@@ -1338,6 +1367,12 @@ fn parse_kitty_header(header: &[u8]) -> Result<KittyHeader, DecodeError> {
     // is refused, which is what it was before `a=d` existed, so nothing that used to
     // be refused is now drawn.
     if saw_selector && parsed.action != KittyAction::Delete {
+        return Err(DecodeError::Unsupported);
+    }
+    // `U=1` describes a placement, because it is the prototype a run of placeholder
+    // cells refers to (S5). On a transfer or a delete it names something this slice
+    // does not define, so it stays refused exactly as it was.
+    if parsed.placeholder && parsed.action != KittyAction::Placement {
         return Err(DecodeError::Unsupported);
     }
     Ok(parsed)
@@ -2632,6 +2667,87 @@ mod tests {
     }
 
     #[test]
+    fn a_unicode_placeholder_placement_is_reported_without_pixels() {
+        // S5: `a=p,U=1` is a virtual placement. It names the image, the cell box and
+        // the optional `p=`, and carries no pixels, so the caller records it instead
+        // of anchoring it.
+        assert_eq!(
+            decode(
+                &message(ImageProtocol::Kitty, b"a=p,U=1,i=7,c=2,r=1,p=6".to_vec()),
+                &DecodeLimits::default()
+            ),
+            Ok(Some(Decoded::VirtualPlacement {
+                image_id: 7,
+                hints: PlacementHints {
+                    columns: Some(2),
+                    rows: Some(1),
+                    placement_id: Some(6),
+                    ..PlacementHints::default()
+                },
+            }))
+        );
+    }
+
+    #[test]
+    fn a_virtual_placement_without_a_placement_id_or_a_box_is_accepted() {
+        // S5: `p=` is optional, and `c=`/`r=` keep the automatic default every other
+        // placement has, so a bare `a=p,U=1,i=7` is a virtual placement with no box of
+        // its own rather than a malformed header.
+        assert_eq!(
+            decode(
+                &message(ImageProtocol::Kitty, b"a=p,U=1,i=7".to_vec()),
+                &DecodeLimits::default()
+            ),
+            Ok(Some(Decoded::VirtualPlacement {
+                image_id: 7,
+                hints: PlacementHints::default(),
+            }))
+        );
+    }
+
+    #[test]
+    fn a_virtual_placement_without_an_image_id_is_malformed() {
+        // S5: the cells name their image through their foreground colour, so the
+        // `i=` is the whole meaning of a virtual placement. Without it the header
+        // names no image, exactly like an `a=p` without one.
+        assert_eq!(
+            decode(
+                &message(ImageProtocol::Kitty, b"a=p,U=1;".to_vec()),
+                &DecodeLimits::default()
+            ),
+            Err(DecodeError::Malformed(
+                "kitty placement without an image id"
+            ))
+        );
+    }
+
+    #[test]
+    fn only_zero_and_one_are_unicode_placeholder_values() {
+        // S10: `U=0` still means an ordinary placement, and any other number is
+        // malformed instead of a field that is read and silently ignored.
+        assert_eq!(
+            decode(
+                &message(ImageProtocol::Kitty, b"a=p,i=7,U=0".to_vec()),
+                &DecodeLimits::default()
+            ),
+            Ok(Some(Decoded::Placement {
+                image_id: 7,
+                hints: PlacementHints::default(),
+            }))
+        );
+        for header in [&b"a=p,i=7,U=2"[..], &b"a=p,i=7,U=yes"[..]] {
+            assert_eq!(
+                decode(
+                    &message(ImageProtocol::Kitty, header.to_vec()),
+                    &DecodeLimits::default()
+                ),
+                Err(DecodeError::Malformed("kitty U")),
+                "{header:?}"
+            );
+        }
+    }
+
+    #[test]
     fn kitty_placement_hints_reach_the_decoded_image() {
         // T3a: the hints stop dying in the parser. `c=0` and `r=0` mean "automatic"
         // in the protocol, so they arrive as `None`, not as a zero-cell box.
@@ -2898,9 +3014,10 @@ mod tests {
     fn a_file_transport_decodes_while_shared_memory_and_placeholders_stay_refused() {
         // S1, S6.2 and P6: `t=f` names a path the policy reads, so it decodes now.
         // `t=s` reads another process's shared segment — a different exposure from a
-        // path the program could already read — and `U=1` is a placeholder run, which
-        // this branch does not implement. Both stay refused, as they were before this
-        // slice, and so does a transport nobody defined.
+        // path the program could already read — and a transfer that carries `U=1` asks
+        // for a virtual placement, which this slice defines for `a=p` only. Both stay
+        // refused, as they were before this slice, and so does a transport nobody
+        // defined.
         // A real read takes a place in the process-wide cap, so this case runs under the
         // lock that keeps every such case apart.
         let _serial = file_transport_case();
