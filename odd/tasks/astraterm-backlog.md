@@ -12,9 +12,10 @@ con specs `S#` y slices, como se hizo con `astraterm-terminal-capabilities.md`.
 Rama `main`. **801 tests** (`cargo test --workspace`), `cargo clippy --workspace
 --all-targets` sin advertencias, `cargo fmt --check` limpio.
 
-Versión en el árbol: **1.5.0** (kitty graphics completo y reenvío del ratón). Quedan pendientes de commitear el
-`pkgver` del PKGBUILD y el borrado del enlace en `uninstall.sh`, y después el tag `v1.4.0`
-sobre el último de esos commits, para que `git verify-tag v$pkgver` describa el árbol que
+Versión en el árbol: **1.6.0** (identidad del terminal con XTVERSION y `TERM_PROGRAM`,
+transportes de fichero de kitty leídos bajo política y placeholders Unicode). El `pkgver`
+del PKGBUILD ya está en 1.6.0; queda etiquetar `v1.6.0` sobre el commit de release, para que
+`git verify-tag v$pkgver` describa el árbol que
 el paquete compila. Cada release lleva su sección en `CHANGELOG.md` y el tag
 apunta al commit que la contiene; la instalación por versión
 (`./scripts/setup.sh --version vX.Y.Z`) verifica y no mueve el checkout, así que el

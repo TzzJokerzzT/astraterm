@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.6.0] - 2026-12-08
+
 ### Added
 
 - **A Unicode placeholder placement is accepted instead of refused.** Kitty's
@@ -74,6 +76,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   pixels, its registration and its virtual placements, and leaving every other image's
   placements where they were — an anchor that arrives afterwards is not superseded, so
   the order the client declares them in decides.
+- **A placeholder cell whose high byte is not a byte draws nothing.** The third
+  diacritic carries the most significant byte of the image id, and the vendored table has
+  297 entries, so a cell can name index 296 — a valid diacritic that is not a byte.
+  Shifted into the top byte of a `u32` it wrapped into a different image id, and that cell
+  drew another image's pixels instead of nothing, the one place a malformed cell could
+  show the wrong picture. A cell whose high byte is past 255 now resolves to no image. No
+  client that sends a 24-bit id reaches it; the byte stream does.
 
 ## [1.5.0] - 2026-12-03
 
