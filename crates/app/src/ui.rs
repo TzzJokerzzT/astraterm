@@ -25,10 +25,10 @@ use astraterm_terminal::TerminalEngine;
 use astraterm_terminal::image::{
     ImagePlacement, ImageProtocol, ImageStore, SourceRect, VirtualPlacement,
 };
-use astraterm_terminal::kitty_diacritics;
 use astraterm_terminal::image_decode::{
     DecodeLimits, Decoded, DeleteSelector, ImageDecoder, PlacementHints,
 };
+use astraterm_terminal::kitty_diacritics;
 use astraterm_terminal::snapshot::{CellSnapshot, RowSnapshot, Snapshot, SnapshotColor};
 use astraterm_workspace::tree::SplitId;
 use astraterm_workspace::{LayoutConfig, Pane, Tab, WindowState};
@@ -1508,7 +1508,8 @@ impl WindowUi {
             let Some(&(placement, texture, pixels)) = placeholders.get(&cell.image_id) else {
                 continue;
             };
-            if let Some(item) = placeholder_item(cell, row, column, placement, texture, pixels, grid)
+            if let Some(item) =
+                placeholder_item(cell, row, column, placement, texture, pixels, grid)
             {
                 layered.push((0, item));
             }
@@ -5028,7 +5029,8 @@ mod tests {
             let Some(&(placement, texture, pixels)) = placeholders.get(&cell.image_id) else {
                 continue;
             };
-            if let Some(item) = placeholder_item(cell, row, column, placement, texture, pixels, grid)
+            if let Some(item) =
+                placeholder_item(cell, row, column, placement, texture, pixels, grid)
             {
                 items.push(item);
             }
@@ -5476,6 +5478,55 @@ mod tests {
             1,
             "the anchored image is still there beside the grid"
         );
+    }
+
+    #[test]
+    fn a_virtual_placement_declared_before_an_anchor_does_not_supersede_it() {
+        // S5 with S9, reverse order: the rule is one-directional. A virtual placement
+        // recorded first forgets nothing (there is no anchor yet), and the anchor that
+        // arrives afterwards is kept and drawn beside the grid. Pins today's behaviour.
+        let mut engine = image_engine();
+        let mut images = SessionImages::new(SessionId::from_raw(88), engine.line_range().0);
+
+        engine.process(&kitty_zeros_as("t", 16, 32, "i=7"));
+        engine.process(&kitty_virtual_placement(7, "c=2,r=1"));
+        images.intake(&mut engine, image_metrics(), true);
+        engine.process(b"\x1b_Ga=p,i=7\x1b\\");
+        images.intake(&mut engine, image_metrics(), true);
+        assert_eq!(
+            images.items().count(),
+            1,
+            "the later anchor is not superseded"
+        );
+        assert_eq!(images.dropped_anchors(), 0, "nothing was superseded");
+
+        engine.process(placeholder_cell(7, &[0, 0, 0]).as_bytes());
+        let snapshot = engine.snapshot();
+        assert_eq!(placeholder_items(&snapshot, &images, image_grid()).len(), 1);
+    }
+
+    #[test]
+    fn a_superseded_image_draws_again_on_a_later_placement_and_loses_its_bytes_to_a_delete() {
+        // S9.2: the supersede took the anchor, not the image. A later `a=p` draws the
+        // same pixels without retransmitting, and `d=i` still releases them.
+        let mut engine = image_engine();
+        let mut images = SessionImages::new(SessionId::from_raw(89), engine.line_range().0);
+
+        engine.process(&kitty_zeros_as("t", 16, 32, "i=7"));
+        engine.process(b"\x1b_Ga=p,i=7\x1b\\");
+        images.intake(&mut engine, image_metrics(), true);
+        engine.process(&kitty_virtual_placement(7, "c=2,r=1"));
+        images.intake(&mut engine, image_metrics(), true);
+        assert_eq!(images.items().count(), 0);
+
+        engine.process(b"\x1b_Ga=p,i=7\x1b\\");
+        images.intake(&mut engine, image_metrics(), true);
+        assert_eq!(images.items().count(), 1, "the pixels were kept");
+
+        engine.process(&kitty_delete(7));
+        images.intake(&mut engine, image_metrics(), true);
+        assert_eq!(images.items().count(), 0, "d=i still releases the bytes");
+        assert!(images.virtual_placements().is_empty());
     }
 
     #[test]

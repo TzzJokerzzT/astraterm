@@ -66,12 +66,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   a placement with no `p=` behaves as it always did, `d=i` without one still releases the
   image and its bytes, `d=a` still clears everything, and the dropped-anchor counter still
   counts the anchors a delete stopped drawing.
-- **A virtual placement supersedes the anchored placements of its image.** A client that
+- **A virtual placement supersedes the anchors its image already had.** A client that
   declares an image virtual (`a=p,U=1`) is saying its Unicode placeholder cells draw it,
   but an anchor of the same image stayed registered, so the picture was drawn twice at
   two scales — the anchor and the cell grid over one another. Recording the virtual
-  placement now forgets that image's anchors, keeping its pixels, its registration and
-  its virtual placements, and leaving every other image's placements where they were.
+  placement now forgets the anchors of that image that are already there, keeping its
+  pixels, its registration and its virtual placements, and leaving every other image's
+  placements where they were — an anchor that arrives afterwards is not superseded, so
+  the order the client declares them in decides.
 
 ## [1.5.0] - 2026-12-03
 
