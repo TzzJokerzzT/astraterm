@@ -3293,12 +3293,22 @@ impl SessionImages {
     /// an image the registry never received has nothing to refer to, so it is
     /// discarded and the caller counts it (S3.4).
     fn record_virtual(&mut self, image_id: u32, hints: PlacementHints) -> bool {
-        self.store.place_virtual(VirtualPlacement {
+        let recorded = self.store.place_virtual(VirtualPlacement {
             image_id,
             placement_id: hints.placement_id,
             columns: hints.columns,
             rows: hints.rows,
-        })
+        });
+        if recorded {
+            // S9: a client that declares the image virtual is saying its cells draw it
+            // now, so an anchor of the same image would show the same picture twice, at
+            // two scales, one over the other. Only that image's anchors go: the pixels,
+            // the registration and the virtual placements stay, and no other image is
+            // touched. Those anchors were drawn, so they are counted the way every other
+            // removed placement is.
+            self.dropped += self.store.forget_anchored_placements(image_id);
+        }
+        recorded
     }
 
     /// Drops the anchors when the screen underneath them changed.
@@ -5379,6 +5389,92 @@ mod tests {
             snapshot.lines[0].text().trim_end(),
             "beforeafter",
             "the grid is exactly the text, with nothing drawn over it"
+        );
+    }
+
+    #[test]
+    fn a_virtual_placement_supersedes_the_anchors_of_its_image() {
+        // S5 with S9: `a=p,U=1` is the client saying the image is now drawn by the
+        // cells that name it. An anchor of the same image would draw the same pixels a
+        // second time, at another scale, over the grid — the picture twice, which is
+        // the bug this rule removes.
+        let mut engine = image_engine();
+        let mut images = SessionImages::new(SessionId::from_raw(86), engine.line_range().0);
+
+        engine.process(&kitty_zeros_as("t", 16, 32, "i=7"));
+        engine.process(b"\x1b_Ga=p,i=7\x1b\\");
+        images.intake(&mut engine, image_metrics(), true);
+        assert_eq!(
+            images.items().count(),
+            1,
+            "the anchored placement draws the image once"
+        );
+
+        engine.process(&kitty_virtual_placement(7, "c=2,r=1"));
+        assert_eq!(
+            images.intake(&mut engine, image_metrics(), true),
+            0,
+            "a virtual placement anchors nothing"
+        );
+        assert_eq!(
+            images.items().count(),
+            0,
+            "the anchored placement of that image is gone"
+        );
+        assert_eq!(
+            images.dropped_anchors(),
+            1,
+            "the anchor it superseded was drawn before, so it is counted like any drop"
+        );
+        let text = format!(
+            "{}{}",
+            placeholder_cell(7, &[0, 0, 0]),
+            placeholder_cell(7, &[0, 1]),
+        );
+        engine.process(text.as_bytes());
+        let snapshot = engine.snapshot();
+        assert_eq!(
+            placeholder_items(&snapshot, &images, image_grid()).len(),
+            2,
+            "the placeholder grid is what draws the picture now, one slice per cell"
+        );
+    }
+
+    #[test]
+    fn a_virtual_placement_leaves_the_anchors_of_other_images_alone() {
+        // S9: the rule names one image. A second image's placements, and the virtual
+        // placements of the first, are not part of what a `U=1` supersedes, so an
+        // anchor beside a placeholder grid still draws.
+        let mut engine = image_engine();
+        let mut images = SessionImages::new(SessionId::from_raw(87), engine.line_range().0);
+
+        engine.process(&kitty_zeros_as("t", 16, 16, "i=7"));
+        engine.process(&kitty_zeros_as("t", 16, 16, "i=8"));
+        engine.process(b"\x1b_Ga=p,i=7\x1b\\");
+        images.intake(&mut engine, image_metrics(), true);
+        let anchored = images.items().next().expect("image 7 is anchored").1;
+
+        engine.process(&kitty_virtual_placement(8, "c=1,r=1"));
+        images.intake(&mut engine, image_metrics(), true);
+        let surviving: Vec<u64> = images.items().map(|(_, id, _)| id).collect();
+        assert_eq!(
+            surviving,
+            [anchored],
+            "image 7 keeps its anchor, and image 8 gained none"
+        );
+        assert_eq!(images.dropped_anchors(), 0, "nothing was superseded");
+
+        engine.process(placeholder_cell(8, &[0, 0, 0]).as_bytes());
+        let snapshot = engine.snapshot();
+        assert_eq!(
+            placeholder_items(&snapshot, &images, image_grid()).len(),
+            1,
+            "image 8 draws through its placeholder cell"
+        );
+        assert_eq!(
+            images.items().count(),
+            1,
+            "the anchored image is still there beside the grid"
         );
     }
 

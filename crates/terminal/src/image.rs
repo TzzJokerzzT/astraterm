@@ -1056,6 +1056,25 @@ impl ImageStore {
             .retain(|placement| placement.image_id != image_id);
     }
 
+    /// Drops every anchored placement of `image_id` and returns how many it removed
+    /// (S5, S9).
+    ///
+    /// A kitty `a=p,U=1` says the cells that name the image draw it from now on, so an
+    /// anchor of the same image is not a second layer of the picture but the same
+    /// picture asked for twice: kept, it would show the image at two scales, one over
+    /// the other. Only the anchoring goes — the image keeps its bytes, its registration
+    /// and its virtual placements, and every other image keeps all of its placements.
+    /// An id the registry does not hold removes nothing.
+    pub fn forget_anchored_placements(&mut self, image_id: u32) -> usize {
+        let Some(index) = self.position(image_id) else {
+            return 0;
+        };
+        let placements = &mut self.images[index].placements;
+        let removed = placements.len();
+        placements.clear();
+        removed
+    }
+
     /// Drops every virtual placement and keeps the registered images (S9).
     ///
     /// This is the session policy — `terminal.images` was turned off — and not one of
@@ -1622,6 +1641,54 @@ mod store_tests {
         store.clear_virtual_placements();
         assert!(store.virtual_placements().is_empty());
         assert_eq!(store.len(), 1, "the registered image is untouched");
+    }
+
+    #[test]
+    fn a_virtual_placement_supersedes_the_anchors_of_its_image() {
+        // S5 with S9: once the cells of an image draw it, an anchor of that image draws
+        // the same picture a second time, at another scale. Forgetting the anchors keeps
+        // the image, its bytes and its virtual placement, and touches no other image.
+        let mut store = ImageStore::new(1024);
+        assert!(store.insert(Some(7), 64, placement(1)));
+        assert!(store.place(7, placement(2)));
+        assert!(store.insert(Some(9), 32, placement(3)));
+        assert!(store.place(9, placement(4)));
+        assert!(store.place_virtual(virtual_placement(7, None)));
+        let bytes = store.total_bytes();
+
+        assert_eq!(
+            store.forget_anchored_placements(7),
+            2,
+            "both anchors of image 7 went"
+        );
+        assert_eq!(
+            store.images()[0].placements,
+            Vec::new(),
+            "the image draws through its placeholder cells now"
+        );
+        assert_eq!(
+            store.virtual_placements(),
+            [virtual_placement(7, None)],
+            "the prototype the cells refer to stays"
+        );
+        assert_eq!(store.len(), 2, "the image is still registered");
+        assert_eq!(
+            store.total_bytes(),
+            bytes,
+            "its pixels were never part of the placement"
+        );
+        assert_eq!(
+            store.images()[1].placements,
+            vec![placement(3), placement(4)],
+            "another image's placements are untouched"
+        );
+
+        assert_eq!(
+            store.forget_anchored_placements(11),
+            0,
+            "an unknown image removes nothing"
+        );
+        assert_eq!(store.images()[1].placements, vec![placement(3), placement(4)]);
     }
 }
 
