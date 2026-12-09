@@ -1,7 +1,7 @@
 # Status
 
-**Usable: a real terminal with native tabs and splits.** Version **1.4.0**. The
-whole stack is implemented and covered by **801 automated tests**
+**Usable: a real terminal with native tabs and splits.** Version **1.6.0**. The
+whole stack is implemented and covered by **938 automated tests**
 (`cargo test --workspace`) plus manual verification on Wayland/Hyprland with
 Neovim, zsh and the Omarchy prompt:
 
@@ -21,7 +21,32 @@ Neovim, zsh and the Omarchy prompt:
 Build, run and packaging instructions live in the [README](../README.md); this
 page records the state and the numbers.
 
-## What 1.1 to 1.4 added
+## What 1.1 to 1.6 added
+
+- **The terminal answers who it is (1.6.0).** The XTVERSION query (`CSI > q`, and the
+  `CSI > Ps q` form some clients send) is answered with `DCS >| AstraTerm(<version>) ST`
+  by the scanner in front of the VT parser, and every child environment carries
+  `TERM_PROGRAM=AstraTerm` and `TERM_PROGRAM_VERSION`. A client that asks before it trusts
+  a capability — image viewers first — now gets an answer instead of silence, which is
+  what made `snacks.nvim` conclude this terminal draws no images.
+- **An image can name a file, read only under a policy (1.6.0).** The kitty `t=f` and
+  `t=t` transports carry the base64 of a path instead of pixels, which is the form
+  `snacks.nvim` sends for a local image. The path is read only when it has no NUL, is at
+  most 4096 bytes, is absolute and carries no `..` component; the descriptor is opened
+  `O_NOFOLLOW`, `O_CLOEXEC` and `O_NONBLOCK` and then `fstat`ed, so a symlink, a FIFO, a
+  device or a directory is refused without being read, and the size is capped at 8 MiB
+  both from `fstat` and one byte past that cap during the read. The declared `f=` is
+  ignored and the bytes are sniffed, so only a format the decoder already accepts
+  decodes. Nothing is fetched, and the one file removed is a `t=t` temporary file that
+  resolves inside the temp directory or `$XDG_RUNTIME_DIR`. That filesystem work runs on
+  a worker the caller waits at most 100 ms for, with at most two reads in flight across
+  the process. The policy itself is written out in [docs/SECURITY.md](SECURITY.md).
+- **Unicode placeholders (1.6.0).** `a=p` with `U=1` records a virtual placement and
+  draws nothing by itself; the cells carrying `U+10EEEE` draw the image slice they name —
+  row, column and the id's most significant byte in the diacritics, the image id in the
+  foreground colour — and never reach the text shaper, which is what used to freeze the
+  renderer on such a grid. A virtual placement supersedes the anchors its image already
+  had, so the image is not drawn twice.
 
 - **A window for password and passphrase prompts (1.4.0).** `ssh`, `ssh-add`,
   `sudo -A` and `git` ask through the askpass protocol, and AstraTerm answers with an
