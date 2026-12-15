@@ -7,6 +7,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.8.0] - 2026-12-15
+
+### Added
+
+- **Full 29-field theme editor and native interactive colour picker.** `Colours & themes`
+  in the Settings panel (`Ctrl+,`) now renders a two-column native `wgpu` interface
+  listing all 29 palette fields grouped under *Core & Chrome (13)*, *ANSI Normal (0–7)*,
+  and *ANSI Bright (8–15)* beside a live 2D saturation/brightness square, *Current* vs.
+  *Original* comparison card, editable HEX bar with *Copy* and single-field *Revert*,
+  switchable `RGB` / `HSV` / `HSL` gradient sliders (`<` / `>`, drag, or `Shift`+arrow),
+  a horizontal Hue spectrum bar, and a clickable 16-tile ANSI quick-swatch strip,
+  with live preview over the open terminal, clickable section tabs across all settings
+  pages, mouse wheel scrolling, and *Save custom theme* (`Ctrl+S`) / *Reset theme* (`Ctrl+R`).
+- **`Rgb` HSV and HSL colour conversions.** `crates/config/src/palette.rs` adds
+  `to_hsv`, `from_hsv`, `to_hsl`, and `from_hsl` while preserving the chosen Hue across
+  pure black, white, and neutral grays in the picker.
+
+### Fixed
+
+- **Opening local files and filesystem paths on `Ctrl+Click` and Quick Hints.** Clicking
+  a link or selecting a hint now resolves both web URLs and existing local targets —
+  including local `file://` URIs (`OSC 8` or plain text), absolute/`~/...` paths, and
+  relative tokens or `:line[:col]` / `#L...` paths anchored against the pane's live `/proc`
+  working directory — launching them via single-argument `xdg-open` without a shell
+  while continuing to refuse remote `file://` hosts and unsafe `OSC 8` schemes.
+
 ## [1.7.0] - 2026-12-15
 
 ### Added

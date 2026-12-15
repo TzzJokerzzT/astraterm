@@ -1,7 +1,7 @@
 # Status
 
-**Usable: a real terminal with native tabs and splits.** Version **1.7.0**. The
-whole stack is implemented and covered by **988 automated tests**
+**Usable: a real terminal with native tabs and splits.** Version **1.8.0**. The
+whole stack is implemented and covered by **993 automated tests**
 (`cargo test --workspace`) plus manual verification on Wayland/Hyprland with
 Neovim, zsh and the Omarchy prompt:
 
@@ -21,7 +21,7 @@ Neovim, zsh and the Omarchy prompt:
 Build, run and packaging instructions live in the [README](../README.md); this
 page records the state and the numbers.
 
-## What 1.1 to 1.7 added
+## What 1.1 to 1.8 added
 
 - **The terminal answers who it is (1.6.0).** The XTVERSION query (`CSI > q`, and the
   `CSI > Ps q` form some clients send) is answered with `DCS >| AstraTerm(<version>) ST`
