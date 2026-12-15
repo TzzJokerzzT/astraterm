@@ -16,6 +16,7 @@ mod prefs;
 mod prompt;
 mod ui;
 mod word;
+mod workspaces;
 
 use anyhow::Context;
 use clap::Parser;

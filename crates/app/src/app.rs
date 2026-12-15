@@ -49,6 +49,7 @@ use crate::ui::{
     PendingAction, RenameOverlay, SessionImages, WindowUi, closes_floating, divider_drag_at,
     open_clicked_url, plan_exit_cleanup, plan_floating_press, split_lands_in_floating,
 };
+use crate::workspaces::{self, WorkspacesMode, WorkspacesOverlay};
 
 /// Selection the explicit copy and the keyboard paste always use.
 ///
@@ -306,6 +307,8 @@ pub struct Application {
     last_draw: Option<Instant>,
     /// Idle work is owed a frame the budget deferred, so the next pass draws it.
     idle_pending: bool,
+    /// Name of the currently active saved workspace, if any.
+    active_workspace: Option<String>,
 }
 
 impl Application {
@@ -403,6 +406,7 @@ impl Application {
             bell: astraterm_platform::bell::Bell::detect(),
             last_draw: None,
             idle_pending: false,
+            active_workspace: None,
         })
     }
 
@@ -526,6 +530,7 @@ impl Application {
             config,
             metrics,
         );
+        ui.active_workspace = self.active_workspace.clone();
         for pane in ui.panes.keys().copied().collect::<Vec<_>>() {
             if let Some(session) = self.sessions.for_pane(pane) {
                 ui.session_bindings.insert(pane, session.id);
@@ -1589,6 +1594,7 @@ impl Application {
             AppCommand::MovePaneToNewTab => self.move_pane_to_new_tab(window_id),
             AppCommand::TogglePaneFloating => self.toggle_pane_floating(window_id),
             AppCommand::ToggleBroadcast => self.toggle_broadcast(window_id),
+            AppCommand::OpenWorkspaces => self.open_workspaces_overlay(window_id),
         }
 
         // Any command can move the focus, the cursor, the split rectangles or the cell
@@ -2988,6 +2994,138 @@ impl Application {
         }
     }
 
+    fn save_workspace_by_name(&mut self, raw: &str) -> Result<String, String> {
+        let name = workspaces::sanitize_workspace_name(raw)?;
+        let snapshot = workspace_snapshot(&self.windows)
+            .ok_or_else(|| "no open windows to save".to_owned())?;
+        workspaces::save_named_workspace(&self.state_paths.workspaces_dir(), &name, &snapshot)?;
+        self.active_workspace = Some(name.clone());
+        for ui in self.windows.values_mut() {
+            ui.active_workspace = Some(name.clone());
+            ui.window.request_redraw();
+        }
+        Ok(name)
+    }
+
+    fn delete_workspace_by_name(&mut self, raw: &str) -> Result<String, String> {
+        let name = workspaces::sanitize_workspace_name(raw)?;
+        workspaces::delete_named_workspace(&self.state_paths.workspaces_dir(), &name)?;
+        if self.active_workspace.as_deref() == Some(name.as_str()) {
+            self.active_workspace = None;
+            for ui in self.windows.values_mut() {
+                ui.active_workspace = None;
+                ui.window.request_redraw();
+            }
+        }
+        Ok(name)
+    }
+
+    fn switch_workspace(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        raw: &str,
+    ) -> Result<String, String> {
+        let name = workspaces::sanitize_workspace_name(raw)?;
+        let snapshot = workspaces::load_named_workspace(&self.state_paths.workspaces_dir(), &name)?;
+        if snapshot.windows.is_empty() {
+            return Err(format!("workspace `{name}` contains no windows"));
+        }
+
+        if let Some(current) = self.active_workspace.clone()
+            && current != name
+            && let Some(current_snap) = workspace_snapshot(&self.windows)
+            && let Err(error) = workspaces::save_named_workspace(
+                &self.state_paths.workspaces_dir(),
+                &current,
+                &current_snap,
+            )
+        {
+            tracing::warn!(workspace = %current, error = %error, "could not auto-save workspace before switch");
+        }
+
+        let Some(primary_id) = self.focused.or_else(|| self.windows.keys().next().copied()) else {
+            return Err("no open window to restore workspace into".to_owned());
+        };
+
+        // Close secondary windows first so the primary window keeps the event loop alive.
+        let extra_ids: Vec<WinitWindowId> = self
+            .windows
+            .keys()
+            .copied()
+            .filter(|id| *id != primary_id)
+            .collect();
+        for id in extra_ids {
+            if let Some(ui) = self.windows.remove(&id) {
+                let sessions: Vec<SessionId> = ui.session_bindings.values().copied().collect();
+                for session in sessions {
+                    self.sessions.close(session);
+                    self.last_notification.remove(&session);
+                    self.images.remove(&session);
+                }
+                self.focused_windows.remove(&id);
+                ui.window.set_visible(false);
+                drop(ui);
+            }
+        }
+
+        let config = self.effective_config();
+        let Some((metrics, grid, old_sessions)) = self.windows.get(&primary_id).map(|ui| {
+            let metrics = ui.metrics;
+            let grid = ui.grid_size(ui.terminal_rect());
+            let old_sessions: Vec<SessionId> = ui.session_bindings.values().copied().collect();
+            (metrics, grid, old_sessions)
+        }) else {
+            return Err("primary window vanished during workspace switch".to_owned());
+        };
+        for session in old_sessions {
+            self.sessions.close(session);
+            self.last_notification.remove(&session);
+            self.images.remove(&session);
+        }
+
+        let (workspace, panes) =
+            self.restored_window_workspace(&snapshot.windows[0], &config, metrics, grid);
+        let mut bindings = BTreeMap::new();
+        for pane in panes.keys().copied() {
+            if let Some(session) = self.sessions.for_pane(pane) {
+                bindings.insert(pane, session.id);
+            }
+        }
+        self.with_window(primary_id, |ui| {
+            ui.workspace = workspace;
+            ui.panes = panes;
+            ui.session_bindings = bindings;
+            ui.searches.clear();
+            ui.broadcast_tabs.clear();
+            ui.floating = None;
+            ui.overlay = Overlay::None;
+            ui.active_workspace = Some(name.clone());
+            ui.window.focus_window();
+            ui.window.request_redraw();
+        });
+        self.sync_sizes(primary_id);
+
+        for ws in &snapshot.windows[1..] {
+            if let Err(error) = self.create_window_from_snapshot(event_loop, Some(ws)) {
+                tracing::warn!(error = %error, "could not restore additional workspace window");
+            }
+        }
+
+        self.active_workspace = Some(name.clone());
+        for ui in self.windows.values_mut() {
+            ui.active_workspace = Some(name.clone());
+        }
+        self.focused = Some(primary_id);
+        self.persist_workspace();
+        self.refresh_titles();
+        self.with_window(primary_id, |ui| {
+            ui.set_status(format!("workspace: {name}"));
+        });
+        Ok(name)
+    }
+
+    // --- Input ---------------------------------------------------------------
+
     fn handle_key(
         &mut self,
         event_loop: &ActiveEventLoop,
@@ -3007,18 +3145,255 @@ impl Application {
             Overlay::Settings(_) => 2,
             Overlay::Confirm(_) => 3,
             Overlay::Rename(_) => 4,
+            Overlay::Workspaces(_) => 9,
         });
         match overlay {
             Some(2) => self.handle_settings_key(window_id, event),
             Some(3) => self.handle_confirm_key(event_loop, window_id, event),
             Some(1) => self.handle_search_key(window_id, event),
             Some(4) => self.handle_rename_key(window_id, event),
+            Some(9) => self.handle_workspaces_key(event_loop, window_id, event),
             _ => self.handle_terminal_key(event_loop, window_id, event),
         }
         // A key can move the cursor through the child's echo (which arrives as output),
         // through a shortcut that switched pane or tab, or through a scroll; the area
         // is re-derived here and sent only if the cell actually changed.
         self.sync_ime_area(window_id);
+    }
+
+    fn open_workspaces_overlay(&mut self, window_id: WinitWindowId) {
+        let items = workspaces::list_workspaces(
+            &self.state_paths.workspaces_dir(),
+            self.active_workspace.as_deref(),
+        );
+        let active = self.active_workspace.clone();
+        self.with_window(window_id, |ui| {
+            let mut overlay = WorkspacesOverlay::new(active, items);
+            let line_height = (ui.metrics.height as f32 * 1.35).max(1.0) as u32;
+            let card_height = (ui.size.height.saturating_sub(32)) as f32 * 0.72;
+            let rows = ((card_height as u32).saturating_sub(line_height * 4 + 32)
+                / line_height.max(1)) as usize;
+            overlay.set_visible_rows(rows.clamp(4, 14));
+            ui.overlay = Overlay::Workspaces(overlay);
+            ui.window.request_redraw();
+        });
+    }
+
+    fn handle_workspaces_key(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        window_id: WinitWindowId,
+        event: &winit::event::KeyEvent,
+    ) {
+        use winit::keyboard::{Key, NamedKey as WK};
+
+        let is_save_prompt = self.windows.get(&window_id).is_some_and(|ui| {
+            matches!(
+                ui.overlay,
+                Overlay::Workspaces(WorkspacesOverlay {
+                    mode: WorkspacesMode::SavePrompt { .. },
+                    ..
+                })
+            )
+        });
+
+        if is_save_prompt {
+            match &event.logical_key {
+                Key::Named(WK::Escape) => {
+                    self.with_window(window_id, |ui| {
+                        if let Overlay::Workspaces(ws) = &mut ui.overlay {
+                            ws.cancel_save_prompt();
+                        }
+                        ui.window.request_redraw();
+                    });
+                }
+                Key::Named(WK::Enter) => {
+                    let raw = self
+                        .windows
+                        .get(&window_id)
+                        .and_then(|ui| match &ui.overlay {
+                            Overlay::Workspaces(WorkspacesOverlay {
+                                mode: WorkspacesMode::SavePrompt { buffer },
+                                ..
+                            }) => Some(buffer.clone()),
+                            _ => None,
+                        })
+                        .unwrap_or_default();
+                    let result = self.save_workspace_by_name(&raw);
+                    let dir = self.state_paths.workspaces_dir();
+                    let active = self.active_workspace.clone();
+                    let items = workspaces::list_workspaces(&dir, active.as_deref());
+                    self.with_window(window_id, |ui| {
+                        if let Overlay::Workspaces(ws) = &mut ui.overlay {
+                            ws.cancel_save_prompt();
+                            ws.refresh(active, items);
+                            match result {
+                                Ok(name) => {
+                                    ws.notice = Some((format!("saved workspace `{name}`"), false));
+                                }
+                                Err(err) => {
+                                    ws.notice = Some((err, true));
+                                }
+                            }
+                        }
+                        ui.window.request_redraw();
+                    });
+                }
+                Key::Named(WK::Backspace) => {
+                    self.with_window(window_id, |ui| {
+                        if let Overlay::Workspaces(WorkspacesOverlay {
+                            mode: WorkspacesMode::SavePrompt { buffer },
+                            ..
+                        }) = &mut ui.overlay
+                        {
+                            buffer.pop();
+                        }
+                        ui.window.request_redraw();
+                    });
+                }
+                Key::Character(text)
+                    if self.mods.control_key() && text.eq_ignore_ascii_case("u") =>
+                {
+                    self.with_window(window_id, |ui| {
+                        if let Overlay::Workspaces(WorkspacesOverlay {
+                            mode: WorkspacesMode::SavePrompt { buffer },
+                            ..
+                        }) = &mut ui.overlay
+                        {
+                            buffer.clear();
+                        }
+                        ui.window.request_redraw();
+                    });
+                }
+                Key::Character(text) if !self.mods.control_key() => {
+                    if let Some(ch) = text.chars().next()
+                        && !ch.is_control()
+                    {
+                        self.with_window(window_id, |ui| {
+                            if let Overlay::Workspaces(WorkspacesOverlay {
+                                mode: WorkspacesMode::SavePrompt { buffer },
+                                ..
+                            }) = &mut ui.overlay
+                                && buffer.chars().count() < 64
+                            {
+                                buffer.push(ch);
+                            }
+                            ui.window.request_redraw();
+                        });
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
+
+        enum WsKey {
+            Close,
+            Switch,
+            StartSave,
+            Delete,
+            Move(i32),
+            ClearFilter,
+            Backspace,
+            Char(char),
+        }
+
+        let alt_not_altgr = self.mods.alt_key()
+            && !self.mods.control_key()
+            && !keys::altgr_composition_of(event, self.mods);
+        let key = match &event.logical_key {
+            Key::Named(WK::Escape) => WsKey::Close,
+            Key::Named(WK::Enter) => WsKey::Switch,
+            Key::Named(WK::Delete) => WsKey::Delete,
+            Key::Named(WK::ArrowUp) => WsKey::Move(-1),
+            Key::Named(WK::ArrowDown) => WsKey::Move(1),
+            Key::Named(WK::PageUp) => WsKey::Move(-8),
+            Key::Named(WK::PageDown) => WsKey::Move(8),
+            Key::Named(WK::Backspace) => WsKey::Backspace,
+            Key::Character(text) => {
+                let Some(ch) = text.chars().next() else {
+                    return;
+                };
+                if self.mods.control_key() {
+                    match ch.to_ascii_lowercase() {
+                        's' => WsKey::StartSave,
+                        'd' => WsKey::Delete,
+                        'p' | 'k' => WsKey::Move(-1),
+                        'n' | 'j' => WsKey::Move(1),
+                        'u' => WsKey::ClearFilter,
+                        _ => return,
+                    }
+                } else if alt_not_altgr || ch.is_control() {
+                    return;
+                } else {
+                    WsKey::Char(ch)
+                }
+            }
+            _ => return,
+        };
+
+        enum PendingWsAction {
+            None,
+            Switch(String),
+            Delete(String),
+        }
+
+        let action = self
+            .with_window(window_id, |ui| {
+                let Overlay::Workspaces(ws) = &mut ui.overlay else {
+                    return PendingWsAction::None;
+                };
+                let mut pending = PendingWsAction::None;
+                match key {
+                    WsKey::Close => ui.overlay = Overlay::None,
+                    WsKey::Switch => {
+                        if let Some(selected) = ws.selected_workspace() {
+                            pending = PendingWsAction::Switch(selected.name.clone());
+                            ui.overlay = Overlay::None;
+                        }
+                    }
+                    WsKey::StartSave => ws.start_save_prompt(),
+                    WsKey::Delete => {
+                        if let Some(selected) = ws.selected_workspace() {
+                            pending = PendingWsAction::Delete(selected.name.clone());
+                        }
+                    }
+                    WsKey::Move(delta) => ws.move_selection(delta),
+                    WsKey::ClearFilter => ws.clear_filter(),
+                    WsKey::Backspace => ws.pop_filter(),
+                    WsKey::Char(ch) => ws.push_filter(ch),
+                }
+                ui.window.request_redraw();
+                pending
+            })
+            .unwrap_or(PendingWsAction::None);
+
+        match action {
+            PendingWsAction::None => {}
+            PendingWsAction::Switch(name) => {
+                if let Err(error) = self.switch_workspace(event_loop, &name) {
+                    self.with_window(window_id, |ui| ui.set_status(error));
+                }
+            }
+            PendingWsAction::Delete(name) => {
+                let result = self.delete_workspace_by_name(&name);
+                let dir = self.state_paths.workspaces_dir();
+                let active = self.active_workspace.clone();
+                let items = workspaces::list_workspaces(&dir, active.as_deref());
+                self.with_window(window_id, |ui| {
+                    if let Overlay::Workspaces(ws) = &mut ui.overlay {
+                        ws.refresh(active, items);
+                        match result {
+                            Ok(deleted) => {
+                                ws.notice = Some((format!("deleted workspace `{deleted}`"), false));
+                            }
+                            Err(err) => ws.notice = Some((err, true)),
+                        }
+                    }
+                    ui.window.request_redraw();
+                });
+            }
+        }
     }
 
     fn handle_settings_key(&mut self, window_id: WinitWindowId, event: &winit::event::KeyEvent) {
@@ -3680,6 +4055,7 @@ impl Application {
             ui.overlay,
             Overlay::Confirm(_)
                 | Overlay::Settings(_)
+                | Overlay::Workspaces(_)
         ) {
             return;
         }

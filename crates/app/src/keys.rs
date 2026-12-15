@@ -328,6 +328,7 @@ pub fn command_for(action: ActionId) -> Option<AppCommand> {
         ActionId::MovePaneToNewTab => AppCommand::MovePaneToNewTab,
         ActionId::TogglePaneFloating => AppCommand::TogglePaneFloating,
         ActionId::ToggleBroadcast => AppCommand::ToggleBroadcast,
+        ActionId::Workspaces => AppCommand::OpenWorkspaces,
         ActionId::Quit => AppCommand::Quit,
     })
 }

@@ -402,11 +402,12 @@ pub enum ActionId {
     MovePaneToNewTab,
     TogglePaneFloating,
     ToggleBroadcast,
+    Workspaces,
     Quit,
 }
 
 impl ActionId {
-    pub const ALL: [ActionId; 55] = [
+    pub const ALL: [ActionId; 56] = [
         ActionId::NewTab,
         ActionId::CloseTab,
         ActionId::RenameTab,
@@ -461,6 +462,7 @@ impl ActionId {
         ActionId::MovePaneToNewTab,
         ActionId::TogglePaneFloating,
         ActionId::ToggleBroadcast,
+        ActionId::Workspaces,
         ActionId::Quit,
     ];
 
@@ -521,6 +523,7 @@ impl ActionId {
             ActionId::MovePaneToNewTab => "move-pane-to-new-tab",
             ActionId::TogglePaneFloating => "toggle-pane-floating",
             ActionId::ToggleBroadcast => "toggle-broadcast",
+            ActionId::Workspaces => "workspaces",
             ActionId::Quit => "quit",
         }
     }
@@ -582,6 +585,7 @@ impl ActionId {
             ActionId::MovePaneToNewTab => "Move pane to new tab",
             ActionId::TogglePaneFloating => "Move pane between mosaic and floating",
             ActionId::ToggleBroadcast => "Toggle input broadcast to all panes in tab",
+            ActionId::Workspaces => "Manage named workspaces",
             ActionId::Quit => "Quit",
         }
     }
@@ -664,6 +668,7 @@ pub fn default_keybindings() -> BTreeMap<String, String> {
         (MovePaneToNewTab, "ctrl+shift+m"),
         (TogglePaneFloating, "ctrl+shift+alt+f"),
         (ToggleBroadcast, "ctrl+shift+b"),
+        (Workspaces, "ctrl+alt+w"),
         (Quit, "ctrl+shift+q"),
     ];
     entries
@@ -954,6 +959,7 @@ mod tests {
                 ActionId::ToggleBroadcast,
                 "toggle-broadcast",
             ),
+            ("ctrl+alt+w", ActionId::Workspaces, "workspaces"),
         ];
         for (chord, action, name) in cases {
             assert_eq!(

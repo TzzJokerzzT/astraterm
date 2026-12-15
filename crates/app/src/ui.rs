@@ -35,6 +35,9 @@ use astraterm_workspace::{LayoutConfig, Pane, Tab, WindowState};
 
 use crate::chrome;
 use crate::ime::{self, CursorCell};
+use crate::workspaces::{
+    VISIBLE_ROWS as WORKSPACES_VISIBLE_ROWS, WorkspacesMode, WorkspacesOverlay,
+};
 use winit::dpi::{PhysicalPosition, PhysicalSize};
 use winit::window::Window;
 
@@ -209,6 +212,7 @@ pub enum Overlay {
     Rename(RenameOverlay),
     Settings(Box<SettingsPanel>),
     Confirm(ConfirmDialog),
+    Workspaces(WorkspacesOverlay),
 }
 
 /// Inline rename prompt for the active tab.
@@ -250,6 +254,7 @@ impl std::fmt::Debug for Overlay {
             Overlay::Rename(rename) => write!(f, "Overlay::Rename({:?})", rename.buffer),
             Overlay::Settings(_) => write!(f, "Overlay::Settings"),
             Overlay::Confirm(confirm) => write!(f, "Overlay::Confirm({:?})", confirm.message),
+            Overlay::Workspaces(ws) => write!(f, "Overlay::Workspaces({:?})", ws.query),
         }
     }
 }
@@ -855,6 +860,8 @@ pub struct WindowUi {
     pub searches: BTreeMap<PaneId, SearchOverlay>,
     /// Tabs currently mirroring keyboard and paste input across all their panes.
     pub broadcast_tabs: BTreeSet<TabId>,
+    /// Name of the currently loaded named workspace, if any.
+    pub active_workspace: Option<String>,
     /// The floating terminal, if one was opened in this window.
     pub floating: Option<Floating>,
     /// Last rectangle handed to the platform for the input method's candidate window.
@@ -908,6 +915,7 @@ impl WindowUi {
             session_bindings: BTreeMap::new(),
             searches: BTreeMap::new(),
             broadcast_tabs: BTreeSet::new(),
+            active_workspace: None,
             floating: None,
             last_ime_area: None,
             preedit: None,
@@ -934,6 +942,9 @@ impl WindowUi {
         self.renderer.resize(size);
         self.size = Size::new(size.width.max(1), size.height.max(1));
         self.metrics = self.renderer.cell_metrics();
+        if let Overlay::Workspaces(ws) = &mut self.overlay {
+            ws.set_visible_rows(WORKSPACES_VISIBLE_ROWS);
+        }
         self.window.request_redraw();
     }
 
@@ -1942,6 +1953,9 @@ impl WindowUi {
 
         // Left: what the focused session is doing.
         let mut parts: Vec<String> = Vec::new();
+        if let Some(name) = &self.active_workspace {
+            parts.push(format!("ws:{name}"));
+        }
         if self.is_broadcasting() {
             parts.push("BROADCAST".to_owned());
         }
@@ -2185,7 +2199,214 @@ impl WindowUi {
             Overlay::Settings(panel) => {
                 self.compose_settings(scene, panel, sessions);
             }
+            Overlay::Workspaces(ws) => {
+                self.compose_workspaces(scene, ws);
+            }
         }
+    }
+
+    fn compose_workspaces(&self, scene: &mut Scene, ws: &WorkspacesOverlay) {
+        scene.push_quad(
+            Rect::new(0, 0, self.size.width, self.size.height),
+            self.theme.palette.background,
+            0.74,
+        );
+
+        let width = (self.size.width as f32 * 0.62).clamp(440.0, 820.0) as u32;
+        let line_height = (self.metrics.height as f32 * 1.35).max(1.0) as u32;
+        let row_count = ws.visible_rows;
+        let height = (line_height * (row_count as u32 + 4) + 32)
+            .min(self.size.height.saturating_sub(32))
+            .max(line_height * 5);
+        let rect = Rect::new(
+            (self.size.width.saturating_sub(width) / 2) as i32,
+            (self.size.height.saturating_sub(height) / 2) as i32,
+            width,
+            height,
+        );
+
+        scene.push_quad(rect, self.theme.palette.tab_bar_background, 0.99);
+        scene.push_quad(
+            Rect::new(rect.x, rect.y, rect.width, 2),
+            self.theme.palette.accent,
+            1.0,
+        );
+
+        let pad_x = rect.x + 14;
+        let inner_width = rect.width.saturating_sub(28);
+        let header_y = rect.y + 10;
+        let header_rect = Rect::new(pad_x, header_y, inner_width, line_height);
+
+        let header_title = match &ws.active {
+            Some(name) => format!("Workspaces  ·  active: {name}"),
+            None => "Workspaces".to_owned(),
+        };
+        scene.push_text(TextItem::plain(
+            1_950_000,
+            (pad_x as f32, header_y as f32),
+            self.fit_label(&header_title, inner_width.saturating_sub(64)),
+            paint::rgba(self.theme.palette.accent, 1.0),
+            header_rect,
+        ));
+        let count_text = format!("{}/{}", ws.filtered.len(), ws.items.len());
+        let count_width = count_text.chars().count() as f32 * self.metrics.width;
+        scene.push_text(TextItem::plain(
+            1_950_001,
+            (
+                (rect.right() as f32 - 14.0 - count_width).max(pad_x as f32),
+                header_y as f32,
+            ),
+            count_text,
+            paint::rgba(self.theme.palette.tab_inactive_foreground, 1.0),
+            header_rect,
+        ));
+
+        let input_y = header_y + line_height as i32 + 2;
+        let input_rect = Rect::new(pad_x, input_y, inner_width, line_height);
+        let (input_text, input_color) = match &ws.mode {
+            WorkspacesMode::SavePrompt { buffer } => (
+                format!("save workspace as: {}▏", buffer),
+                self.theme.palette.accent,
+            ),
+            WorkspacesMode::Browse => {
+                if ws.query.is_empty() {
+                    (
+                        "filter: type to search saved workspaces…".to_owned(),
+                        self.theme.palette.tab_inactive_foreground,
+                    )
+                } else {
+                    (
+                        format!("filter: {}▏", ws.query),
+                        self.theme.palette.tab_active_foreground,
+                    )
+                }
+            }
+        };
+        scene.push_text(TextItem::plain(
+            1_950_002,
+            (pad_x as f32, input_y as f32),
+            self.fit_label(&input_text, inner_width),
+            paint::rgba(input_color, 1.0),
+            input_rect,
+        ));
+
+        let banner_y = input_y + line_height as i32;
+        let banner_rect = Rect::new(pad_x, banner_y, inner_width, line_height);
+        let (banner_text, banner_color) = match (&ws.mode, &ws.notice) {
+            (WorkspacesMode::SavePrompt { .. }, _) => (
+                "Enter saves current windows/tabs/cwds · Esc cancels".to_owned(),
+                self.theme.palette.tab_inactive_foreground,
+            ),
+            (WorkspacesMode::Browse, Some((msg, true))) => {
+                (msg.clone(), astraterm_config::Rgb::new(0xe0, 0x6c, 0x75))
+            }
+            (WorkspacesMode::Browse, Some((msg, false))) => {
+                (msg.clone(), self.theme.palette.accent)
+            }
+            (WorkspacesMode::Browse, None) => (
+                "Select a workspace and press Enter, or Ctrl+S to save current layout".to_owned(),
+                self.theme.palette.tab_inactive_foreground,
+            ),
+        };
+        scene.push_text(TextItem::plain(
+            1_950_003,
+            (pad_x as f32, banner_y as f32),
+            self.fit_label(&banner_text, inner_width),
+            paint::rgba(banner_color, 1.0),
+            banner_rect,
+        ));
+
+        let sep_y = banner_y + line_height as i32 + 2;
+        scene.push_quad(
+            Rect::new(rect.x + 8, sep_y, rect.width.saturating_sub(16), 1),
+            self.theme.palette.pane_border,
+            1.0,
+        );
+
+        let list_top = sep_y + 6;
+        let footer_height = line_height as i32 + 8;
+        let max_visible = ((rect.bottom() - footer_height - list_top).max(0) as u32
+            / line_height.max(1)) as usize;
+        let visible = max_visible.clamp(1, ws.visible_rows);
+
+        if ws.filtered.is_empty() {
+            scene.push_text(TextItem::plain(
+                1_950_004,
+                (pad_x as f32, list_top as f32),
+                "No saved workspaces yet — press Ctrl+S to save the current session".to_owned(),
+                paint::rgba(self.theme.palette.tab_inactive_foreground, 1.0),
+                rect,
+            ));
+        } else {
+            for (slot, &idx) in ws.filtered.iter().enumerate().skip(ws.scroll).take(visible) {
+                let display_row = slot - ws.scroll;
+                let y = list_top + display_row as i32 * line_height as i32;
+                let item = &ws.items[idx];
+                let is_selected = slot == ws.selected;
+                let row_rect = Rect::new(rect.x + 8, y, rect.width.saturating_sub(16), line_height);
+
+                if is_selected {
+                    scene.push_quad(row_rect, self.theme.palette.tab_active_background, 1.0);
+                    scene.push_quad(
+                        Rect::new(row_rect.x, row_rect.y, TAB_INDICATOR_WIDTH, row_rect.height),
+                        self.theme.palette.accent,
+                        1.0,
+                    );
+                }
+
+                let meta = format!(
+                    "{}w · {}t · {}p{}",
+                    item.windows,
+                    item.tabs,
+                    item.panes,
+                    if item.active { "  (active)" } else { "" }
+                );
+                let meta_width = meta.chars().count() as f32 * self.metrics.width;
+                let left_budget = (row_rect.width as f32 - meta_width - 32.0).max(0.0) as u32;
+                let text_y =
+                    y as f32 + (line_height.saturating_sub(self.metrics.height) / 2) as f32;
+                let left_color = if is_selected {
+                    self.theme.palette.tab_active_foreground
+                } else {
+                    self.theme.palette.foreground
+                };
+                scene.push_text(TextItem::plain(
+                    1_950_100 + display_row as u64,
+                    ((row_rect.x + 10) as f32, text_y),
+                    self.fit_label(&item.name, left_budget),
+                    paint::rgba(left_color, 1.0),
+                    row_rect,
+                ));
+
+                let meta_color = if item.active || is_selected {
+                    self.theme.palette.accent
+                } else {
+                    self.theme.palette.tab_inactive_foreground
+                };
+                scene.push_text(TextItem::plain(
+                    1_951_000 + display_row as u64,
+                    (
+                        (row_rect.right() as f32 - meta_width - 10.0).max((row_rect.x + 10) as f32),
+                        text_y,
+                    ),
+                    meta,
+                    paint::rgba(meta_color, 1.0),
+                    row_rect,
+                ));
+            }
+        }
+
+        let footer_y = rect.bottom() - line_height as i32 - 4;
+        scene.push_text(TextItem::plain(
+            1_950_005,
+            (pad_x as f32, footer_y as f32),
+            self.fit_label(
+                "Enter switch · Ctrl+S save current · Del delete · ↑/↓ move · Esc close",
+                inner_width,
+            ),
+            paint::rgba(self.theme.palette.tab_inactive_foreground, 1.0),
+            rect,
+        ));
     }
 
     fn compose_settings(

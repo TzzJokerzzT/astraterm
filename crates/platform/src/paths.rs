@@ -39,6 +39,16 @@ impl StatePaths {
         self.root.join("preferences.toml")
     }
 
+    /// Directory that holds named workspace snapshots (`<name>.toml`).
+    pub fn workspaces_dir(&self) -> PathBuf {
+        self.root.join("workspaces")
+    }
+
+    /// Snapshot file path for a named workspace.
+    pub fn named_workspace_file(&self, name: &str) -> PathBuf {
+        self.workspaces_dir().join(format!("{name}.toml"))
+    }
+
     /// Creates the state directory.
     pub fn ensure(&self) -> std::io::Result<()> {
         std::fs::create_dir_all(&self.root)
@@ -55,6 +65,12 @@ mod tests {
         assert!(paths.workspace_file().starts_with("/tmp/astraterm-state"));
         assert!(paths.geometry_file().ends_with("window.toml"));
         assert!(paths.preferences_file().ends_with("preferences.toml"));
+        assert!(paths.workspaces_dir().ends_with("workspaces"));
+        assert!(
+            paths
+                .named_workspace_file("backend")
+                .ends_with("workspaces/backend.toml")
+        );
     }
 
     #[test]
