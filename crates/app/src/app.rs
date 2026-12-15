@@ -28,10 +28,12 @@ use astraterm_terminal::input::{
     self, KeyEventType, MouseEvent, MouseKind, TermKey, encode_key, encode_mouse,
 };
 use astraterm_terminal::snapshot::ModeFlags;
-use astraterm_workspace::snapshot::{WorkspaceSnapshot, restore_window, snapshot_window};
+use astraterm_workspace::snapshot::{
+    WindowSnapshot, WorkspaceSnapshot, restore_window, snapshot_window,
+};
 use astraterm_workspace::{Pane, Tab, WindowState};
 use winit::application::ApplicationHandler;
-use winit::dpi::LogicalSize;
+use winit::dpi::{LogicalSize, PhysicalSize};
 use winit::event::{ElementState, Ime, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, EventLoopProxy};
 use winit::keyboard::ModifiersState;
@@ -362,6 +364,7 @@ impl Application {
         }
         let preferences = Preferences::load(&state_paths.preferences_file());
 
+
         // One worker for every clipboard write, started before the first frame so a
         // selection never has to wait for it.
         let clipboard = Clipboard::detect();
@@ -412,20 +415,52 @@ impl Application {
 
     // --- Window creation -----------------------------------------------------
 
-    fn create_window(&mut self, event_loop: &ActiveEventLoop, restore: bool) -> anyhow::Result<()> {
+    fn load_workspace_snapshot(&self, config: &Config) -> Option<WorkspaceSnapshot> {
+        if !config.workspace.restore_on_startup {
+            return None;
+        }
+        let path = self.state_paths.workspace_file();
+        let text = std::fs::read_to_string(&path).ok()?;
+        match toml::from_str::<WorkspaceSnapshot>(&text) {
+            Ok(snapshot) if !snapshot.windows.is_empty() => Some(snapshot),
+            Ok(_) => None,
+            Err(_) => {
+                tracing::warn!(path = %path.display(), "workspace metadata is invalid; starting fresh");
+                None
+            }
+        }
+    }
+
+    fn create_window_from_snapshot(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        window_snapshot: Option<&WindowSnapshot>,
+    ) -> anyhow::Result<()> {
+        self.create_window_with_profile(event_loop, window_snapshot, None)
+    }
+
+    fn create_window_with_profile(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        window_snapshot: Option<&WindowSnapshot>,
+        profile: Option<ProfileId>,
+    ) -> anyhow::Result<()> {
         let config = self.effective_config();
-        let attributes = PlatformName::apply(Window::default_attributes())
+        let mut attributes = PlatformName::apply(Window::default_attributes())
             .with_title("AstraTerm")
-            .with_inner_size(LogicalSize::new(
-                config.window.width as f64,
-                config.window.height as f64,
-            ))
             .with_maximized(config.window.startup_maximized)
             // Always translucent: the surface alpha mode is fixed at creation, and the
             // painted alpha (from `[window] opacity`) decides how much shows through,
             // so the settings panel can change opacity without a new window.
             .with_transparent(true)
             .with_decorations(config.window.show_window_controls);
+        attributes = match restored_window_size(window_snapshot, &config) {
+            Some((w, h)) => attributes.with_inner_size(PhysicalSize::new(w, h)),
+            None => attributes.with_inner_size(LogicalSize::new(
+                config.window.width as f64,
+                config.window.height as f64,
+            )),
+        };
         let window = Arc::new(event_loop.create_window(attributes)?);
         // Composed text reaches the terminal as raw bytes, not as key events:
         // dead keys (`´` then `a`), and every character an input method composes.
@@ -458,7 +493,7 @@ impl Application {
         let grid = crate::ui::initial_grid(&config, metrics, renderer.scale(), renderer.size())
             .unwrap_or(FALLBACK_GRID);
 
-        // A profile named on the command line applies to the first window.
+        // A profile named on the command line applies to fresh windows.
         let cli_profile = self
             .cli
             .profile
@@ -476,10 +511,10 @@ impl Application {
                 "the requested profile does not exist in the configuration"
             );
         }
-        let (workspace, panes) = if restore {
-            self.restored_workspace(&config, metrics, grid)
-        } else {
-            self.fresh_workspace(&config, metrics, cli_profile, grid)
+        let effective_profile = profile.or(cli_profile);
+        let (workspace, panes) = match window_snapshot {
+            Some(ws) => self.restored_window_workspace(ws, &config, metrics, grid),
+            None => self.fresh_workspace(&config, metrics, effective_profile, grid),
         };
 
         let mut ui = WindowUi::new(
@@ -567,27 +602,15 @@ impl Application {
         (WindowState::new(WindowId::next(), tab), panes)
     }
 
-    /// Rebuilds the persisted layout, recreating sessions (never processes).
-    fn restored_workspace(
+    /// Rebuilds one persisted window layout, recreating fresh sessions in each
+    /// pane's saved working directory (never processes).
+    fn restored_window_workspace(
         &mut self,
+        window_snapshot: &WindowSnapshot,
         config: &Config,
         metrics: astraterm_core::CellMetrics,
         grid: (u16, u16),
     ) -> (WindowState, BTreeMap<PaneId, Pane>) {
-        if !config.workspace.restore_on_startup {
-            return self.fresh_workspace(config, metrics, None, grid);
-        }
-        let path = self.state_paths.workspace_file();
-        let Ok(text) = std::fs::read_to_string(&path) else {
-            return self.fresh_workspace(config, metrics, None, grid);
-        };
-        let Ok(snapshot) = toml::from_str::<WorkspaceSnapshot>(&text) else {
-            tracing::warn!(path = %path.display(), "workspace metadata is invalid; starting fresh");
-            return self.fresh_workspace(config, metrics, None, grid);
-        };
-        let Some(window_snapshot) = snapshot.windows.first() else {
-            return self.fresh_workspace(config, metrics, None, grid);
-        };
         let Some(restored) = restore_window(window_snapshot, PaneId::next) else {
             return self.fresh_workspace(config, metrics, None, grid);
         };
@@ -611,7 +634,7 @@ impl Application {
                 metrics.width.round().max(1.0) as u16,
                 metrics.height.max(1) as u16,
             );
-            let mut spec = astraterm_session::session_spec(
+            let mut spec = astraterm_session::session_spec_inheriting(
                 config,
                 profile_ref,
                 profile_id,
@@ -628,7 +651,7 @@ impl Application {
                 tracing::warn!(error = %error, "could not recreate a session");
             }
             let mut pane_meta = Pane::new(*pane);
-            pane_meta.cwd = meta.cwd.clone();
+            pane_meta.cwd = spec.pty.cwd.clone();
             pane_meta.profile = profile_id;
             pane_meta.title = meta.label.clone().unwrap_or_default();
             panes.insert(*pane, pane_meta);
@@ -752,21 +775,18 @@ impl Application {
         for (id, reply) in replies {
             self.sessions.reply(id, &reply);
         }
-        // A closed session must not keep its decoded pixels alive. Session ids are
-        // never reused, so a stale entry can never become live again. The map is
-        // only walked when it holds something, which is never the case while the
-        // option is off.
-        if !self.images.is_empty() {
-            let live: Vec<SessionId> = self.sessions.iter().map(|session| session.id).collect();
-            self.images.retain(|id, _| live.contains(id));
-        }
     }
 
     fn handle_session_event(&mut self, event: SessionEvent) {
         match event {
             SessionEvent::Output { session } => {
-                if let Some(session) = self.sessions.get_mut(session) {
-                    session.refresh_cwd();
+                let changed = self.sessions.get_mut(session).and_then(|session| {
+                    session
+                        .refresh_cwd()
+                        .then(|| (session.pane, session.cwd.clone()))
+                });
+                if let Some((pane, cwd)) = changed {
+                    self.sync_pane_cwd(pane, cwd);
                 }
             }
             SessionEvent::Title { session, title } => {
@@ -1239,8 +1259,8 @@ impl Application {
         match command {
             AppCommand::Quit => self.request_quit(event_loop, PendingAction::Quit),
             AppCommand::CloseWindow { .. } => self.request_close_window(event_loop, window_id),
-            AppCommand::NewWindow { .. } => {
-                if let Err(error) = self.create_window(event_loop, false) {
+            AppCommand::NewWindow { profile } => {
+                if let Err(error) = self.create_window_with_profile(event_loop, None, profile) {
                     tracing::error!(error = %error, "could not open a new window");
                 }
             }
@@ -1668,15 +1688,45 @@ impl Application {
         });
     }
 
+    /// Updates the cached directory on `pane` and requests a redraw when it changed.
+    fn sync_pane_cwd(&mut self, pane: PaneId, cwd: Option<PathBuf>) -> bool {
+        for ui in self.windows.values_mut() {
+            if let Some(meta) = ui.panes.get_mut(&pane) {
+                if meta.cwd != cwd {
+                    meta.cwd = cwd;
+                    ui.window.request_redraw();
+                    return true;
+                }
+                return false;
+            }
+        }
+        false
+    }
+
     /// Live working directory of `pane`, falling back to the directory recorded
     /// when the pane was created.
     ///
-    /// `Session::cwd` is refreshed from `/proc/<pid>/cwd`, while `Pane::cwd` is
-    /// written once at creation: only the live value says where the user is now.
-    fn parent_live_cwd(&self, pane: Option<PaneId>, recorded: Option<PathBuf>) -> Option<PathBuf> {
-        let live = pane
-            .and_then(|pane| self.sessions.for_pane(pane))
-            .and_then(|session| session.cwd.clone());
+    /// `Session::cwd` is refreshed from `/proc/<pid>/cwd`, while `Pane::cwd` mirrors
+    /// it for tab labels and persistence: forcing an immediate refresh here guarantees
+    /// a newly opened tab or split sees the latest `cd` even inside the throttle window.
+    fn parent_live_cwd(
+        &mut self,
+        pane: Option<PaneId>,
+        recorded: Option<PathBuf>,
+    ) -> Option<PathBuf> {
+        let refreshed = pane.and_then(|pane_id| {
+            let session = self.sessions.for_pane_mut(pane_id)?;
+            let changed = session.refresh_cwd_now();
+            Some((pane_id, changed, session.cwd.clone()))
+        });
+        let live = if let Some((pane_id, changed, cwd)) = refreshed {
+            if changed {
+                self.sync_pane_cwd(pane_id, cwd.clone());
+            }
+            cwd
+        } else {
+            None
+        };
         parent_directory(recorded, live)
     }
 
@@ -1753,37 +1803,35 @@ impl Application {
         axis: SplitAxis,
     ) -> anyhow::Result<()> {
         let config = self.config.config().clone();
-        let Some((cols, rows, cell, cwd, profile_id)) = self.windows.get(&window_id).map(|ui| {
-            let (cols, rows) = ui.grid_size(ui.terminal_rect());
-            let cwd = ui.panes.get(&pane).and_then(|meta| meta.cwd.clone());
-            let profile_id = ui.panes.get(&pane).and_then(|meta| meta.profile);
-            (
-                cols,
-                rows,
+        let Some((cols, rows, cell, recorded_cwd, profile_id)) =
+            self.windows.get(&window_id).map(|ui| {
+                let (cols, rows) = ui.grid_size(ui.terminal_rect());
+                let recorded_cwd = ui.panes.get(&pane).and_then(|meta| meta.cwd.clone());
+                let profile_id = ui.panes.get(&pane).and_then(|meta| meta.profile);
                 (
-                    ui.metrics.width.round().max(1.0) as u16,
-                    ui.metrics.height.max(1) as u16,
-                ),
-                cwd,
-                profile_id,
-            )
-        }) else {
+                    cols,
+                    rows,
+                    (
+                        ui.metrics.width.round().max(1.0) as u16,
+                        ui.metrics.height.max(1) as u16,
+                    ),
+                    recorded_cwd,
+                    profile_id,
+                )
+            })
+        else {
             return Ok(());
         };
 
-        let cwd = cwd.or_else(|| {
-            self.sessions
-                .for_pane(pane)
-                .and_then(|session| session.cwd.clone())
-        });
+        let live_cwd = self.parent_live_cwd(Some(pane), recorded_cwd);
         let profile_ref =
             profile_id.and_then(|id| config.profiles.get(id.raw().saturating_sub(1) as usize));
         let new_pane = PaneId::next();
-        let spec = astraterm_session::session_spec(
+        let spec = astraterm_session::session_spec_inheriting(
             &config,
             profile_ref,
             profile_id,
-            cwd.clone(),
+            live_cwd,
             (cols / 2).max(1),
             rows,
             cell,
@@ -1807,8 +1855,11 @@ impl Application {
         }
 
         let mut meta = Pane::new(new_pane);
-        meta.cwd = cwd;
+        meta.cwd = spec.pty.cwd.clone();
         meta.profile = profile_id;
+        if let Some(label) = spec.label.clone() {
+            meta.title = label;
+        }
         self.with_window(window_id, |ui| {
             ui.panes.insert(new_pane, meta);
             ui.session_bindings.insert(new_pane, session);
@@ -1816,6 +1867,7 @@ impl Application {
         });
         self.sync_sizes(window_id);
         self.persist_workspace();
+        self.refresh_titles();
         Ok(())
     }
 
@@ -1963,11 +2015,9 @@ impl Application {
             return Ok(());
         };
 
-        // The policy decides first, exactly as it does for a mosaic split: a profile
-        // or `[terminal] working_directory` directory wins, and the split pane's live
-        // directory only resolves a `current`/`inherit` policy (S4). Under the default
-        // `home` policy the new floating pane therefore starts in `$HOME`, like a
-        // mosaic split and unlike a new tab or the float itself, which inherit.
+        // A floating split inherits the focused floating pane's live directory just like
+        // mosaic splits, new tabs, and the float itself; an explicit `WorkingDirectory::Path`
+        // still wins.
         let cwd = self.parent_live_cwd(Some(parent), recorded_cwd);
         let profile_ref =
             profile_id.and_then(|id| config.profiles.get(id.raw().saturating_sub(1) as usize));
@@ -1978,11 +2028,11 @@ impl Application {
             SplitAxis::Vertical => ((cols / 2).max(1), rows),
             SplitAxis::Horizontal => (cols, (rows / 2).max(1)),
         };
-        let spec = astraterm_session::session_spec(
+        let spec = astraterm_session::session_spec_inheriting(
             &config,
             profile_ref,
             profile_id,
-            cwd.clone(),
+            cwd,
             start_cols,
             start_rows,
             cell,
@@ -2005,8 +2055,11 @@ impl Application {
         }
 
         let mut meta = Pane::new(new_pane);
-        meta.cwd = cwd;
+        meta.cwd = spec.pty.cwd.clone();
         meta.profile = profile_id;
+        if let Some(label) = spec.label.clone() {
+            meta.title = label;
+        }
         self.with_window(window_id, |ui| {
             ui.panes.insert(new_pane, meta);
             ui.session_bindings.insert(new_pane, session);
@@ -3689,6 +3742,12 @@ pub(crate) fn window_icon() -> Option<winit::window::Icon> {
     winit::window::Icon::from_rgba(data, info.width, info.height).ok()
 }
 
+/// Saved physical window dimensions when valid, else `None` to fall back to config.
+fn restored_window_size(snapshot: Option<&WindowSnapshot>, _config: &Config) -> Option<(u32, u32)> {
+    let ws = snapshot?;
+    (ws.width >= 200 && ws.height >= 200).then_some((ws.width, ws.height))
+}
+
 /// Builds the persisted workspace, or `None` when there is nothing to persist.
 ///
 /// Writing an empty snapshot would replace a saved layout with nothing, which is
@@ -3712,6 +3771,10 @@ fn workspace_snapshot(windows: &BTreeMap<WinitWindowId, WindowUi>) -> Option<Wor
     })
 }
 
+impl Application {
+
+}
+
 impl ApplicationHandler<UserEvent> for Application {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.started {
@@ -3726,7 +3789,28 @@ impl ApplicationHandler<UserEvent> for Application {
         }));
 
         let restore = !self.cli.new_window;
-        if let Err(error) = self.create_window(event_loop, restore) {
+        let config = self.effective_config();
+        let snapshot = if restore {
+            self.load_workspace_snapshot(&config)
+        } else {
+            None
+        };
+        if let Some(snapshot) = snapshot {
+            let mut opened = 0usize;
+            for ws in &snapshot.windows {
+                match self.create_window_from_snapshot(event_loop, Some(ws)) {
+                    Ok(()) => opened += 1,
+                    Err(error) => {
+                        tracing::error!(error = %error, "could not restore a window");
+                    }
+                }
+            }
+            if opened == 0 {
+                event_loop.exit();
+            }
+            return;
+        }
+        if let Err(error) = self.create_window_from_snapshot(event_loop, None) {
             tracing::error!(error = %error, "could not create the window; the GPU backend may be unavailable");
             event_loop.exit();
         }
@@ -3956,6 +4040,24 @@ impl ApplicationHandler<UserEvent> for Application {
 
         if self.watcher_deadline.is_some() {
             waits.push(Duration::from_millis(100));
+        }
+
+        // Flush any deferred `/proc/<pid>/cwd` check that fell inside the throttle
+        // window during a rapid typing/output burst so tab titles catch up while idle.
+        let mut cwd_updates: Vec<(PaneId, Option<PathBuf>)> = Vec::new();
+        for session in self.sessions.iter_mut() {
+            if let Some(wait) = session.cwd_refresh_wait(now) {
+                if wait.is_zero() {
+                    if session.refresh_cwd_now() {
+                        cwd_updates.push((session.pane, session.cwd.clone()));
+                    }
+                } else {
+                    waits.push(wait);
+                }
+            }
+        }
+        for (pane, cwd) in cwd_updates {
+            self.sync_pane_cwd(pane, cwd);
         }
 
         event_loop.set_control_flow(match waits.into_iter().min() {
@@ -4202,7 +4304,9 @@ mod new_tab_parent_tests {
 mod persistence_tests {
     use std::collections::BTreeMap;
 
-    use super::workspace_snapshot;
+    use super::{restored_window_size, workspace_snapshot};
+    use astraterm_config::schema::Config;
+    use astraterm_workspace::snapshot::WindowSnapshot;
 
     #[test]
     fn an_empty_window_list_is_never_persisted() {
@@ -4211,6 +4315,31 @@ mod persistence_tests {
             workspace_snapshot(&windows).is_none(),
             "a failed startup must not overwrite the saved layout"
         );
+    }
+
+    #[test]
+    fn restored_window_size_uses_valid_saved_dimensions_and_rejects_tiny_ones() {
+        let config = Config::default();
+        let valid = WindowSnapshot {
+            width: 1440,
+            height: 900,
+            ..Default::default()
+        };
+        assert_eq!(
+            restored_window_size(Some(&valid), &config),
+            Some((1440, 900))
+        );
+
+        let zero = WindowSnapshot::default();
+        assert_eq!(restored_window_size(Some(&zero), &config), None);
+
+        let tiny = WindowSnapshot {
+            width: 100,
+            height: 100,
+            ..Default::default()
+        };
+        assert_eq!(restored_window_size(Some(&tiny), &config), None);
+        assert_eq!(restored_window_size(None, &config), None);
     }
 }
 

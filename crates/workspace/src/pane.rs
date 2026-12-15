@@ -42,10 +42,13 @@ impl Pane {
         if !self.title.trim().is_empty() {
             return self.title.clone();
         }
-        if let Some(cwd) = &self.cwd
-            && let Some(name) = cwd.file_name().filter(|name| !name.is_empty())
-        {
-            return name.to_string_lossy().to_string();
+        if let Some(cwd) = &self.cwd {
+            if let Some(name) = cwd.file_name().filter(|name| !name.is_empty()) {
+                return name.to_string_lossy().to_string();
+            }
+            if !cwd.as_os_str().is_empty() {
+                return cwd.display().to_string();
+            }
         }
         let shell_name = shell.rsplit('/').next().unwrap_or(shell);
         if shell_name.trim().is_empty() {
@@ -70,8 +73,12 @@ mod tests {
     #[test]
     fn title_falls_back_to_directory_then_shell() {
         let mut pane = Pane::new(PaneId::next());
-        pane.cwd = Some(PathBuf::from("/home/user/project"));
-        assert_eq!(pane.display_title("zsh"), "project");
+        pane.cwd = Some(PathBuf::from("/home/user/alex_buelvas"));
+        assert_eq!(pane.display_title("zsh"), "alex_buelvas");
+        pane.cwd = Some(PathBuf::from("/home/user/astraterm"));
+        assert_eq!(pane.display_title("zsh"), "astraterm");
+        pane.cwd = Some(PathBuf::from("/"));
+        assert_eq!(pane.display_title("zsh"), "/");
 
         let pane = Pane::new(PaneId::next());
         assert_eq!(pane.display_title("/usr/bin/fish"), "fish");

@@ -1105,27 +1105,7 @@ impl WindowUi {
 
     /// Label shown in the tab strip.
     pub fn tab_label(&self, tab: &Tab) -> String {
-        if !tab.title.is_empty() {
-            return tab.title.clone();
-        }
-        let pane = self.active_pane_of(tab);
-        let pane_meta = pane.and_then(|pane| self.panes.get(&pane));
-        match pane_meta {
-            Some(meta) => {
-                let shell = &self.config.terminal.shell;
-                let title = meta.display_title(shell);
-                if tab.zoomed.is_some() {
-                    format!("{title} [z]")
-                } else {
-                    title
-                }
-            }
-            None => "shell".to_owned(),
-        }
-    }
-
-    fn active_pane_of(&self, tab: &Tab) -> Option<PaneId> {
-        Some(tab.zoomed.unwrap_or(tab.active_pane))
+        tab_label_of(tab, &self.panes, &self.config.terminal.shell)
     }
 
     /// Currently focused pane of the active tab, ignoring the floating terminal.
@@ -2099,6 +2079,28 @@ pub fn layout_config(config: &Config) -> LayoutConfig {
         gap: config.appearance.pane_gap,
         min_pane_width: 80,
         min_pane_height: 40,
+    }
+}
+
+/// Label shown in the tab strip for `tab`.
+///
+/// An explicit manual `tab.title` always wins; otherwise the active pane's
+/// `display_title` (application title, else directory name, else shell) is used.
+pub fn tab_label_of(tab: &Tab, panes: &BTreeMap<PaneId, Pane>, shell: &str) -> String {
+    if !tab.title.is_empty() {
+        return tab.title.clone();
+    }
+    let pane = tab.zoomed.unwrap_or(tab.active_pane);
+    match panes.get(&pane) {
+        Some(meta) => {
+            let title = meta.display_title(shell);
+            if tab.zoomed.is_some() {
+                format!("{title} [z]")
+            } else {
+                title
+            }
+        }
+        None => "shell".to_owned(),
     }
 }
 
@@ -3867,6 +3869,38 @@ mod tests {
         let layout = layout_config(&config);
         assert_eq!(layout.divider, 3);
         assert_eq!(layout.gap, 4);
+    }
+
+    #[test]
+    fn tab_label_tracks_active_pane_cwd_and_respects_manual_title() {
+        let first = PaneId::from_raw(10);
+        let second = PaneId::from_raw(11);
+        let mut tab = Tab::new(String::new(), first);
+        let mut panes = BTreeMap::new();
+        let mut meta_first = Pane::new(first);
+        meta_first.cwd = Some(std::path::PathBuf::from("/home/alex_buelvas"));
+        panes.insert(first, meta_first);
+
+        assert_eq!(tab_label_of(&tab, &panes, "/bin/zsh"), "alex_buelvas");
+
+        // Navigating to a subdirectory updates the derived tab label.
+        panes.get_mut(&first).unwrap().cwd = Some(std::path::PathBuf::from(
+            "/home/alex_buelvas/Projects/Github/astraterm",
+        ));
+        assert_eq!(tab_label_of(&tab, &panes, "/bin/zsh"), "astraterm");
+
+        // Splitting focuses the new pane and follows its directory.
+        tab.split_focused(SplitAxis::Vertical, second);
+        let mut meta_second = Pane::new(second);
+        meta_second.cwd = Some(std::path::PathBuf::from("/tmp"));
+        panes.insert(second, meta_second);
+        assert_eq!(tab_label_of(&tab, &panes, "/bin/zsh"), "tmp");
+
+        // Manual rename overrides the derived label; clearing it restores the live directory.
+        tab.title = "pinned".to_owned();
+        assert_eq!(tab_label_of(&tab, &panes, "/bin/zsh"), "pinned");
+        tab.title.clear();
+        assert_eq!(tab_label_of(&tab, &panes, "/bin/zsh"), "tmp");
     }
 
     #[test]
