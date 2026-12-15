@@ -38,6 +38,7 @@ use crate::copy_mode::CopyModeState;
 use crate::hints::HintsOverlay;
 use crate::ime::{self, CursorCell};
 use crate::palette::{PaletteOverlay, VISIBLE_ROWS as PALETTE_VISIBLE_ROWS};
+use crate::prompt;
 use crate::shortcuts::{ShortcutsMode, ShortcutsOverlay};
 use crate::workspaces::{
     VISIBLE_ROWS as WORKSPACES_VISIBLE_ROWS, WorkspacesMode, WorkspacesOverlay,
@@ -1995,6 +1996,14 @@ impl WindowUi {
             // S1: the shell's own `OSC 133` marks say whether a command is running and
             // what the last one returned. No marks, no segment: a program that never
             // sends the sequence sees exactly today's status bar.
+            if let Some(label) = prompt::prompt_label(
+                session.engine.semantic_marks(),
+                session.engine.command_started_at(),
+                session.engine.last_command_duration(),
+                Instant::now(),
+            ) {
+                parts.push(label);
+            }
             if let Some(title) = session.title.clone().or_else(|| session.label.clone()) {
                 parts.push(title);
             }

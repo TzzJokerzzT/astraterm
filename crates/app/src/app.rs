@@ -1631,6 +1631,8 @@ impl Application {
             AppCommand::EnterCopyMode => self.enter_copy_mode(window_id),
             AppCommand::OpenQuickHints => self.open_quick_hints(window_id),
             AppCommand::OpenKeyboardShortcuts => self.open_keyboard_shortcuts(window_id),
+            AppCommand::CopyLastOutput => self.copy_last_output(window_id),
+            AppCommand::EditScrollback => self.edit_scrollback(window_id),
             AppCommand::OpenWorkspaces => self.open_workspaces_overlay(window_id),
         }
 
@@ -2789,6 +2791,104 @@ impl Application {
             return;
         };
         self.queue_copy(window_id, EXPLICIT_CLIPBOARD, text);
+    }
+
+    fn copy_last_output(&mut self, window_id: WinitWindowId) {
+        let Some(pane) = self
+            .windows
+            .get(&window_id)
+            .and_then(WindowUi::focused_pane)
+        else {
+            return;
+        };
+        let output = self
+            .sessions
+            .for_pane(pane)
+            .and_then(|session| crate::prompt::extract_last_command_output(&session.engine));
+        let Some(text) = output.filter(|s| !s.is_empty()) else {
+            self.with_window(window_id, |ui| {
+                ui.set_status("no command output recorded (requires OSC 133)");
+            });
+            return;
+        };
+        self.queue_copy(window_id, EXPLICIT_CLIPBOARD, text);
+        self.with_window(window_id, |ui| ui.set_status("copied last command output"));
+    }
+
+    fn edit_scrollback(&mut self, window_id: WinitWindowId) {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+
+        let Some(pane) = self
+            .windows
+            .get(&window_id)
+            .and_then(WindowUi::focused_pane)
+        else {
+            return;
+        };
+        let text = self.sessions.for_pane(pane).and_then(|session| {
+            crate::prompt::extract_last_command_output(&session.engine)
+                .filter(|s| !s.is_empty())
+                .or_else(|| Some(crate::prompt::extract_scrollback_text(&session.engine)))
+        });
+        let Some(content) = text.filter(|s| !s.is_empty()) else {
+            self.with_window(window_id, |ui| ui.set_status("scrollback is empty"));
+            return;
+        };
+
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let path = std::env::temp_dir().join(format!(
+            "astraterm-scrollback-{}-{stamp}.txt",
+            std::process::id()
+        ));
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&path);
+        match file {
+            Ok(mut handle) => {
+                if let Err(error) = handle.write_all(content.as_bytes()) {
+                    self.with_window(window_id, |ui| {
+                        ui.set_status(format!("could not write scrollback file: {error}"));
+                    });
+                    return;
+                }
+            }
+            Err(error) => {
+                self.with_window(window_id, |ui| {
+                    ui.set_status(format!("could not create scrollback file: {error}"));
+                });
+                return;
+            }
+        }
+
+        // Hide the floating overlay if open so the new editor tab takes focus directly.
+        self.with_window(window_id, |ui| {
+            if let Some(floating) = ui.floating.as_mut() {
+                floating.set_visible(false);
+            }
+        });
+
+        let visual = std::env::var("VISUAL").ok();
+        let editor = std::env::var("EDITOR").ok();
+        let command =
+            crate::prompt::resolve_editor_command(visual.as_deref(), editor.as_deref(), &path);
+        if let Err(error) = self.open_tab_with_options(
+            window_id,
+            None,
+            None,
+            Some("scrollback".to_owned()),
+            command,
+        ) {
+            tracing::error!(error = %error, "could not open scrollback in editor");
+            self.with_window(window_id, |ui| {
+                ui.set_status(format!("editor launch failed: {error}"));
+            });
+        }
     }
 
     /// The selection text of the focused pane, if there is one.

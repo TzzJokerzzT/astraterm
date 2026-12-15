@@ -21,7 +21,7 @@ use crate::image::{ImageMessage, ImageScanner};
 use crate::shell::{ShellMark, ShellMarkScanner, ShellPiece};
 use crate::snapshot::{
     CellFlags, CellSnapshot, CursorSnapshot, CursorVisual, KittyFlags, ModeFlags, RowSnapshot,
-    SemanticMark, Snapshot, SnapshotColor,
+    SemanticMark, SemanticMarkKind, Snapshot, SnapshotColor,
 };
 
 /// Number of distinct colours the terminal core can report.
@@ -240,6 +240,10 @@ pub struct TerminalEngine {
     /// Marks recorded so far, in arrival order, capped by
     /// [`MAX_SEMANTIC_MARKS`] and pruned when their row is trimmed away.
     semantic_marks: Vec<SemanticMark>,
+    /// Timestamp when the active `OSC 133;C` command started running.
+    command_started_at: Option<std::time::Instant>,
+    /// Measured wall-clock duration of the most recently finished `OSC 133` command.
+    last_command_duration: Option<std::time::Duration>,
     /// Scrollback length the marks were last re-anchored against. The difference
     /// to the grid's `history_size()` is how far the content moved since.
     measured_history: usize,
@@ -291,6 +295,8 @@ impl TerminalEngine {
             sync_scan: Vec::new(),
             marks: ShellMarkScanner::new(),
             semantic_marks: Vec::new(),
+            command_started_at: None,
+            last_command_duration: None,
             measured_history: 0,
             base: Point::new(Line(0), Column(0)),
             cols,
@@ -524,6 +530,16 @@ impl TerminalEngine {
         &self.semantic_marks
     }
 
+    /// Timestamp when the active `OSC 133;C` command started, if one is running.
+    pub fn command_started_at(&self) -> Option<std::time::Instant> {
+        self.command_started_at
+    }
+
+    /// Wall-clock duration of the most recently finished `OSC 133` command.
+    pub fn last_command_duration(&self) -> Option<std::time::Duration> {
+        self.last_command_duration
+    }
+
     // --- Shell integration ---------------------------------------------------
 
     /// Records an `OSC 133` mark against the row the cursor is on.
@@ -538,6 +554,18 @@ impl TerminalEngine {
     fn record_mark(&mut self, mark: ShellMark) {
         if self.is_alternate_screen() {
             return;
+        }
+        let now = std::time::Instant::now();
+        match mark.kind {
+            SemanticMarkKind::CommandStart => {
+                self.command_started_at = Some(now);
+            }
+            SemanticMarkKind::CommandFinished => {
+                if let Some(started) = self.command_started_at.take() {
+                    self.last_command_duration = Some(now.saturating_duration_since(started));
+                }
+            }
+            SemanticMarkKind::PromptStart | SemanticMarkKind::PromptEnd => {}
         }
         self.semantic_marks.push(SemanticMark {
             kind: mark.kind,
@@ -1738,4 +1766,21 @@ mod buffer_selection_tests {
         assert_eq!(engine.selection_text().as_deref(), Some("hist\nhist"));
     }
 
+    #[test]
+    fn osc_133_tracks_running_and_finished_command_duration() {
+        let mut engine = TerminalEngine::new(EngineOptions {
+            cols: 40,
+            rows: 10,
+            ..Default::default()
+        });
+        assert!(engine.command_started_at().is_none());
+        assert!(engine.last_command_duration().is_none());
+
+        engine.process(b"\x1b]133;C\x07running...\r\n");
+        assert!(engine.command_started_at().is_some());
+
+        engine.process(b"\x1b]133;D;0\x07");
+        assert!(engine.command_started_at().is_none());
+        assert!(engine.last_command_duration().is_some());
+    }
 }

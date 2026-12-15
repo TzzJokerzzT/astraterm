@@ -332,6 +332,8 @@ pub fn command_for(action: ActionId) -> Option<AppCommand> {
         ActionId::TogglePaneFloating => AppCommand::TogglePaneFloating,
         ActionId::ToggleBroadcast => AppCommand::ToggleBroadcast,
         ActionId::KeyboardShortcuts => AppCommand::OpenKeyboardShortcuts,
+        ActionId::CopyLastOutput => AppCommand::CopyLastOutput,
+        ActionId::EditScrollback => AppCommand::EditScrollback,
         ActionId::Workspaces => AppCommand::OpenWorkspaces,
         ActionId::Quit => AppCommand::Quit,
     })

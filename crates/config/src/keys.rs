@@ -406,12 +406,14 @@ pub enum ActionId {
     TogglePaneFloating,
     ToggleBroadcast,
     KeyboardShortcuts,
+    CopyLastOutput,
+    EditScrollback,
     Workspaces,
     Quit,
 }
 
 impl ActionId {
-    pub const ALL: [ActionId; 60] = [
+    pub const ALL: [ActionId; 62] = [
         ActionId::NewTab,
         ActionId::CloseTab,
         ActionId::RenameTab,
@@ -470,6 +472,8 @@ impl ActionId {
         ActionId::TogglePaneFloating,
         ActionId::ToggleBroadcast,
         ActionId::KeyboardShortcuts,
+        ActionId::CopyLastOutput,
+        ActionId::EditScrollback,
         ActionId::Workspaces,
         ActionId::Quit,
     ];
@@ -535,6 +539,8 @@ impl ActionId {
             ActionId::TogglePaneFloating => "toggle-pane-floating",
             ActionId::ToggleBroadcast => "toggle-broadcast",
             ActionId::KeyboardShortcuts => "keyboard-shortcuts",
+            ActionId::CopyLastOutput => "copy-last-output",
+            ActionId::EditScrollback => "edit-scrollback",
             ActionId::Workspaces => "workspaces",
             ActionId::Quit => "quit",
         }
@@ -601,6 +607,8 @@ impl ActionId {
             ActionId::TogglePaneFloating => "Move pane between mosaic and floating",
             ActionId::ToggleBroadcast => "Toggle input broadcast to all panes in tab",
             ActionId::KeyboardShortcuts => "Show and edit keyboard shortcuts",
+            ActionId::CopyLastOutput => "Copy last command output",
+            ActionId::EditScrollback => "Open output or scrollback in $EDITOR",
             ActionId::Workspaces => "Manage named workspaces",
             ActionId::Quit => "Quit",
         }
@@ -657,7 +665,9 @@ impl ActionId {
             | ActionId::ScrollToTop
             | ActionId::ScrollToBottom
             | ActionId::JumpToPreviousPrompt
-            | ActionId::JumpToNextPrompt => "Search & Copy",
+            | ActionId::JumpToNextPrompt
+            | ActionId::CopyLastOutput
+            | ActionId::EditScrollback => "Search & Copy",
 
             ActionId::IncreaseFontSize
             | ActionId::DecreaseFontSize
@@ -782,6 +792,12 @@ impl ActionId {
             ActionId::KeyboardShortcuts => {
                 "Open this floating shortcuts reference where you can inspect and rebind every chord."
             }
+            ActionId::CopyLastOutput => {
+                "Copy the output of the last OSC 133 command in the focused pane to the clipboard."
+            }
+            ActionId::EditScrollback => {
+                "Write the last command output (or full scrollback) to a temp file and open it in $EDITOR."
+            }
             ActionId::Workspaces => "Save, switch, list or delete named multi-window workspaces.",
             ActionId::Quit => "Close all windows and quit AstraTerm cleanly.",
         }
@@ -868,6 +884,8 @@ pub fn default_keybindings() -> BTreeMap<String, String> {
         (TogglePaneFloating, "ctrl+shift+alt+f"),
         (ToggleBroadcast, "ctrl+shift+b"),
         (KeyboardShortcuts, "ctrl+alt+k"),
+        (CopyLastOutput, "ctrl+shift+y"),
+        (EditScrollback, "ctrl+shift+o"),
         (Workspaces, "ctrl+alt+w"),
         (Quit, "ctrl+shift+q"),
     ];
@@ -1187,6 +1205,8 @@ mod tests {
                 ActionId::KeyboardShortcuts,
                 "keyboard-shortcuts",
             ),
+            ("ctrl+shift+y", ActionId::CopyLastOutput, "copy-last-output"),
+            ("ctrl+shift+o", ActionId::EditScrollback, "edit-scrollback"),
             ("ctrl+alt+w", ActionId::Workspaces, "workspaces"),
         ];
         for (chord, action, name) in cases {

@@ -128,6 +128,8 @@ pub enum AppCommand {
     TogglePaneFloating,
     ToggleBroadcast,
     OpenKeyboardShortcuts,
+    CopyLastOutput,
+    EditScrollback,
     OpenWorkspaces,
     Quit,
 }

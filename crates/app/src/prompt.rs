@@ -11,6 +11,10 @@
 //! here then answers "nothing to say": the status bar and the prompt shortcuts behave
 //! exactly as they did before shell integration existed.
 
+use std::path::Path;
+use std::time::{Duration, Instant};
+
+use astraterm_terminal::TerminalEngine;
 use astraterm_terminal::snapshot::{SemanticMark, SemanticMarkKind};
 
 /// What the status bar reports about the shell's last command.
@@ -33,6 +37,118 @@ impl PromptState {
             PromptState::Finished(None) => "exit ?".to_owned(),
         }
     }
+}
+
+/// Formats a command duration compactly for the status bar.
+pub fn format_duration(duration: Duration) -> String {
+    let millis = duration.as_millis();
+    if millis < 1000 {
+        format!("{millis}ms")
+    } else if duration.as_secs() < 60 {
+        format!("{:.1}s", duration.as_secs_f64())
+    } else if duration.as_secs() < 3600 {
+        let mins = duration.as_secs() / 60;
+        let secs = duration.as_secs() % 60;
+        format!("{mins}m {secs}s")
+    } else {
+        let hours = duration.as_secs() / 3600;
+        let mins = (duration.as_secs() % 3600) / 60;
+        format!("{hours}h {mins:02}m")
+    }
+}
+
+/// Builds the status-bar label including elapsed command duration when available.
+pub fn prompt_label(
+    marks: &[SemanticMark],
+    started_at: Option<Instant>,
+    last_duration: Option<Duration>,
+    now: Instant,
+) -> Option<String> {
+    match prompt_state(marks)? {
+        PromptState::Running => Some(match started_at {
+            Some(started) => format!(
+                "running {}",
+                format_duration(now.saturating_duration_since(started))
+            ),
+            None => "running".to_owned(),
+        }),
+        state @ PromptState::Finished(_) => Some(match last_duration {
+            Some(dur) => format!("{} ({})", state.label(), format_duration(dur)),
+            None => state.label(),
+        }),
+    }
+}
+
+/// Inclusive buffer line range `(start, end)` for the latest `OSC 133;C..D` command.
+pub fn last_command_output_range(
+    marks: &[SemanticMark],
+    line_range: (i32, i32),
+) -> Option<(i32, i32)> {
+    let c_idx = marks
+        .iter()
+        .rposition(|mark| mark.kind == SemanticMarkKind::CommandStart)?;
+    let start = marks[c_idx].line;
+    let d_mark = marks[c_idx + 1..]
+        .iter()
+        .find(|mark| mark.kind == SemanticMarkKind::CommandFinished);
+    let end = match d_mark {
+        Some(d) => {
+            let next_prompt_on_d = marks[c_idx + 1..]
+                .iter()
+                .any(|m| m.kind == SemanticMarkKind::PromptStart && m.line >= d.line);
+            if d.line > start && next_prompt_on_d {
+                d.line - 1
+            } else {
+                d.line
+            }
+        }
+        None => line_range.1,
+    };
+    let clamped_start = start.clamp(line_range.0, line_range.1);
+    let clamped_end = end.clamp(clamped_start, line_range.1);
+    Some((clamped_start, clamped_end))
+}
+
+/// Extracts the output of the latest `OSC 133` command from `engine`.
+pub fn extract_last_command_output(engine: &TerminalEngine) -> Option<String> {
+    let range = last_command_output_range(engine.semantic_marks(), engine.line_range())?;
+    let text = collect_buffer_lines(engine, range.0, range.1);
+    (!text.is_empty()).then_some(text)
+}
+
+/// Extracts the entire terminal buffer (scrollback + visible screen) as plain lines.
+pub fn extract_scrollback_text(engine: &TerminalEngine) -> String {
+    let (top, bottom) = engine.line_range();
+    collect_buffer_lines(engine, top, bottom)
+}
+
+fn collect_buffer_lines(engine: &TerminalEngine, start: i32, end: i32) -> String {
+    let mut lines: Vec<String> = (start..=end)
+        .map(|line| engine.buffer_line_text(line))
+        .collect();
+    while lines.last().is_some_and(String::is_empty) {
+        lines.pop();
+    }
+    lines.join("\n")
+}
+
+/// Resolves `$VISUAL`, `$EDITOR`, or `nvim` into an argument vector with `file` appended.
+pub fn resolve_editor_command(
+    visual: Option<&str>,
+    editor: Option<&str>,
+    file: &Path,
+) -> Vec<String> {
+    let raw = visual
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| editor.map(str::trim).filter(|s| !s.is_empty()))
+        .unwrap_or("nvim");
+    let mut argv: Vec<String> = raw.split_whitespace().map(str::to_owned).collect();
+    if argv.is_empty() {
+        argv.push("nvim".to_owned());
+    }
+    argv.push(file.to_string_lossy().into_owned());
+    argv
 }
 
 /// Whether a command is running, or what the last one returned.
@@ -120,6 +236,10 @@ fn target_offset(line: i32, rows: i32, offset: i32, forward: bool) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::Path;
+    use std::time::{Duration, Instant};
+
+    use astraterm_terminal::TerminalEngine;
     use astraterm_terminal::snapshot::{SemanticMark, SemanticMarkKind};
 
     fn mark(kind: SemanticMarkKind, line: i32) -> SemanticMark {
@@ -393,5 +513,56 @@ mod tests {
             finished(-2, Some(9)),
         ];
         assert_eq!(prompt_state(&marks), Some(PromptState::Finished(Some(9))));
+    }
+
+    #[test]
+    fn formats_durations_and_prompt_labels_cleanly() {
+        assert_eq!(format_duration(Duration::from_millis(250)), "250ms");
+        assert_eq!(format_duration(Duration::from_millis(3450)), "3.5s");
+        assert_eq!(format_duration(Duration::from_secs(125)), "2m 5s");
+        assert_eq!(format_duration(Duration::from_secs(3665)), "1h 01m");
+
+        let now = Instant::now();
+        let started_mark = [started(0)];
+        assert_eq!(
+            prompt_label(&started_mark, Some(now - Duration::from_secs(2)), None, now),
+            Some("running 2.0s".to_owned())
+        );
+        let done_mark = [started(0), finished(1, Some(0))];
+        assert_eq!(
+            prompt_label(&done_mark, None, Some(Duration::from_millis(420)), now),
+            Some("exit 0 (420ms)".to_owned())
+        );
+    }
+
+    #[test]
+    fn extracts_last_command_output_and_resolves_editor_command() {
+        use astraterm_terminal::engine::EngineOptions;
+
+        let mut engine = TerminalEngine::new(EngineOptions {
+            cols: 40,
+            rows: 10,
+            ..Default::default()
+        });
+        engine.process(b"\x1b]133;A\x07$ echo hi\r\n\x1b]133;C\x07line one\r\nline two\r\n\x1b]133;D;0\x07\x1b]133;A\x07$ ");
+        assert_eq!(
+            extract_last_command_output(&engine).as_deref(),
+            Some("line one\nline two")
+        );
+        assert!(extract_scrollback_text(&engine).contains("line one"));
+
+        let path = Path::new("/tmp/scroll.txt");
+        assert_eq!(
+            resolve_editor_command(Some("code --wait"), Some("vim"), path),
+            vec!["code", "--wait", "/tmp/scroll.txt"]
+        );
+        assert_eq!(
+            resolve_editor_command(None, Some("vim"), path),
+            vec!["vim", "/tmp/scroll.txt"]
+        );
+        assert_eq!(
+            resolve_editor_command(None, None, path),
+            vec!["nvim", "/tmp/scroll.txt"]
+        );
     }
 }
