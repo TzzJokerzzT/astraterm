@@ -92,15 +92,21 @@ never asked to walk the selection.
 ### Shell integration, the status bar and the bell
 
 `OSC 133;A|B|C|D` marks are recorded by the engine against the buffer row they
-arrived on and exposed as `Snapshot::marks`. The status bar reads them through the
-engine's own accessor and shows `running` while a command is in flight and
-`exit <code>` (or `exit ?` when the shell sent no readable code) once it ends; a
-program that never sends the sequence sees exactly the status bar it had before.
-`jump-to-previous-prompt` (`Ctrl+Shift+Up`) and `jump-to-next-prompt`
-(`Ctrl+Shift+Down`) scroll the focused pane to the nearest prompt outside the
-viewport — backwards lands it on the top row, forwards on the bottom one — and both
-do nothing at all when there is no prompt to move to, so a session without shell
-integration is unaffected.
+arrived on and exposed as `Snapshot::marks`, together with monotonic timestamps
+tracking how long the active or last finished command ran. The status bar reads
+them through the engine's own accessors and shows `running` / `running <dur>` while
+a command is in flight and `exit <code> (<dur>)` (or `exit ?` when the shell sent
+no readable code) once it ends; a program that never sends the sequence sees
+exactly the status bar it had before. `jump-to-previous-prompt` (`Ctrl+Shift+Up`)
+and `jump-to-next-prompt` (`Ctrl+Shift+Down`) scroll the focused pane to the
+nearest prompt outside the viewport — backwards lands it on the top row, forwards
+on the bottom one — and both do nothing at all when there is no prompt to move to,
+so a session without shell integration is unaffected.
+Additionally, `copy-last-output` (`Ctrl+Shift+Y`) copies the lines printed by the
+last finished (or running) command between `C` and `D` marks, and
+`edit-scrollback` (`Ctrl+Shift+O`) exports that output (falling back to the full
+buffer text) into a `0o600` temporary file opened in `$VISUAL` / `$EDITOR` inside
+a new tab.
 Nothing is recorded on the alternate screen, and a resize — which reflows the
 buffer — clears the marks rather than leaving them pointing at unrelated rows.
 
@@ -457,7 +463,7 @@ or the application.
 
   | Protocol | Accepted | Refused |
   |---|---|---|
-  | kitty graphics (APC `ESC _ G`) | `a=T` / `a=t` with `f=100` (one PNG) or `f=24`/`f=32` (raw RGB/RGBA with `s=` and `v=`), plus transfers chunked with `m=1` and keyed on `i=`, `a=p` to place an image that was already sent or to move the placement a repeated `p=` names, `a=p` with `U=1` to record a **virtual placement** — the prototype the Unicode placeholder cells of that image refer to, accepted with the image id, the requested `c=`/`r=` box and the optional `p=`, and drawing nothing by itself and showing its slices through the `U+10EEEE` cells that name it, and superseding the anchored placements of that same image that are already there, which are forgotten when it is recorded because the cells draw it from then on (a virtual placement declared before an anchor does not take it away) — `a=q` to ask whether an image is loaded (answered over the PTY), `a=d` to delete one image, one of its placements (`d=i` with a `p=`) or all of them, and the file transports `t=f`/`t=t`, whose payload is the base64 of a path and whose bytes are sniffed instead of trusted from `f=`, so an unknown `f=` there is never consulted; the placement and display hints (`c=`, `r=`, `x=`, `y=`, `X=`, `Y=`, `z=`, `p=`, `q=`, `U=`, `C=`, `I=`, `S=`, `O=`, `H=`, `V=`) are parsed and validated | any other `f=` format of a direct transport (`t=d`), which is the only transport whose declared type picks the decoder, any other delete selector (`d=p`, `d=c`, `d=x`, `d=y`, `d=z`), the shared-memory transport (`t=s`), a `U=1` on anything other than `a=p`, and any header key the decoder does not know, all `Unsupported`; a chunked file transport (`m=1`), which is `Malformed` instead, because a path arrives whole and there is no second half to concatenate; and, for a file transport only, a path that is relative, carries a `..` component or a NUL, is longer than 4096 bytes or does not open as a regular file (`Refused`), or a file over 8 MiB (`TooLarge`) |
+  | kitty graphics (APC `ESC _ G`) | `a=T` / `a=t` with `f=100` (one PNG) or `f=24`/`f=32` (raw RGB/RGBA with `s=` and `v=`), plus transfers chunked with `m=1` and keyed on `i=`, `a=p` to place an image that was already sent or to move the placement a repeated `p=` names, `a=p` or `a=T` (including omitted `a=` and chunked `m=1` transfers, requiring `i=`) with `U=1` to record a **virtual placement** — the prototype the Unicode placeholder cells of that image refer to, accepted with the image id, the requested `c=`/`r=` box and the optional `p=`, and drawing nothing by itself and showing its slices through the `U+10EEEE` cells that name it, and superseding the anchored placements of that same image that are already there, which are forgotten when it is recorded because the cells draw it from then on (a virtual placement declared before an anchor does not take it away) — `a=q` to ask whether an image is loaded (answered over the PTY), `a=d` to delete one image, one of its placements (`d=i` with a `p=`) or all of them, and the file transports `t=f`/`t=t`, whose payload is the base64 of a path and whose bytes are sniffed instead of trusted from `f=`, so an unknown `f=` there is never consulted; the placement and display hints (`c=`, `r=`, `x=`, `y=`, `X=`, `Y=`, `z=`, `p=`, `q=`, `U=`, `C=`, `I=`, `S=`, `O=`, `H=`, `V=`) are parsed and validated | any other `f=` format of a direct transport (`t=d`), which is the only transport whose declared type picks the decoder, any other delete selector (`d=p`, `d=c`, `d=x`, `d=y`, `d=z`), the shared-memory transport (`t=s`), a `U=1` on `a=t`, `a=q`, or `a=d` (`a=T, U=1` without `i=` is `Malformed`), and any header key the decoder does not know, all `Unsupported`; a chunked file transport (`m=1`), which is `Malformed` instead, because a path arrives whole and there is no second half to concatenate; and, for a file transport only, a path that is relative, carries a `..` component or a NUL, is longer than 4096 bytes or does not open as a regular file (`Refused`), or a file over 8 MiB (`TooLarge`) |
   | iTerm2 inline image (`OSC 1337;File=`) | `name=`, `width=`, `height=`, `preserveAspectRatio=` arguments (parsed; the display ones are ignored) with a base64 PNG body | `inline=0` (download-only) |
   | sixel (DCS `ESC P … q`) | RGB (`#Pc;2;Pr;Pg;Pb`) and HLS (`#Pc;1;Ph;Pl;Ps`) colour definitions, raster attributes | any other colour space |
 
@@ -481,9 +487,10 @@ or the application.
 
   What does **not** work, and why:
 
-  - Unicode placeholders are **drawn, and never shaped as text**. A kitty `a=p,U=1`
-    records the virtual placement the protocol's `U+10EEEE` cells refer to, and the
-    cells that name it now show it: the composer scans the visible rows, reads the
+  - Unicode placeholders are **drawn, and never shaped as text**. A kitty `a=p,U=1` or
+    `a=T,U=1` (including chunked `m=1` transfers with an `i=`, as `ratatui-image` /
+    `fist` sends) records the virtual placement the protocol's `U+10EEEE` cells refer
+    to, and the cells that name it now show it: the composer scans the visible rows, reads the
     cell's foreground as the image id (a palette index is its low byte, a truecolour
     value its 24 bits) and its diacritics as row, column and the id's most significant
     byte, applies the protocol's left-to-right inheritance for missing trailing
@@ -518,7 +525,12 @@ or the application.
     `a_placeholder_run_inherits_its_neighbours_diacritics`,
     `a_placeholder_row_whose_first_cell_carries_only_the_row_diacritic_draws`,
     `a_placeholder_with_no_virtual_placement_draws_nothing_among_many`,
-    `a_placeholder_cell_and_its_diacritics_are_not_text`.
+    `a_placeholder_cell_and_its_diacritics_are_not_text`,
+    `a_combined_transfer_virtual_placement_decodes_single_and_chunked`,
+    `a_combined_transfer_virtual_placement_requires_an_image_id`,
+    `a_non_display_action_with_unicode_placeholder_stays_unsupported`,
+    `a_combined_transfer_virtual_placement_registers_and_draws_via_placeholders`,
+    `an_oversized_combined_transfer_virtual_placement_is_dropped_without_virtual_record`.
   - An image is anchored to the buffer line the cursor was on when it arrived.
     When the screen scrolls, the anchors move with the lines, so an image follows
     its line into the scrollback and disappears only when that line is dropped.
@@ -594,12 +606,13 @@ or the application.
   - There is no clip rectangle for images in the renderer, so an image that is
     only partly on screen is cropped through its texture coordinates; the visible
     part is correct, the cropped part is not drawn at all.
-- **Search is plain substring.** `SearchState` / `find` / `count_matches`
-  (`crates/terminal/src/search.rs`) and the interactive overlay (`find_in_snapshot`
-  in `crates/app/src/ui.rs`) do substring matching with optional case folding.
-  There is no regular-expression search. The overlay highlights matches on the
-  visible screen; the buffer-wide forward/backward API exists in
-  `crates/terminal/src/search.rs`.
+- **Full-scrollback substring & regex search.** `SearchState` / `find` / `find_all` /
+  `count_matches` (`crates/terminal/src/search.rs`) walk the entire terminal buffer
+  (scrollback plus visible screen, capped at 50,000 hits per scan) in buffer
+  coordinates and support both plain substring matching and regular expressions via
+  `regex-automata`, with interactive `Alt+C` (case sensitivity) and `Alt+R` (regex)
+  toggles in `SearchOverlay` (`crates/app/src/ui.rs`). Jumping to a match centres the
+  viewport on that buffer line across scrollback history.
 - **Wide and fallback glyphs are grid-anchored.** `paint::row_text_item` splits a row
   into segments: a run of one-column cells in the primary face stays a single shaped
   string, and every cell that is wide or whose glyph may come from a fallback face

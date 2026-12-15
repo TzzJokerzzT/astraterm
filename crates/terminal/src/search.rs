@@ -1,13 +1,17 @@
 //! Scrollback search.
 //!
 //! Search walks the buffer line by line through the engine, so it covers both the
-//! visible screen and the scrollback. Matching is plain substring matching with
-//! optional case folding; regular expressions are intentionally not supported in
-//! this milestone (documented in `docs/TERMINAL_COMPATIBILITY.md`).
+//! visible screen and the scrollback. Matching supports plain substring matching
+//! and regular expressions with optional case sensitivity.
 
 use alacritty_terminal::index::Line;
+use regex_automata::meta::Regex;
+use regex_automata::util::syntax::Config as SyntaxConfig;
 
 use crate::engine::TerminalEngine;
+
+/// Maximum number of search matches collected for one buffer scan.
+pub const MAX_SEARCH_HITS: usize = 50_000;
 
 /// Direction of search.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -30,6 +34,7 @@ pub struct SearchHit {
 pub struct SearchState {
     pub query: String,
     pub case_sensitive: bool,
+    pub regex: bool,
     pub current: Option<SearchHit>,
     /// 1-based index and total, for the status line (`3/17`).
     pub match_count: usize,
@@ -82,6 +87,11 @@ pub fn find(
     if state.query.is_empty() {
         return None;
     }
+    let compiled = if state.regex {
+        Some(compile_regex(&state.query, state.case_sensitive).ok()?)
+    } else {
+        None
+    };
     let needle: Vec<char> = state.query.chars().collect();
     let (top, bottom) = engine.line_range();
     let (start_line, end_line) = (from.0.clamp(top, bottom), from.0.clamp(top, bottom));
@@ -95,20 +105,34 @@ pub fn find(
     };
 
     for line in order {
-        let chars: Vec<char> = engine.line_text(Line(line)).chars().collect();
+        let text = engine.line_text(Line(line));
         let is_origin = line == from.0;
-        let hit = match direction {
-            SearchDirection::Forward => {
-                let start = if is_origin { from.1 } else { 0 };
-                find_from(&chars, &needle, start, state.case_sensitive)
+        let hit = if let Some(re) = &compiled {
+            let line_hits = find_regex_in_line(re, &text);
+            match direction {
+                SearchDirection::Forward => line_hits
+                    .into_iter()
+                    .find(|(column, _)| !is_origin || *column >= from.1),
+                SearchDirection::Backward => line_hits
+                    .into_iter()
+                    .rev()
+                    .find(|(column, length)| !is_origin || column + length <= from.1),
             }
-            SearchDirection::Backward => {
-                let limit = if is_origin {
-                    from.1.min(chars.len())
-                } else {
-                    chars.len()
-                };
-                find_last(&chars[..limit], &needle, state.case_sensitive)
+        } else {
+            let chars: Vec<char> = text.chars().collect();
+            match direction {
+                SearchDirection::Forward => {
+                    let start = if is_origin { from.1 } else { 0 };
+                    find_from(&chars, &needle, start, state.case_sensitive)
+                }
+                SearchDirection::Backward => {
+                    let limit = if is_origin {
+                        from.1.min(chars.len())
+                    } else {
+                        chars.len()
+                    };
+                    find_last(&chars[..limit], &needle, state.case_sensitive)
+                }
             }
         };
         if let Some((column, length)) = hit {
@@ -123,6 +147,92 @@ pub fn find(
         }
     }
     None
+}
+
+/// Finds every match across the full terminal buffer (scrollback + visible screen).
+///
+/// Returns `Err` with the syntax message when `regex` is true and `query` is invalid.
+/// Matches are collected in top-to-bottom, left-to-right buffer order and capped at
+/// [`MAX_SEARCH_HITS`].
+pub fn find_all(
+    engine: &TerminalEngine,
+    query: &str,
+    case_sensitive: bool,
+    regex: bool,
+) -> Result<Vec<SearchHit>, String> {
+    if query.is_empty() {
+        return Ok(Vec::new());
+    }
+    let compiled = if regex {
+        Some(compile_regex(query, case_sensitive)?)
+    } else {
+        None
+    };
+    let needle: Vec<char> = query.chars().collect();
+    let (top, bottom) = engine.line_range();
+    let mut hits = Vec::new();
+    for line in top..=bottom {
+        if hits.len() >= MAX_SEARCH_HITS {
+            break;
+        }
+        let text = engine.line_text(Line(line));
+        if let Some(re) = &compiled {
+            for (column, length) in find_regex_in_line(re, &text) {
+                hits.push(SearchHit {
+                    line,
+                    column,
+                    length,
+                });
+                if hits.len() >= MAX_SEARCH_HITS {
+                    break;
+                }
+            }
+        } else {
+            let chars: Vec<char> = text.chars().collect();
+            if needle.len() > chars.len() {
+                continue;
+            }
+            let mut index = 0;
+            while index + needle.len() <= chars.len() {
+                if matches_at(&chars, index, &needle, case_sensitive) {
+                    hits.push(SearchHit {
+                        line,
+                        column: index,
+                        length: needle.len(),
+                    });
+                    if hits.len() >= MAX_SEARCH_HITS {
+                        break;
+                    }
+                    index += needle.len();
+                } else {
+                    index += 1;
+                }
+            }
+        }
+    }
+    Ok(hits)
+}
+
+fn compile_regex(query: &str, case_sensitive: bool) -> Result<Regex, String> {
+    Regex::builder()
+        .syntax(SyntaxConfig::new().case_insensitive(!case_sensitive))
+        .build(query)
+        .map_err(|error| error.to_string())
+}
+
+fn find_regex_in_line(re: &Regex, text: &str) -> Vec<(usize, usize)> {
+    let mut matches = Vec::new();
+    for found in re.find_iter(text) {
+        if found.start() == found.end() {
+            continue;
+        }
+        let column = text[..found.start()].chars().count();
+        let length = text[found.start()..found.end()].chars().count();
+        if length > 0 {
+            matches.push((column, length));
+        }
+    }
+    matches
 }
 
 /// First match at or after `start`, in character columns.
@@ -172,6 +282,11 @@ fn matches_at(chars: &[char], index: usize, needle: &[char], case_sensitive: boo
 pub fn count_matches(engine: &TerminalEngine, state: &SearchState) -> usize {
     if state.query.is_empty() {
         return 0;
+    }
+    if state.regex {
+        return find_all(engine, &state.query, state.case_sensitive, true)
+            .map(|hits| hits.len())
+            .unwrap_or(0);
     }
     let needle: Vec<char> = state.query.chars().collect();
     let (top, bottom) = engine.line_range();
@@ -342,5 +457,46 @@ mod tests {
         assert_eq!(state.query, "a");
         state.clear();
         assert!(!state.is_active());
+    }
+
+    #[test]
+    fn find_all_reaches_scrollback_history_above_line_zero() {
+        let mut content = String::new();
+        for index in 0..30 {
+            content.push_str(&format!("line-{index:02} target\r\n"));
+        }
+        let engine = engine_with(&content);
+        let hits = find_all(&engine, "line-02 target", false, false).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert!(
+            hits[0].line < 0,
+            "old scrollback match must carry negative buffer line index, got {}",
+            hits[0].line
+        );
+        assert_eq!(hits[0].column, 0);
+        assert_eq!(hits[0].length, "line-02 target".len());
+    }
+
+    #[test]
+    fn find_all_supports_regex_case_and_utf8_columns() {
+        let engine = engine_with("café 123\r\nError code 404\r\nerr 99\r\n");
+
+        // Multi-byte UTF-8 text: column and length are character counts, not byte offsets.
+        let utf8_hits = find_all(&engine, r"café \d+", false, true).unwrap();
+        assert_eq!(utf8_hits.len(), 1);
+        assert_eq!(utf8_hits[0].column, 0);
+        assert_eq!(utf8_hits[0].length, 8);
+
+        let ci = find_all(&engine, r"err(or)?", false, true).unwrap();
+        assert_eq!(ci.len(), 2);
+
+        let cs = find_all(&engine, r"Error\s+\w+\s+\d+", true, true).unwrap();
+        assert_eq!(cs.len(), 1);
+
+        let cs_miss = find_all(&engine, r"^error", true, true).unwrap();
+        assert!(cs_miss.is_empty());
+
+        let invalid = find_all(&engine, r"[unclosed", false, true);
+        assert!(invalid.is_err());
     }
 }

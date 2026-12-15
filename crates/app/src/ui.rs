@@ -5,7 +5,7 @@
 //! interaction state. It never owns PTY sessions; those live in the application so
 //! that several windows can share one manager.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -21,7 +21,6 @@ use astraterm_renderer::Renderer;
 use astraterm_renderer::paint::{self, ImageItem, ImagePixels, PaintOptions, Scene, TextItem};
 use astraterm_session::SessionManager;
 use astraterm_settings_ui::panel::{PanelStyle, SettingsPanel};
-use astraterm_terminal::TerminalEngine;
 use astraterm_terminal::image::{
     ImagePlacement, ImageProtocol, ImageStore, SourceRect, VirtualPlacement,
 };
@@ -30,12 +29,20 @@ use astraterm_terminal::image_decode::{
 };
 use astraterm_terminal::kitty_diacritics;
 use astraterm_terminal::snapshot::{CellSnapshot, RowSnapshot, Snapshot, SnapshotColor};
+use astraterm_terminal::{SearchHit, TerminalEngine};
 use astraterm_workspace::tree::SplitId;
 use astraterm_workspace::{LayoutConfig, Pane, Tab, WindowState};
 
 use crate::chrome;
+use crate::copy_mode::CopyModeState;
+use crate::hints::HintsOverlay;
 use crate::ime::{self, CursorCell};
+use crate::palette::{PaletteOverlay, VISIBLE_ROWS as PALETTE_VISIBLE_ROWS};
 use crate::prompt;
+use crate::shortcuts::{ShortcutsMode, ShortcutsOverlay};
+use crate::workspaces::{
+    VISIBLE_ROWS as WORKSPACES_VISIBLE_ROWS, WorkspacesMode, WorkspacesOverlay,
+};
 use winit::dpi::{PhysicalPosition, PhysicalSize};
 use winit::window::Window;
 
@@ -59,6 +66,9 @@ pub const BELL_FLASH_DURATION: Duration = Duration::from_millis(400);
 
 /// Thickness of the bell's border flash, in device pixels.
 const BELL_FLASH_THICKNESS: u32 = 2;
+
+/// Amber highlight painted across pane headers when input broadcast is active.
+const BROADCAST_ACCENT: Rgb = Rgb::new(0xe5, 0xc0, 0x7b);
 
 /// Scene item id of the input method's composition (S4).
 ///
@@ -207,6 +217,11 @@ pub enum Overlay {
     Rename(RenameOverlay),
     Settings(Box<SettingsPanel>),
     Confirm(ConfirmDialog),
+    Palette(PaletteOverlay),
+    CopyMode(CopyModeState),
+    Hints(HintsOverlay),
+    Shortcuts(ShortcutsOverlay),
+    Workspaces(WorkspacesOverlay),
 }
 
 /// Inline rename prompt for the active tab.
@@ -248,6 +263,13 @@ impl std::fmt::Debug for Overlay {
             Overlay::Rename(rename) => write!(f, "Overlay::Rename({:?})", rename.buffer),
             Overlay::Settings(_) => write!(f, "Overlay::Settings"),
             Overlay::Confirm(confirm) => write!(f, "Overlay::Confirm({:?})", confirm.message),
+            Overlay::Palette(palette) => write!(f, "Overlay::Palette({:?})", palette.query),
+            Overlay::CopyMode(cm) => write!(f, "Overlay::CopyMode({:?})", cm.mode),
+            Overlay::Hints(hints) => write!(f, "Overlay::Hints({})", hints.hints.len()),
+            Overlay::Shortcuts(shortcuts) => {
+                write!(f, "Overlay::Shortcuts({:?})", shortcuts.query)
+            }
+            Overlay::Workspaces(ws) => write!(f, "Overlay::Workspaces({:?})", ws.query),
         }
     }
 }
@@ -257,9 +279,11 @@ impl std::fmt::Debug for Overlay {
 pub struct SearchOverlay {
     pub query: String,
     pub case_sensitive: bool,
-    /// Matches found on the visible screen, as `(row, start column, length)`.
-    pub highlights: Vec<(usize, usize, usize)>,
-    /// Index of the current highlight.
+    pub regex: bool,
+    pub regex_error: Option<String>,
+    /// Matches across the entire buffer (scrollback + visible screen).
+    pub hits: Vec<SearchHit>,
+    /// Index of the current hit.
     pub current: usize,
 }
 
@@ -281,19 +305,18 @@ pub enum PendingAction {
 
 /// The window's floating terminal.
 ///
-/// It is deliberately *outside* the workspace: the mosaic layout and the reflow
-/// never see it, so the mosaic's splits, zooms and divider drags ignore it, and it
-/// is never persisted (S5). It keeps its own layout, so it can hold several panes
-/// with their own dividers and sizes (S7); several *tabs* inside it are a separate
-/// task (T6).
+/// It lives on the window UI rather than in `WindowState`, so the mosaic's
+/// splits, zooms and divider drags ignore it, and it is never persisted (S5). It
+/// keeps its own [`WindowState`] of tabs and split trees, so each floating tab can
+/// hold several panes with their own dividers and sizes.
 ///
 /// A window owns at most one, and it keeps its own sessions, which survive being
 /// hidden: hiding only flips `visible` and never touches a PTY.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Floating {
-    /// Its own split layout: the focused pane, the zoom and the divider ratios of
-    /// the floating panes. One tab only.
-    pub tab: Tab,
+    /// Its own workspace of tabs: focused pane, zoom and divider ratios of each
+    /// floating tab, outside the mosaic.
+    pub workspace: WindowState,
     /// Session of every floating pane, by pane, which is how the keyboard, paste
     /// and the mouse reach them. A hide/show cycle never replaces a session.
     pub sessions: BTreeMap<PaneId, SessionId>,
@@ -308,7 +331,7 @@ impl Floating {
         let mut sessions = BTreeMap::new();
         sessions.insert(pane, session);
         Self {
-            tab: Tab::new(String::new(), pane),
+            workspace: WindowState::new(WindowId::next(), Tab::new(String::new(), pane)),
             sessions,
             visible: true,
         }
@@ -324,18 +347,62 @@ impl Floating {
         !self.visible
     }
 
-    /// Pane that has the focus inside the floating terminal.
-    pub fn active_pane(&self) -> PaneId {
-        self.tab.zoomed.unwrap_or(self.tab.active_pane)
+    /// Active tab of the floating terminal.
+    pub fn active_tab(&self) -> &Tab {
+        self.workspace
+            .active_tab()
+            .unwrap_or(&self.workspace.tabs[0])
     }
 
-    /// Makes `pane` the floating terminal's focused pane.
+    /// Mutable active tab of the floating terminal.
+    pub fn active_tab_mut(&mut self) -> &mut Tab {
+        let active = self.workspace.active_tab;
+        if let Some(index) = self.workspace.tabs.iter().position(|tab| tab.id == active) {
+            &mut self.workspace.tabs[index]
+        } else {
+            &mut self.workspace.tabs[0]
+        }
+    }
+
+    pub fn active_tab_id(&self) -> TabId {
+        self.workspace.active_tab
+    }
+
+    pub fn tab_count(&self) -> usize {
+        self.workspace.tabs.len()
+    }
+
+    pub fn tab(&self, id: TabId) -> Option<&Tab> {
+        self.workspace.tab(id)
+    }
+
+    pub fn tab_mut(&mut self, id: TabId) -> Option<&mut Tab> {
+        self.workspace.tab_mut(id)
+    }
+
+    /// Pane that has the focus inside the floating terminal.
+    pub fn active_pane(&self) -> PaneId {
+        let tab = self.active_tab();
+        tab.zoomed.unwrap_or(tab.active_pane)
+    }
+
+    /// Makes `pane` the floating terminal's focused pane, switching to its tab if needed.
     ///
     /// Returns `false` for a pane the float does not hold, so no caller can hand the
     /// float's focus to a mosaic pane. Focus survives a hide/show cycle because it
-    /// lives in the float's tab, which hiding never touches.
+    /// lives in the float's workspace, which hiding never touches.
     pub fn focus(&mut self, pane: PaneId) -> bool {
-        self.tab.focus(pane)
+        let Some(tab_id) = self
+            .workspace
+            .tabs
+            .iter()
+            .find(|tab| tab.root.contains(pane))
+            .map(|tab| tab.id)
+        else {
+            return false;
+        };
+        self.workspace.active_tab = tab_id;
+        self.active_tab_mut().focus(pane)
     }
 
     /// Focuses the floating pane under a pointer position.
@@ -350,9 +417,9 @@ impl Floating {
 
     /// Moves the float's focus one pane in `direction`.
     ///
-    /// `rect` is the float's box and `layout` the layout config, exactly as a mosaic
-    /// tab does it, so the traversal is geometric. Returns `false` when nothing lies
-    /// that way: the focus stays inside the float and never jumps to the mosaic
+    /// `rect` is the float's content box and `layout` the layout config, exactly as a
+    /// mosaic tab does it, so the traversal is geometric. Returns `false` when nothing
+    /// lies that way: the focus stays inside the float and never jumps to the mosaic
     /// behind it.
     pub fn focus_direction(
         &mut self,
@@ -360,21 +427,26 @@ impl Floating {
         rect: Rect,
         layout: LayoutConfig,
     ) -> bool {
-        self.tab.focus_direction(direction, rect, layout)
+        self.active_tab_mut()
+            .focus_direction(direction, rect, layout)
     }
 
-    /// Panes of the floating terminal, in layout order.
+    /// Panes across all tabs of the floating terminal.
     pub fn panes(&self) -> Vec<PaneId> {
-        self.tab.panes()
+        self.workspace.tabs.iter().flat_map(Tab::panes).collect()
     }
 
+    /// Pane count of the active floating tab.
     pub fn pane_count(&self) -> usize {
-        self.tab.pane_count()
+        self.active_tab().pane_count()
     }
 
-    /// Whether `pane` belongs to the floating terminal instead of the mosaic.
+    /// Whether `pane` belongs to any tab of the floating terminal instead of the mosaic.
     pub fn contains(&self, pane: PaneId) -> bool {
-        self.tab.root.contains(pane)
+        self.workspace
+            .tabs
+            .iter()
+            .any(|tab| tab.root.contains(pane))
     }
 
     /// Session bound to one floating pane.
@@ -392,28 +464,122 @@ impl Floating {
         self.sessions.values().any(|bound| *bound == session)
     }
 
+    /// Appends a new single-pane tab inside the floating terminal and focuses it.
+    pub fn add_tab(&mut self, pane: PaneId, session: SessionId) -> TabId {
+        let tab = Tab::new(String::new(), pane);
+        let id = tab.id;
+        self.sessions.insert(pane, session);
+        self.workspace.add_tab(tab);
+        id
+    }
+
     /// Splits the focused floating pane and binds `session` to the new one.
     ///
     /// Returns `false` when the layout refused the new pane, in which case the
     /// caller must close the session it created.
     pub fn split_active(&mut self, axis: SplitAxis, pane: PaneId, session: SessionId) -> bool {
-        if self.tab.split_focused(axis, pane).is_none() {
+        if self.active_tab_mut().split_focused(axis, pane).is_none() {
             return false;
         }
         self.sessions.insert(pane, session);
         true
     }
 
-    /// Closes one floating pane, leaving the others on screen.
+    /// Closes one floating pane, closing its tab when it was the tab's last pane and
+    /// more than one floating tab remains.
     ///
-    /// Returns `false` for the last pane, which is the caller's cue to destroy the
-    /// floating terminal and its sessions instead.
+    /// Returns `false` for the last pane of the last floating tab, which is the
+    /// caller's cue to destroy the floating terminal and its sessions instead.
     pub fn close_pane(&mut self, pane: PaneId) -> bool {
-        if !self.tab.close_pane(pane) {
+        let Some(tab_id) = self
+            .workspace
+            .tabs
+            .iter()
+            .find(|tab| tab.root.contains(pane))
+            .map(|tab| tab.id)
+        else {
             return false;
+        };
+        let closed_in_tab = self
+            .workspace
+            .tab_mut(tab_id)
+            .is_some_and(|tab| tab.close_pane(pane));
+        if closed_in_tab {
+            self.sessions.remove(&pane);
+            return true;
         }
-        self.sessions.remove(&pane);
-        true
+        if self.workspace.close_tab(tab_id) {
+            self.sessions.remove(&pane);
+            return true;
+        }
+        false
+    }
+
+    /// Closes a floating tab when more than one exists, returning its removed
+    /// `(pane, session)` pairs.
+    ///
+    /// Returns `None` when it is the last floating tab, signalling the caller to
+    /// destroy the floating terminal instead.
+    pub fn close_tab(&mut self, id: TabId) -> Option<Vec<(PaneId, SessionId)>> {
+        if self.workspace.tabs.len() <= 1 {
+            return None;
+        }
+        let panes = self.workspace.tab(id)?.panes();
+        if !self.workspace.close_tab(id) {
+            return None;
+        }
+        let removed = panes
+            .into_iter()
+            .filter_map(|pane| self.sessions.remove(&pane).map(|session| (pane, session)))
+            .collect();
+        Some(removed)
+    }
+
+    pub fn next_tab(&mut self) -> bool {
+        self.workspace.next_tab()
+    }
+
+    pub fn previous_tab(&mut self) -> bool {
+        self.workspace.previous_tab()
+    }
+
+    pub fn select_index(&mut self, index: usize) -> bool {
+        self.workspace.select_index(index)
+    }
+
+    pub fn move_tab(&mut self, from: usize, to: usize) -> bool {
+        self.workspace.move_tab(from, to)
+    }
+
+    pub fn active_index(&self) -> Option<usize> {
+        self.workspace.active_index()
+    }
+
+    /// Detaches `pane` from the floating workspace without closing its session.
+    ///
+    /// Returns `(session, now_empty)` where `now_empty` is `true` when `pane` was
+    /// the last remaining pane in the floating terminal.
+    pub fn detach_pane(&mut self, pane: PaneId) -> Option<(SessionId, bool)> {
+        let tab_id = self
+            .workspace
+            .tabs
+            .iter()
+            .find(|tab| tab.root.contains(pane))
+            .map(|tab| tab.id)?;
+        let closed_in_tab = self
+            .workspace
+            .tab_mut(tab_id)
+            .is_some_and(|tab| tab.close_pane(pane));
+        let mut now_empty = false;
+        if !closed_in_tab {
+            if self.workspace.tabs.len() <= 1 {
+                now_empty = true;
+            } else {
+                let _ = self.workspace.close_tab(tab_id);
+            }
+        }
+        let session = self.sessions.remove(&pane)?;
+        Some((session, now_empty))
     }
 }
 
@@ -705,6 +871,12 @@ pub struct WindowUi {
     pub last_key_text: Option<(String, Instant)>,
     /// Session ids bound to panes, so the window can be torn down cleanly.
     pub session_bindings: BTreeMap<PaneId, astraterm_core::SessionId>,
+    /// Independent scrollback search state remembered per pane.
+    pub searches: BTreeMap<PaneId, SearchOverlay>,
+    /// Tabs currently mirroring keyboard and paste input across all their panes.
+    pub broadcast_tabs: BTreeSet<TabId>,
+    /// Name of the currently loaded named workspace, if any.
+    pub active_workspace: Option<String>,
     /// The floating terminal, if one was opened in this window.
     pub floating: Option<Floating>,
     /// Last rectangle handed to the platform for the input method's candidate window.
@@ -756,6 +928,9 @@ impl WindowUi {
             status: None,
             last_key_text: None,
             session_bindings: BTreeMap::new(),
+            searches: BTreeMap::new(),
+            broadcast_tabs: BTreeSet::new(),
+            active_workspace: None,
             floating: None,
             last_ime_area: None,
             preedit: None,
@@ -782,6 +957,11 @@ impl WindowUi {
         self.renderer.resize(size);
         self.size = Size::new(size.width.max(1), size.height.max(1));
         self.metrics = self.renderer.cell_metrics();
+        if let Overlay::Shortcuts(shortcuts) = &mut self.overlay {
+            shortcuts.set_visible_rows(shortcuts_visible_rows(self.size, self.metrics));
+        } else if let Overlay::Workspaces(ws) = &mut self.overlay {
+            ws.set_visible_rows(WORKSPACES_VISIBLE_ROWS);
+        }
         self.window.request_redraw();
     }
 
@@ -855,7 +1035,7 @@ impl WindowUi {
         grid_size_of(&self.config, self.metrics, self.scale, rect)
     }
 
-    /// Pane rectangles of the floating terminal, inside its own box.
+    /// Pane rectangles of the floating terminal, inside its content box.
     ///
     /// Empty while there is no floating terminal or it is hidden: a hidden float
     /// has no on-screen geometry, so nothing is painted, hit-tested or resized
@@ -864,11 +1044,11 @@ impl WindowUi {
         let Some(floating) = self.floating.as_ref() else {
             return Vec::new();
         };
-        let Some(rect) = self.floating_rect() else {
+        let Some(rect) = self.floating_content_rect() else {
             return Vec::new();
         };
         floating
-            .tab
+            .active_tab()
             .layout(rect, self.layout)
             .into_iter()
             .map(|placement| (placement.pane, placement.rect))
@@ -880,10 +1060,59 @@ impl WindowUi {
         let Some(floating) = self.floating.as_ref() else {
             return Vec::new();
         };
-        let Some(rect) = self.floating_rect() else {
+        let Some(rect) = self.floating_content_rect() else {
             return Vec::new();
         };
-        floating.tab.dividers(rect, self.layout)
+        floating.active_tab().dividers(rect, self.layout)
+    }
+
+    /// Rectangle of the floating terminal's tab strip, empty when only one tab exists
+    /// or the float is hidden.
+    pub fn floating_tab_strip_rect(&self) -> Rect {
+        let Some(floating) = self.floating.as_ref() else {
+            return Rect::default();
+        };
+        if floating.tab_count() <= 1 {
+            return Rect::default();
+        }
+        let Some(rect) = self.floating_rect() else {
+            return Rect::default();
+        };
+        let height = (self.metrics.height + CHROME_PADDING).min(rect.height / 2);
+        Rect::new(rect.x, rect.y, rect.width, height)
+    }
+
+    /// Rectangle available to the floating terminal's panes, inset below its tab
+    /// strip when multiple tabs are open.
+    pub fn floating_content_rect(&self) -> Option<Rect> {
+        let rect = self.floating_rect()?;
+        let strip = self.floating_tab_strip_rect();
+        if strip.is_empty() {
+            Some(rect)
+        } else {
+            Some(Rect::new(
+                rect.x,
+                rect.y + strip.height as i32,
+                rect.width,
+                rect.height.saturating_sub(strip.height),
+            ))
+        }
+    }
+
+    /// Tab index at a pointer position inside the floating terminal's tab strip.
+    pub fn floating_tab_at(&self, x: f64, y: f64) -> Option<usize> {
+        let floating = self.floating.as_ref()?;
+        let strip = self.floating_tab_strip_rect();
+        if strip.is_empty() || !strip.contains(x, y) {
+            return None;
+        }
+        let widths: Vec<u32> = floating
+            .workspace
+            .tabs
+            .iter()
+            .map(|tab| self.tab_width(tab))
+            .collect();
+        chrome::horizontal_tab_hit(strip, &widths, x)
     }
 
     /// Pane under a pointer position.
@@ -940,7 +1169,7 @@ impl WindowUi {
     /// mosaic behind it.
     pub fn focus_direction(&mut self, direction: FocusDirection) -> bool {
         let layout = self.layout;
-        if let Some(rect) = self.floating_rect()
+        if let Some(rect) = self.floating_content_rect()
             && let Some(floating) = self.floating.as_mut()
         {
             return floating.focus_direction(direction, rect, layout);
@@ -1100,27 +1329,31 @@ impl WindowUi {
 
     /// Label shown in the tab strip.
     pub fn tab_label(&self, tab: &Tab) -> String {
-        if !tab.title.is_empty() {
-            return tab.title.clone();
+        let mut label = tab_label_of(tab, &self.panes, &self.config.terminal.shell);
+        if self.is_tab_broadcasting(tab.id) {
+            label.push_str(" [B]");
         }
-        let pane = self.active_pane_of(tab);
-        let pane_meta = pane.and_then(|pane| self.panes.get(&pane));
-        match pane_meta {
-            Some(meta) => {
-                let shell = &self.config.terminal.shell;
-                let title = meta.display_title(shell);
-                if tab.zoomed.is_some() {
-                    format!("{title} [z]")
-                } else {
-                    title
-                }
-            }
-            None => "shell".to_owned(),
-        }
+        label
     }
 
-    fn active_pane_of(&self, tab: &Tab) -> Option<PaneId> {
-        Some(tab.zoomed.unwrap_or(tab.active_pane))
+    /// Whether `tab` currently broadcasts input to all of its panes.
+    pub fn is_tab_broadcasting(&self, tab: TabId) -> bool {
+        self.broadcast_tabs.contains(&tab)
+    }
+
+    /// Whether the currently driven tab broadcasts input to all of its panes.
+    pub fn is_broadcasting(&self) -> bool {
+        self.is_tab_broadcasting(self.driven_tab_id())
+    }
+
+    /// Panes that should receive typed keys and pastes right now.
+    pub fn input_target_panes(&self) -> Vec<PaneId> {
+        if self.is_broadcasting()
+            && let Some(tab) = self.driven_tab()
+        {
+            return tab.panes();
+        }
+        self.focused_pane().into_iter().collect()
     }
 
     /// Currently focused pane of the active tab, ignoring the floating terminal.
@@ -1128,11 +1361,11 @@ impl WindowUi {
         tab_parent(&self.workspace)
     }
 
-    /// Layout the keyboard drives: the floating terminal's while it is visible,
-    /// the active mosaic tab otherwise.
+    /// Layout the keyboard drives: the floating terminal's active tab while it is
+    /// visible, the active mosaic tab otherwise.
     pub fn driven_tab(&self) -> Option<&Tab> {
         match self.floating.as_ref() {
-            Some(floating) if floating.visible => Some(&floating.tab),
+            Some(floating) if floating.visible => Some(floating.active_tab()),
             _ => self.workspace.active_tab(),
         }
     }
@@ -1140,9 +1373,37 @@ impl WindowUi {
     /// Mutable form of [`WindowUi::driven_tab`].
     pub fn driven_tab_mut(&mut self) -> Option<&mut Tab> {
         match self.floating.as_mut() {
-            Some(floating) if floating.visible => Some(&mut floating.tab),
+            Some(floating) if floating.visible => Some(floating.active_tab_mut()),
             _ => self.workspace.active_tab_mut(),
         }
+    }
+
+    /// Identifier of the tab that currently receives keyboard shortcuts.
+    pub fn driven_tab_id(&self) -> TabId {
+        match self.floating.as_ref() {
+            Some(floating) if floating.visible => floating.active_tab_id(),
+            _ => self.workspace.active_tab,
+        }
+    }
+
+    /// Looks up a tab by identifier across the floating terminal and the mosaic.
+    pub fn tab(&self, id: TabId) -> Option<&Tab> {
+        self.floating
+            .as_ref()
+            .and_then(|floating| floating.tab(id))
+            .or_else(|| self.workspace.tab(id))
+    }
+
+    /// Mutable lookup of a tab across the floating terminal and the mosaic.
+    pub fn tab_mut(&mut self, id: TabId) -> Option<&mut Tab> {
+        if let Some(tab) = self
+            .floating
+            .as_mut()
+            .and_then(|floating| floating.tab_mut(id))
+        {
+            return Some(tab);
+        }
+        self.workspace.tab_mut(id)
     }
 
     /// Adjusts the ratio of the divider named by its raw identifier.
@@ -1152,11 +1413,11 @@ impl WindowUi {
     /// a floating divider never moves a mosaic pane, and the other way round (S7).
     pub fn adjust_split_ratio(&mut self, split: u64, delta: f32) -> bool {
         let layout = self.layout;
-        if let Some(rect) = self.floating_rect()
+        if let Some(rect) = self.floating_content_rect()
             && let Some(floating) = self.floating.as_mut()
-            && let Some(id) = split_with_raw(&floating.tab, rect, layout, split)
+            && let Some(id) = split_with_raw(floating.active_tab(), rect, layout, split)
         {
-            return floating.tab.root.adjust_ratio(id, delta);
+            return floating.active_tab_mut().root.adjust_ratio(id, delta);
         }
         let rect = self.terminal_rect();
         let Some(tab) = self.workspace.active_tab_mut() else {
@@ -1211,6 +1472,7 @@ impl WindowUi {
         self.compose_tab_strip(&mut scene);
 
         let focused = self.focused_pane();
+        let mosaic_broadcasting = self.is_tab_broadcasting(self.workspace.active_tab);
         let rects = self.pane_rects();
         // A mosaic tab frames its panes only once it is split; the images follow the
         // same decision as the glyphs so an image stays on its cells.
@@ -1224,9 +1486,10 @@ impl WindowUi {
             };
             let snapshot = session.snapshot();
             let session_id = session.id;
+            let in_copy_mode = matches!(&self.overlay, Overlay::CopyMode(cm) if cm.pane == *pane);
             let options = PaintOptions {
                 padding: self.padding(),
-                draw_cursor: focused == Some(*pane) && self.cursor_phase,
+                draw_cursor: focused == Some(*pane) && self.cursor_phase && !in_copy_mode,
                 // The translucent terminal background is painted once by the scene
                 // clear; painting the pane background again would compound alpha and
                 // make the window look opaque.
@@ -1254,8 +1517,27 @@ impl WindowUi {
                 self.compose_images(&mut scene, *rect, show_border, &snapshot, anchored);
             }
 
-            if let Overlay::Search(search) = &self.overlay {
-                self.paint_search_highlights(&mut scene, *rect, &snapshot, search);
+            if let Some(search) = search_for_pane(focused, *pane, &self.overlay) {
+                self.paint_search_highlights(&mut scene, *rect, show_border, &snapshot, search);
+            }
+
+            match &self.overlay {
+                Overlay::CopyMode(cm) if cm.pane == *pane => {
+                    self.paint_copy_mode_cursor(&mut scene, *rect, show_border, &snapshot, cm);
+                }
+                Overlay::Hints(hints) if hints.pane == *pane => {
+                    self.paint_hints_overlay(&mut scene, *rect, show_border, hints);
+                }
+                _ => {}
+            }
+
+            if mosaic_broadcasting {
+                let inner = if show_border { rect.shrunk(1) } else { *rect };
+                scene.push_quad(
+                    Rect::new(inner.x, inner.y, inner.width, 2),
+                    BROADCAST_ACCENT,
+                    0.95,
+                );
             }
 
             // Both are drawn over the pane's own cells and both belong to the pane that
@@ -1313,7 +1595,9 @@ impl WindowUi {
         let Some(floating) = self.floating.as_ref() else {
             return;
         };
+        self.compose_floating_tab_strip(scene);
         let focused = floating.active_pane();
+        let floating_broadcasting = self.is_tab_broadcasting(floating.active_tab_id());
         // A floating pane is always framed, split or not: the float is a box drawn
         // over the mosaic, so its border is what separates it from the text behind
         // it. The single-pane float painted one before the float could be split, and
@@ -1334,11 +1618,12 @@ impl WindowUi {
                 continue;
             };
             let snapshot = session.snapshot();
+            let in_copy_mode = matches!(&self.overlay, Overlay::CopyMode(cm) if cm.pane == pane);
             let options = PaintOptions {
                 padding: self.padding(),
                 // A visible floating terminal always has the focus, so the cursor of
                 // its focused pane follows the same blink phase as any other pane.
-                draw_cursor: focused == pane && self.cursor_phase,
+                draw_cursor: focused == pane && self.cursor_phase && !in_copy_mode,
                 // Opaque: the floating terminal covers the mosaic, and the mosaic must
                 // not show through its cells.
                 background_alpha: 1.0,
@@ -1359,8 +1644,25 @@ impl WindowUi {
             if let Some(anchored) = images.get(&session_id) {
                 self.compose_images(scene, rect, show_border, &snapshot, anchored);
             }
-            if let Overlay::Search(search) = &self.overlay {
-                self.paint_search_highlights(scene, rect, &snapshot, search);
+            if let Some(search) = search_for_pane(Some(focused), pane, &self.overlay) {
+                self.paint_search_highlights(scene, rect, show_border, &snapshot, search);
+            }
+            match &self.overlay {
+                Overlay::CopyMode(cm) if cm.pane == pane => {
+                    self.paint_copy_mode_cursor(scene, rect, show_border, &snapshot, cm);
+                }
+                Overlay::Hints(hints) if hints.pane == pane => {
+                    self.paint_hints_overlay(scene, rect, show_border, hints);
+                }
+                _ => {}
+            }
+            if floating_broadcasting {
+                let inner = if show_border { rect.shrunk(1) } else { rect };
+                scene.push_quad(
+                    Rect::new(inner.x, inner.y, inner.width, 2),
+                    BROADCAST_ACCENT,
+                    0.95,
+                );
             }
             if focused == pane {
                 self.compose_bell_flash(scene, rect, show_border);
@@ -1526,6 +1828,56 @@ impl WindowUi {
         }
     }
 
+    fn compose_floating_tab_strip(&self, scene: &mut Scene) {
+        let Some(floating) = self.floating.as_ref() else {
+            return;
+        };
+        let strip = self.floating_tab_strip_rect();
+        if strip.is_empty() {
+            return;
+        }
+        scene.push_quad(strip, self.theme.palette.tab_bar_background, 1.0);
+        let active_id = floating.active_tab_id();
+        let mut offset = strip.x + 8;
+        for tab in &floating.workspace.tabs {
+            let active = tab.id == active_id;
+            let width = self.tab_width(tab);
+            let tab_rect = Rect::new(offset, strip.y, width, strip.height);
+            if active {
+                scene.push_quad(tab_rect, self.theme.palette.tab_active_background, 1.0);
+                scene.push_quad(
+                    Rect::new(tab_rect.x, tab_rect.bottom() - 2, tab_rect.width, 2),
+                    self.theme.palette.accent,
+                    1.0,
+                );
+            }
+            let label_text = self.fit_label(&self.tab_label(tab), tab_rect.width.saturating_sub(4));
+            scene.push_text(TextItem::plain(
+                1_400_000 + tab.id.raw(),
+                (
+                    (offset + 8) as f32,
+                    (strip.y + CHROME_PADDING as i32 / 2) as f32,
+                ),
+                label_text,
+                paint::rgba(
+                    if active {
+                        self.theme.palette.tab_active_foreground
+                    } else {
+                        self.theme.palette.tab_inactive_foreground
+                    },
+                    1.0,
+                ),
+                tab_rect,
+            ));
+            offset += tab_rect.width as i32;
+        }
+        scene.push_quad(
+            Rect::new(strip.x, strip.bottom() - 1, strip.width, 1),
+            self.theme.palette.pane_border,
+            1.0,
+        );
+    }
+
     fn compose_tab_strip(&self, scene: &mut Scene) {
         let strip = self.tab_strip_rect();
         if strip.is_empty() {
@@ -1632,14 +1984,25 @@ impl WindowUi {
 
         // Left: what the focused session is doing.
         let mut parts: Vec<String> = Vec::new();
+        if let Some(name) = &self.active_workspace {
+            parts.push(format!("ws:{name}"));
+        }
+        if self.is_broadcasting() {
+            parts.push("BROADCAST".to_owned());
+        }
         if let Some(pane) = self.focused_pane()
             && let Some(session) = sessions.for_pane(pane)
         {
             // S1: the shell's own `OSC 133` marks say whether a command is running and
             // what the last one returned. No marks, no segment: a program that never
             // sends the sequence sees exactly today's status bar.
-            if let Some(state) = prompt::prompt_state(session.engine.semantic_marks()) {
-                parts.push(state.label());
+            if let Some(label) = prompt::prompt_label(
+                session.engine.semantic_marks(),
+                session.engine.command_started_at(),
+                session.engine.last_command_duration(),
+                Instant::now(),
+            ) {
+                parts.push(label);
             }
             if let Some(title) = session.title.clone().or_else(|| session.label.clone()) {
                 parts.push(title);
@@ -1709,16 +2072,24 @@ impl WindowUi {
         &self,
         scene: &mut Scene,
         rect: Rect,
+        show_border: bool,
         snapshot: &Snapshot,
         search: &SearchOverlay,
     ) {
         let padding = self.padding();
-        let origin_x = rect.x + padding.x as i32;
-        let origin_y = rect.y + padding.y as i32;
-        for (index, (row, start, length)) in search.highlights.iter().enumerate() {
-            let y = origin_y + *row as i32 * self.metrics.height as i32;
-            let x = origin_x + (*start as f32 * self.metrics.width) as i32;
-            let width = ((*length as f32) * self.metrics.width).ceil().max(1.0) as u32;
+        let inner = if show_border { rect.shrunk(1) } else { rect };
+        let origin_x = inner.x + padding.x as i32;
+        let origin_y = inner.y + padding.y as i32;
+        let offset = snapshot.display_offset as i32;
+        let visible_rows = snapshot.rows as i32;
+        for (index, hit) in search.hits.iter().enumerate() {
+            let screen_row = hit.line + offset;
+            if !(0..visible_rows).contains(&screen_row) {
+                continue;
+            }
+            let y = origin_y + screen_row * self.metrics.height as i32;
+            let x = origin_x + (hit.column as f32 * self.metrics.width) as i32;
+            let width = ((hit.length as f32) * self.metrics.width).ceil().max(1.0) as u32;
             let color = if index == search.current {
                 self.theme.palette.accent
             } else {
@@ -1726,7 +2097,72 @@ impl WindowUi {
             };
             scene.push_quad(Rect::new(x, y, width, self.metrics.height), color, 0.65);
         }
-        let _ = snapshot;
+    }
+
+    fn paint_copy_mode_cursor(
+        &self,
+        scene: &mut Scene,
+        rect: Rect,
+        show_border: bool,
+        snapshot: &Snapshot,
+        state: &CopyModeState,
+    ) {
+        let screen_row = state.line + snapshot.display_offset as i32;
+        if !(0..snapshot.rows as i32).contains(&screen_row) {
+            return;
+        }
+        let padding = self.padding();
+        let inner = if show_border { rect.shrunk(1) } else { rect };
+        let origin_x = inner.x + padding.x as i32;
+        let origin_y = inner.y + padding.y as i32;
+        let x = origin_x + (state.col as f32 * self.metrics.width) as i32;
+        let y = origin_y + screen_row * self.metrics.height as i32;
+        let width = self.metrics.width.ceil().max(1.0) as u32;
+        scene.push_quad(
+            Rect::new(x, y, width, self.metrics.height),
+            self.theme.palette.accent,
+            0.85,
+        );
+    }
+
+    fn paint_hints_overlay(
+        &self,
+        scene: &mut Scene,
+        rect: Rect,
+        show_border: bool,
+        hints: &HintsOverlay,
+    ) {
+        let padding = self.padding();
+        let inner = if show_border { rect.shrunk(1) } else { rect };
+        let origin_x = inner.x + padding.x as i32;
+        let origin_y = inner.y + padding.y as i32;
+        let badge_fg = self.theme.palette.accent.contrast_text();
+        for (idx, hint) in hints.hints.iter().enumerate() {
+            if !hints.typed.is_empty() && !hint.label.starts_with(&hints.typed) {
+                continue;
+            }
+            let y = origin_y + hint.row as i32 * self.metrics.height as i32;
+            let x = origin_x + (hint.col as f32 * self.metrics.width) as i32;
+            let span_width = ((hint.len as f32) * self.metrics.width).ceil().max(1.0) as u32;
+            scene.push_quad(
+                Rect::new(x, y, span_width, self.metrics.height),
+                self.theme.palette.selection_background,
+                0.45,
+            );
+            let label = hint.label.to_ascii_uppercase();
+            let badge_width = ((label.chars().count() as f32) * self.metrics.width + 4.0)
+                .ceil()
+                .max(1.0) as u32;
+            let badge_rect = Rect::new(x, y, badge_width, self.metrics.height);
+            scene.push_quad(badge_rect, self.theme.palette.accent, 0.98);
+            scene.push_text(TextItem::plain(
+                1_700_000 + idx as u64,
+                ((x + 2) as f32, y as f32),
+                label,
+                paint::rgba(badge_fg, 1.0),
+                badge_rect,
+            ));
+        }
     }
 
     fn compose_overlay(&self, scene: &mut Scene, sessions: &SessionManager) {
@@ -1744,7 +2180,7 @@ impl WindowUi {
                     height,
                 );
                 scene.push_quad(rect, self.theme.palette.tab_bar_background, 0.95);
-                let text = format!("/{}", search.query);
+                let text = format!("/{}▏", search.query);
                 scene.push_text(TextItem::plain(
                     1_200_000,
                     (
@@ -1755,25 +2191,45 @@ impl WindowUi {
                     paint::rgba(self.theme.palette.tab_active_foreground, 1.0),
                     rect,
                 ));
-                if !search.query.is_empty() {
-                    let indicator = if search.highlights.is_empty() {
-                        "no match".to_owned()
-                    } else {
-                        format!("{}/{}", search.current + 1, search.highlights.len())
-                    };
-                    scene.push_text(TextItem::plain(
-                        1_200_001,
-                        (
-                            rect.right() as f32
-                                - (indicator.chars().count() as f32 * self.metrics.width)
-                                - 8.0,
-                            (rect.y + CHROME_PADDING as i32 / 2) as f32,
-                        ),
-                        indicator,
-                        paint::rgba(self.theme.palette.tab_inactive_foreground, 1.0),
-                        rect,
-                    ));
+                let mut right_parts = Vec::new();
+                if search.case_sensitive {
+                    right_parts.push("[Aa]".to_owned());
                 }
+                if search.regex {
+                    right_parts.push("[.*]".to_owned());
+                }
+                let status = if search.regex_error.is_some() {
+                    "regex error".to_owned()
+                } else if search.query.is_empty() {
+                    String::new()
+                } else if search.hits.is_empty() {
+                    "no match".to_owned()
+                } else {
+                    format!("{}/{}", search.current + 1, search.hits.len())
+                };
+                if !status.is_empty() {
+                    right_parts.push(status);
+                }
+                right_parts.push("Alt+C case · Alt+R regex".to_owned());
+                let indicator = right_parts.join("  ·  ");
+                let color = if search.regex_error.is_some() {
+                    astraterm_config::Rgb::new(0xe0, 0x6c, 0x75)
+                } else {
+                    self.theme.palette.tab_inactive_foreground
+                };
+                scene.push_text(TextItem::plain(
+                    1_200_001,
+                    (
+                        (rect.right() as f32
+                            - (indicator.chars().count() as f32 * self.metrics.width)
+                            - 8.0)
+                            .max((rect.x + 8) as f32),
+                        (rect.y + CHROME_PADDING as i32 / 2) as f32,
+                    ),
+                    indicator,
+                    paint::rgba(color, 1.0),
+                    rect,
+                ));
             }
             Overlay::Rename(rename) => {
                 let height = self.metrics.height + CHROME_PADDING;
@@ -1848,7 +2304,720 @@ impl WindowUi {
             Overlay::Settings(panel) => {
                 self.compose_settings(scene, panel, sessions);
             }
+            Overlay::Palette(palette) => {
+                self.compose_palette(scene, palette);
+            }
+            Overlay::CopyMode(cm) => {
+                self.compose_copy_mode_bar(scene, cm);
+            }
+            Overlay::Hints(hints) => {
+                self.compose_hints_bar(scene, hints);
+            }
+            Overlay::Shortcuts(shortcuts) => {
+                self.compose_shortcuts(scene, shortcuts);
+            }
+            Overlay::Workspaces(ws) => {
+                self.compose_workspaces(scene, ws);
+            }
         }
+    }
+
+    fn compose_copy_mode_bar(&self, scene: &mut Scene, cm: &CopyModeState) {
+        let height = self.metrics.height + CHROME_PADDING;
+        let rect = Rect::new(
+            0,
+            self.size
+                .height
+                .saturating_sub(height + self.status_bar_height()) as i32,
+            self.size.width,
+            height,
+        );
+        scene.push_quad(rect, self.theme.palette.tab_bar_background, 0.96);
+        let left = if let Some(query) = &cm.inline_search {
+            let prefix = if cm.search_forward { '/' } else { '?' };
+            format!("[COPY SEARCH] {prefix}{query}▏")
+        } else {
+            format!("[{}]  line {} col {}", cm.mode.badge(), cm.line, cm.col)
+        };
+        let baseline = (rect.y + CHROME_PADDING as i32 / 2) as f32;
+        scene.push_text(TextItem::plain(
+            1_800_000,
+            ((rect.x + 8) as f32, baseline),
+            left,
+            paint::rgba(self.theme.palette.accent, 1.0),
+            rect,
+        ));
+        let help = "hjkl move · v/V/Ctrl+V select · y copy · / search · q/esc exit";
+        let help_width = help.chars().count() as f32 * self.metrics.width;
+        scene.push_text(TextItem::plain(
+            1_800_001,
+            (
+                (rect.right() as f32 - help_width - 8.0).max((rect.x + 8) as f32),
+                baseline,
+            ),
+            help.to_owned(),
+            paint::rgba(self.theme.palette.tab_inactive_foreground, 1.0),
+            rect,
+        ));
+    }
+
+    fn compose_hints_bar(&self, scene: &mut Scene, hints: &HintsOverlay) {
+        let height = self.metrics.height + CHROME_PADDING;
+        let rect = Rect::new(
+            0,
+            self.size
+                .height
+                .saturating_sub(height + self.status_bar_height()) as i32,
+            self.size.width,
+            height,
+        );
+        scene.push_quad(rect, self.theme.palette.tab_bar_background, 0.96);
+        let mode = if hints.paste_mode {
+            "paste to prompt"
+        } else {
+            "open / copy"
+        };
+        let left = if hints.typed.is_empty() {
+            format!("[HINTS · {mode}]  {} item(s)", hints.hints.len())
+        } else {
+            format!("[HINTS · {mode}]  prefix: {}", hints.typed)
+        };
+        let baseline = (rect.y + CHROME_PADDING as i32 / 2) as f32;
+        scene.push_text(TextItem::plain(
+            1_810_000,
+            ((rect.x + 8) as f32, baseline),
+            left,
+            paint::rgba(self.theme.palette.accent, 1.0),
+            rect,
+        ));
+        let help = "label open/copy · Shift+label paste · Tab toggle mode · esc cancel";
+        let help_width = help.chars().count() as f32 * self.metrics.width;
+        scene.push_text(TextItem::plain(
+            1_810_001,
+            (
+                (rect.right() as f32 - help_width - 8.0).max((rect.x + 8) as f32),
+                baseline,
+            ),
+            help.to_owned(),
+            paint::rgba(self.theme.palette.tab_inactive_foreground, 1.0),
+            rect,
+        ));
+    }
+
+    fn compose_palette(&self, scene: &mut Scene, palette: &PaletteOverlay) {
+        scene.push_quad(
+            Rect::new(0, 0, self.size.width, self.size.height),
+            self.theme.palette.background,
+            0.72,
+        );
+
+        let width = (self.size.width as f32 * 0.62).clamp(440.0, 820.0) as u32;
+        let line_height = (self.metrics.height as f32 * 1.35).max(1.0) as u32;
+        let row_count = PALETTE_VISIBLE_ROWS;
+        let height = (line_height * (row_count as u32 + 3) + 28)
+            .min(self.size.height.saturating_sub(32))
+            .max(line_height * 4);
+        let rect = Rect::new(
+            (self.size.width.saturating_sub(width) / 2) as i32,
+            (self.size.height.saturating_sub(height) / 2) as i32,
+            width,
+            height,
+        );
+
+        scene.push_quad(rect, self.theme.palette.tab_bar_background, 0.98);
+        scene.push_quad(
+            Rect::new(rect.x, rect.y, rect.width, 2),
+            self.theme.palette.accent,
+            1.0,
+        );
+
+        let pad_x = rect.x + 14;
+        let header_y = rect.y + 10;
+        let header_rect = Rect::new(pad_x, header_y, rect.width.saturating_sub(28), line_height);
+        let count_text = format!("{}/{}", palette.filtered.len(), palette.items.len());
+        let count_width = count_text.chars().count() as f32 * self.metrics.width;
+        let prompt_budget = (header_rect.width as f32 - count_width - 16.0).max(0.0) as u32;
+        let prompt_text = self.fit_label(&format!("> {}▏", palette.query), prompt_budget);
+        scene.push_text(TextItem::plain(
+            1_600_000,
+            (pad_x as f32, header_y as f32),
+            prompt_text,
+            paint::rgba(self.theme.palette.tab_active_foreground, 1.0),
+            header_rect,
+        ));
+        scene.push_text(TextItem::plain(
+            1_600_001,
+            (
+                (rect.right() as f32 - 14.0 - count_width).max(pad_x as f32),
+                header_y as f32,
+            ),
+            count_text,
+            paint::rgba(self.theme.palette.tab_inactive_foreground, 1.0),
+            header_rect,
+        ));
+
+        let sep_y = header_y + line_height as i32 + 2;
+        scene.push_quad(
+            Rect::new(rect.x + 8, sep_y, rect.width.saturating_sub(16), 1),
+            self.theme.palette.pane_border,
+            1.0,
+        );
+
+        let list_top = sep_y + 6;
+        let footer_height = line_height as i32 + 8;
+        let max_visible = ((rect.bottom() - footer_height - list_top).max(0) as u32
+            / line_height.max(1)) as usize;
+        let visible = max_visible.clamp(1, PALETTE_VISIBLE_ROWS);
+
+        if palette.filtered.is_empty() {
+            scene.push_text(TextItem::plain(
+                1_600_002,
+                (pad_x as f32, list_top as f32),
+                "No matching command, tab, profile or theme".to_owned(),
+                paint::rgba(self.theme.palette.tab_inactive_foreground, 1.0),
+                rect,
+            ));
+        } else {
+            for (slot, &item_idx) in palette
+                .filtered
+                .iter()
+                .enumerate()
+                .skip(palette.scroll)
+                .take(visible)
+            {
+                let display_row = slot - palette.scroll;
+                let y = list_top + display_row as i32 * line_height as i32;
+                let item = &palette.items[item_idx];
+                let is_selected = slot == palette.selected;
+                let row_rect = Rect::new(rect.x + 8, y, rect.width.saturating_sub(16), line_height);
+
+                if is_selected {
+                    scene.push_quad(row_rect, self.theme.palette.tab_active_background, 1.0);
+                    scene.push_quad(
+                        Rect::new(row_rect.x, row_rect.y, TAB_INDICATOR_WIDTH, row_rect.height),
+                        self.theme.palette.accent,
+                        1.0,
+                    );
+                }
+
+                let shortcut_width = item.shortcut.chars().count() as f32 * self.metrics.width;
+                let reserved = if item.shortcut.is_empty() {
+                    24.0
+                } else {
+                    shortcut_width + 32.0
+                };
+                let left_budget = (row_rect.width as f32 - reserved).max(0.0) as u32;
+                let mut label = format!("[{}] {}", item.category, item.title);
+                if !item.subtitle.is_empty() {
+                    label.push_str("  ·  ");
+                    label.push_str(&item.subtitle);
+                }
+                let fitted = self.fit_label(&label, left_budget);
+                let text_color = if is_selected {
+                    self.theme.palette.tab_active_foreground
+                } else {
+                    self.theme.palette.foreground
+                };
+                let text_y =
+                    y as f32 + (line_height.saturating_sub(self.metrics.height) / 2) as f32;
+                scene.push_text(TextItem::plain(
+                    1_600_100 + display_row as u64,
+                    ((row_rect.x + 10) as f32, text_y),
+                    fitted,
+                    paint::rgba(text_color, 1.0),
+                    row_rect,
+                ));
+
+                if !item.shortcut.is_empty() {
+                    let shortcut_color = if is_selected {
+                        self.theme.palette.accent
+                    } else {
+                        self.theme.palette.tab_inactive_foreground
+                    };
+                    scene.push_text(TextItem::plain(
+                        1_601_000 + display_row as u64,
+                        (
+                            (row_rect.right() as f32 - shortcut_width - 10.0)
+                                .max((row_rect.x + 10) as f32),
+                            text_y,
+                        ),
+                        item.shortcut.clone(),
+                        paint::rgba(shortcut_color, 1.0),
+                        row_rect,
+                    ));
+                }
+            }
+        }
+
+        let footer_y = rect.bottom() - line_height as i32 - 4;
+        scene.push_text(TextItem::plain(
+            1_600_003,
+            (pad_x as f32, footer_y as f32),
+            "enter run  ·  ↑/↓ or ctrl+j/k select  ·  esc cancel".to_owned(),
+            paint::rgba(self.theme.palette.tab_inactive_foreground, 1.0),
+            rect,
+        ));
+    }
+
+    fn compose_shortcuts(&self, scene: &mut Scene, shortcuts: &ShortcutsOverlay) {
+        scene.push_quad(
+            Rect::new(0, 0, self.size.width, self.size.height),
+            self.theme.palette.background,
+            0.78,
+        );
+
+        let rect = shortcuts_card_rect(self.size);
+        let line_height = (self.metrics.height as f32 * 1.35).max(1.0) as u32;
+
+        scene.push_quad(rect, self.theme.palette.tab_bar_background, 0.99);
+        scene.push_quad(
+            Rect::new(rect.x, rect.y, rect.width, 2),
+            self.theme.palette.accent,
+            1.0,
+        );
+
+        let pad_x = rect.x + 16;
+        let inner_width = rect.width.saturating_sub(32);
+        let header_y = rect.y + 10;
+        let header_rect = Rect::new(pad_x, header_y, inner_width, line_height);
+
+        scene.push_text(TextItem::plain(
+            1_900_000,
+            (pad_x as f32, header_y as f32),
+            "Keyboard Shortcuts".to_owned(),
+            paint::rgba(self.theme.palette.accent, 1.0),
+            header_rect,
+        ));
+        let count_text = format!("{}/{}", shortcuts.filtered.len(), shortcuts.rows.len());
+        let count_width = count_text.chars().count() as f32 * self.metrics.width;
+        scene.push_text(TextItem::plain(
+            1_900_001,
+            (
+                (rect.right() as f32 - 16.0 - count_width).max(pad_x as f32),
+                header_y as f32,
+            ),
+            count_text,
+            paint::rgba(self.theme.palette.tab_inactive_foreground, 1.0),
+            header_rect,
+        ));
+
+        let filter_y = header_y + line_height as i32 + 2;
+        let filter_rect = Rect::new(pad_x, filter_y, inner_width, line_height);
+        let filter_text = if shortcuts.query.is_empty() {
+            "filter: type to search actions, descriptions or chords…".to_owned()
+        } else {
+            format!("filter: {}▏", shortcuts.query)
+        };
+        let filter_color = if shortcuts.query.is_empty() {
+            self.theme.palette.tab_inactive_foreground
+        } else {
+            self.theme.palette.tab_active_foreground
+        };
+        scene.push_text(TextItem::plain(
+            1_900_002,
+            (pad_x as f32, filter_y as f32),
+            self.fit_label(&filter_text, inner_width),
+            paint::rgba(filter_color, 1.0),
+            filter_rect,
+        ));
+
+        let banner_y = filter_y + line_height as i32;
+        let banner_rect = Rect::new(pad_x, banner_y, inner_width, line_height);
+        let (banner_text, banner_color) = match &shortcuts.mode {
+            ShortcutsMode::Recording { action, .. } => {
+                if let Some((msg, is_warn)) = &shortcuts.notice {
+                    let color = if *is_warn {
+                        BROADCAST_ACCENT
+                    } else {
+                        self.theme.palette.accent
+                    };
+                    (msg.clone(), color)
+                } else {
+                    (
+                        format!(
+                            "Press new key combination for `{}` (Backspace unbinds · Esc cancels)",
+                            action.label()
+                        ),
+                        self.theme.palette.accent,
+                    )
+                }
+            }
+            ShortcutsMode::Browse => match &shortcuts.notice {
+                Some((msg, true)) => (msg.clone(), astraterm_config::Rgb::new(0xe0, 0x6c, 0x75)),
+                Some((msg, false)) => (msg.clone(), self.theme.palette.accent),
+                None => (
+                    "Enter records a new key chord · Type anything to filter".to_owned(),
+                    self.theme.palette.tab_inactive_foreground,
+                ),
+            },
+        };
+        scene.push_text(TextItem::plain(
+            1_900_003,
+            (pad_x as f32, banner_y as f32),
+            self.fit_label(&banner_text, inner_width),
+            paint::rgba(banner_color, 1.0),
+            banner_rect,
+        ));
+
+        let sep_top_y = banner_y + line_height as i32 + 2;
+        scene.push_quad(
+            Rect::new(rect.x + 8, sep_top_y, rect.width.saturating_sub(16), 1),
+            self.theme.palette.pane_border,
+            1.0,
+        );
+
+        let bottom_reserved = line_height as i32 * 3 + 22;
+        let list_top = sep_top_y + 6;
+        let list_bottom = rect.bottom() - bottom_reserved;
+        let visible = shortcuts_visible_rows_for(rect.height, line_height).clamp(1, 32);
+
+        let recording_action = match &shortcuts.mode {
+            ShortcutsMode::Recording { action, .. } => Some(*action),
+            ShortcutsMode::Browse => None,
+        };
+
+        if shortcuts.filtered.is_empty() {
+            scene.push_text(TextItem::plain(
+                1_900_007,
+                (pad_x as f32, list_top as f32),
+                "No shortcuts match the current filter".to_owned(),
+                paint::rgba(self.theme.palette.tab_inactive_foreground, 1.0),
+                rect,
+            ));
+        } else {
+            for (slot, &row_idx) in shortcuts
+                .filtered
+                .iter()
+                .enumerate()
+                .skip(shortcuts.scroll)
+                .take(visible)
+            {
+                let display_row = slot - shortcuts.scroll;
+                let y = list_top + display_row as i32 * line_height as i32;
+                if y + line_height as i32 > list_bottom {
+                    break;
+                }
+                let row = &shortcuts.rows[row_idx];
+                let is_selected = slot == shortcuts.selected;
+                let row_rect = Rect::new(rect.x + 8, y, rect.width.saturating_sub(16), line_height);
+
+                if is_selected {
+                    scene.push_quad(row_rect, self.theme.palette.tab_active_background, 1.0);
+                    scene.push_quad(
+                        Rect::new(row_rect.x, row_rect.y, TAB_INDICATOR_WIDTH, row_rect.height),
+                        self.theme.palette.accent,
+                        1.0,
+                    );
+                }
+
+                let chord_label = if recording_action == Some(row.action) {
+                    "[press keys…]".to_owned()
+                } else if row.current_chord.is_empty() {
+                    "(unbound)".to_owned()
+                } else {
+                    row.current_chord.clone()
+                };
+                let chord_width = chord_label.chars().count() as f32 * self.metrics.width;
+                let left_budget = (row_rect.width as f32 - chord_width - 36.0).max(0.0) as u32;
+                let custom_mark = if row.is_custom { " *" } else { "" };
+                let left_label = format!("[{}] {}{}", row.category, row.label, custom_mark);
+                let text_color = if is_selected {
+                    self.theme.palette.tab_active_foreground
+                } else {
+                    self.theme.palette.foreground
+                };
+                let text_y =
+                    y as f32 + (line_height.saturating_sub(self.metrics.height) / 2) as f32;
+                scene.push_text(TextItem::plain(
+                    1_900_100 + display_row as u64,
+                    ((row_rect.x + 10) as f32, text_y),
+                    self.fit_label(&left_label, left_budget),
+                    paint::rgba(text_color, 1.0),
+                    row_rect,
+                ));
+
+                let chord_color = if recording_action == Some(row.action) {
+                    BROADCAST_ACCENT
+                } else if row.is_custom || is_selected {
+                    self.theme.palette.accent
+                } else {
+                    self.theme.palette.tab_inactive_foreground
+                };
+                scene.push_text(TextItem::plain(
+                    1_901_000 + display_row as u64,
+                    (
+                        (row_rect.right() as f32 - chord_width - 10.0)
+                            .max((row_rect.x + 10) as f32),
+                        text_y,
+                    ),
+                    chord_label,
+                    paint::rgba(chord_color, 1.0),
+                    row_rect,
+                ));
+            }
+        }
+
+        let sep_bot_y = rect.bottom() - bottom_reserved + 2;
+        scene.push_quad(
+            Rect::new(rect.x + 8, sep_bot_y, rect.width.saturating_sub(16), 1),
+            self.theme.palette.pane_border,
+            1.0,
+        );
+
+        let desc_y = sep_bot_y + 6;
+        let meta_y = desc_y + line_height as i32;
+        let footer_y = meta_y + line_height as i32 + 2;
+        let detail_rect = Rect::new(pad_x, desc_y, inner_width, line_height * 3);
+
+        if let Some(row) = shortcuts.selected_row() {
+            scene.push_text(TextItem::plain(
+                1_900_004,
+                (pad_x as f32, desc_y as f32),
+                self.fit_label(row.description, inner_width),
+                paint::rgba(self.theme.palette.foreground, 1.0),
+                detail_rect,
+            ));
+            let default_label = if row.default_chord.is_empty() {
+                "none"
+            } else {
+                &row.default_chord
+            };
+            let meta = if row.is_custom {
+                format!(
+                    "[keys] {}  ·  default: {}  ·  customized",
+                    row.action.as_str(),
+                    default_label
+                )
+            } else {
+                format!(
+                    "[keys] {}  ·  default: {}",
+                    row.action.as_str(),
+                    default_label
+                )
+            };
+            scene.push_text(TextItem::plain(
+                1_900_005,
+                (pad_x as f32, meta_y as f32),
+                self.fit_label(&meta, inner_width),
+                paint::rgba(self.theme.palette.tab_inactive_foreground, 1.0),
+                detail_rect,
+            ));
+        }
+
+        scene.push_text(TextItem::plain(
+            1_900_006,
+            (pad_x as f32, footer_y as f32),
+            self.fit_label(
+                "Enter record · Del unbind · Ctrl+R reset · Ctrl+Shift+R reset all · ↑/↓ move · Esc close",
+                inner_width,
+            ),
+            paint::rgba(self.theme.palette.tab_inactive_foreground, 1.0),
+            detail_rect,
+        ));
+    }
+
+    fn compose_workspaces(&self, scene: &mut Scene, ws: &WorkspacesOverlay) {
+        scene.push_quad(
+            Rect::new(0, 0, self.size.width, self.size.height),
+            self.theme.palette.background,
+            0.74,
+        );
+
+        let width = (self.size.width as f32 * 0.62).clamp(440.0, 820.0) as u32;
+        let line_height = (self.metrics.height as f32 * 1.35).max(1.0) as u32;
+        let row_count = ws.visible_rows;
+        let height = (line_height * (row_count as u32 + 4) + 32)
+            .min(self.size.height.saturating_sub(32))
+            .max(line_height * 5);
+        let rect = Rect::new(
+            (self.size.width.saturating_sub(width) / 2) as i32,
+            (self.size.height.saturating_sub(height) / 2) as i32,
+            width,
+            height,
+        );
+
+        scene.push_quad(rect, self.theme.palette.tab_bar_background, 0.99);
+        scene.push_quad(
+            Rect::new(rect.x, rect.y, rect.width, 2),
+            self.theme.palette.accent,
+            1.0,
+        );
+
+        let pad_x = rect.x + 14;
+        let inner_width = rect.width.saturating_sub(28);
+        let header_y = rect.y + 10;
+        let header_rect = Rect::new(pad_x, header_y, inner_width, line_height);
+
+        let header_title = match &ws.active {
+            Some(name) => format!("Workspaces  ·  active: {name}"),
+            None => "Workspaces".to_owned(),
+        };
+        scene.push_text(TextItem::plain(
+            1_950_000,
+            (pad_x as f32, header_y as f32),
+            self.fit_label(&header_title, inner_width.saturating_sub(64)),
+            paint::rgba(self.theme.palette.accent, 1.0),
+            header_rect,
+        ));
+        let count_text = format!("{}/{}", ws.filtered.len(), ws.items.len());
+        let count_width = count_text.chars().count() as f32 * self.metrics.width;
+        scene.push_text(TextItem::plain(
+            1_950_001,
+            (
+                (rect.right() as f32 - 14.0 - count_width).max(pad_x as f32),
+                header_y as f32,
+            ),
+            count_text,
+            paint::rgba(self.theme.palette.tab_inactive_foreground, 1.0),
+            header_rect,
+        ));
+
+        let input_y = header_y + line_height as i32 + 2;
+        let input_rect = Rect::new(pad_x, input_y, inner_width, line_height);
+        let (input_text, input_color) = match &ws.mode {
+            WorkspacesMode::SavePrompt { buffer } => (
+                format!("save workspace as: {}▏", buffer),
+                self.theme.palette.accent,
+            ),
+            WorkspacesMode::Browse => {
+                if ws.query.is_empty() {
+                    (
+                        "filter: type to search saved workspaces…".to_owned(),
+                        self.theme.palette.tab_inactive_foreground,
+                    )
+                } else {
+                    (
+                        format!("filter: {}▏", ws.query),
+                        self.theme.palette.tab_active_foreground,
+                    )
+                }
+            }
+        };
+        scene.push_text(TextItem::plain(
+            1_950_002,
+            (pad_x as f32, input_y as f32),
+            self.fit_label(&input_text, inner_width),
+            paint::rgba(input_color, 1.0),
+            input_rect,
+        ));
+
+        let banner_y = input_y + line_height as i32;
+        let banner_rect = Rect::new(pad_x, banner_y, inner_width, line_height);
+        let (banner_text, banner_color) = match (&ws.mode, &ws.notice) {
+            (WorkspacesMode::SavePrompt { .. }, _) => (
+                "Enter saves current windows/tabs/cwds · Esc cancels".to_owned(),
+                self.theme.palette.tab_inactive_foreground,
+            ),
+            (WorkspacesMode::Browse, Some((msg, true))) => {
+                (msg.clone(), astraterm_config::Rgb::new(0xe0, 0x6c, 0x75))
+            }
+            (WorkspacesMode::Browse, Some((msg, false))) => {
+                (msg.clone(), self.theme.palette.accent)
+            }
+            (WorkspacesMode::Browse, None) => (
+                "Select a workspace and press Enter, or Ctrl+S to save current layout".to_owned(),
+                self.theme.palette.tab_inactive_foreground,
+            ),
+        };
+        scene.push_text(TextItem::plain(
+            1_950_003,
+            (pad_x as f32, banner_y as f32),
+            self.fit_label(&banner_text, inner_width),
+            paint::rgba(banner_color, 1.0),
+            banner_rect,
+        ));
+
+        let sep_y = banner_y + line_height as i32 + 2;
+        scene.push_quad(
+            Rect::new(rect.x + 8, sep_y, rect.width.saturating_sub(16), 1),
+            self.theme.palette.pane_border,
+            1.0,
+        );
+
+        let list_top = sep_y + 6;
+        let footer_height = line_height as i32 + 8;
+        let max_visible = ((rect.bottom() - footer_height - list_top).max(0) as u32
+            / line_height.max(1)) as usize;
+        let visible = max_visible.clamp(1, ws.visible_rows);
+
+        if ws.filtered.is_empty() {
+            scene.push_text(TextItem::plain(
+                1_950_004,
+                (pad_x as f32, list_top as f32),
+                "No saved workspaces yet — press Ctrl+S to save the current session".to_owned(),
+                paint::rgba(self.theme.palette.tab_inactive_foreground, 1.0),
+                rect,
+            ));
+        } else {
+            for (slot, &idx) in ws.filtered.iter().enumerate().skip(ws.scroll).take(visible) {
+                let display_row = slot - ws.scroll;
+                let y = list_top + display_row as i32 * line_height as i32;
+                let item = &ws.items[idx];
+                let is_selected = slot == ws.selected;
+                let row_rect = Rect::new(rect.x + 8, y, rect.width.saturating_sub(16), line_height);
+
+                if is_selected {
+                    scene.push_quad(row_rect, self.theme.palette.tab_active_background, 1.0);
+                    scene.push_quad(
+                        Rect::new(row_rect.x, row_rect.y, TAB_INDICATOR_WIDTH, row_rect.height),
+                        self.theme.palette.accent,
+                        1.0,
+                    );
+                }
+
+                let meta = format!(
+                    "{}w · {}t · {}p{}",
+                    item.windows,
+                    item.tabs,
+                    item.panes,
+                    if item.active { "  (active)" } else { "" }
+                );
+                let meta_width = meta.chars().count() as f32 * self.metrics.width;
+                let left_budget = (row_rect.width as f32 - meta_width - 32.0).max(0.0) as u32;
+                let text_y =
+                    y as f32 + (line_height.saturating_sub(self.metrics.height) / 2) as f32;
+                let left_color = if is_selected {
+                    self.theme.palette.tab_active_foreground
+                } else {
+                    self.theme.palette.foreground
+                };
+                scene.push_text(TextItem::plain(
+                    1_950_100 + display_row as u64,
+                    ((row_rect.x + 10) as f32, text_y),
+                    self.fit_label(&item.name, left_budget),
+                    paint::rgba(left_color, 1.0),
+                    row_rect,
+                ));
+
+                let meta_color = if item.active || is_selected {
+                    self.theme.palette.accent
+                } else {
+                    self.theme.palette.tab_inactive_foreground
+                };
+                scene.push_text(TextItem::plain(
+                    1_951_000 + display_row as u64,
+                    (
+                        (row_rect.right() as f32 - meta_width - 10.0).max((row_rect.x + 10) as f32),
+                        text_y,
+                    ),
+                    meta,
+                    paint::rgba(meta_color, 1.0),
+                    row_rect,
+                ));
+            }
+        }
+
+        let footer_y = rect.bottom() - line_height as i32 - 4;
+        scene.push_text(TextItem::plain(
+            1_950_005,
+            (pad_x as f32, footer_y as f32),
+            self.fit_label(
+                "Enter switch · Ctrl+S save current · Del delete · ↑/↓ move · Esc close",
+                inner_width,
+            ),
+            paint::rgba(self.theme.palette.tab_inactive_foreground, 1.0),
+            rect,
+        ));
     }
 
     fn compose_settings(
@@ -1989,6 +3158,29 @@ impl WindowUi {
     }
 }
 
+fn shortcuts_card_rect(size: Size) -> Rect {
+    let width = (size.width as f32 * 0.78).clamp(580.0, 1100.0) as u32;
+    let height = (size.height as f32 * 0.84).clamp(400.0, 920.0) as u32;
+    Rect::new(
+        (size.width.saturating_sub(width) / 2) as i32,
+        (size.height.saturating_sub(height) / 2) as i32,
+        width,
+        height,
+    )
+}
+
+fn shortcuts_visible_rows_for(card_height: u32, line_height: u32) -> usize {
+    let reserved = 10 + line_height * 6 + 32;
+    (card_height.saturating_sub(reserved) / line_height.max(1)) as usize
+}
+
+/// Number of shortcut rows that fit comfortably inside the floating shortcuts card.
+pub fn shortcuts_visible_rows(size: Size, metrics: CellMetrics) -> usize {
+    let card = shortcuts_card_rect(size);
+    let line_height = (metrics.height as f32 * 1.35).max(1.0) as u32;
+    shortcuts_visible_rows_for(card.height, line_height).clamp(4, 32)
+}
+
 /// Pushes the instructions that paint one composition at the cursor (S4).
 ///
 /// The composition covers the cells it stands on with the terminal background, marks
@@ -2026,6 +3218,7 @@ pub fn push_preedit(
 ///
 /// Matching is plain substring matching with optional case folding, mirroring the
 /// scrollback search semantics.
+#[cfg(test)]
 pub fn find_in_snapshot(
     snapshot: &Snapshot,
     query: &str,
@@ -2066,6 +3259,45 @@ pub fn layout_config(config: &Config) -> LayoutConfig {
         gap: config.appearance.pane_gap,
         min_pane_width: 80,
         min_pane_height: 40,
+    }
+}
+
+/// Label shown in the tab strip for `tab`.
+///
+/// An explicit manual `tab.title` always wins; otherwise the active pane's
+/// `display_title` (application title, else directory name, else shell) is used.
+pub fn tab_label_of(tab: &Tab, panes: &BTreeMap<PaneId, Pane>, shell: &str) -> String {
+    if !tab.title.is_empty() {
+        return tab.title.clone();
+    }
+    let pane = tab.zoomed.unwrap_or(tab.active_pane);
+    match panes.get(&pane) {
+        Some(meta) => {
+            let title = meta.display_title(shell);
+            if tab.zoomed.is_some() {
+                format!("{title} [z]")
+            } else {
+                title
+            }
+        }
+        None => "shell".to_owned(),
+    }
+}
+
+/// Returns the active search overlay only for the pane that owns keyboard focus,
+/// so highlights computed against the focused pane never bleed onto sibling splits
+/// or onto mosaic panes behind a visible floating terminal.
+fn search_for_pane(
+    focused: Option<PaneId>,
+    pane: PaneId,
+    overlay: &Overlay,
+) -> Option<&SearchOverlay> {
+    if focused != Some(pane) {
+        return None;
+    }
+    match overlay {
+        Overlay::Search(search) => Some(search),
+        _ => None,
     }
 }
 
@@ -3106,6 +4338,25 @@ impl SessionImages {
             let Some(pixels) = ImagePixels::new(width, height, image.rgba) else {
                 continue;
             };
+            // Combined transmit + virtual placement (`a=T, U=1`): `ratatui-image`
+            // (used by `fist`) transmits pixel chunks and declares the virtual
+            // placement in the same command instead of sending `a=t` followed by
+            // `a=p, U=1`. Register/update the pixels without anchoring, then record the
+            // virtual placement (which also supersedes any prior anchored placements
+            // of that image).
+            if image.virtual_placement {
+                let Some(image_id) = image.image_id else {
+                    self.dropped += 1;
+                    continue;
+                };
+                let pixels = Arc::new(pixels);
+                let registered = self.replace_pixels(image_id, Arc::clone(&pixels))
+                    || self.store_without_placement(Some(image_id), pixels);
+                if !registered || !self.record_virtual(image_id, image.hints) {
+                    self.dropped += 1;
+                }
+                continue;
+            }
             // S9.1: `a=t` transmits without drawing. The image is registered with its
             // pixels and no placement, so the cursor cell stays clean and a later
             // `a=p` draws it exactly once. A re-transmission under the same id still
@@ -3487,9 +4738,9 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use astraterm_terminal::TerminalEngine;
     use astraterm_terminal::engine::EngineOptions;
     use astraterm_terminal::image::{ImageProtocol, MAX_VIRTUAL_PLACEMENTS};
+    use astraterm_terminal::{SearchHit, TerminalEngine};
 
     fn snapshot(text: &str) -> Snapshot {
         let mut engine = TerminalEngine::new(EngineOptions {
@@ -3798,6 +5049,134 @@ mod tests {
         let layout = layout_config(&config);
         assert_eq!(layout.divider, 3);
         assert_eq!(layout.gap, 4);
+    }
+
+    #[test]
+    fn tab_label_tracks_active_pane_cwd_and_respects_manual_title() {
+        let first = PaneId::from_raw(10);
+        let second = PaneId::from_raw(11);
+        let mut tab = Tab::new(String::new(), first);
+        let mut panes = BTreeMap::new();
+        let mut meta_first = Pane::new(first);
+        meta_first.cwd = Some(std::path::PathBuf::from("/home/alex_buelvas"));
+        panes.insert(first, meta_first);
+
+        assert_eq!(tab_label_of(&tab, &panes, "/bin/zsh"), "alex_buelvas");
+
+        // Navigating to a subdirectory updates the derived tab label.
+        panes.get_mut(&first).unwrap().cwd = Some(std::path::PathBuf::from(
+            "/home/alex_buelvas/Projects/Github/astraterm",
+        ));
+        assert_eq!(tab_label_of(&tab, &panes, "/bin/zsh"), "astraterm");
+
+        // Splitting focuses the new pane and follows its directory.
+        tab.split_focused(SplitAxis::Vertical, second);
+        let mut meta_second = Pane::new(second);
+        meta_second.cwd = Some(std::path::PathBuf::from("/tmp"));
+        panes.insert(second, meta_second);
+        assert_eq!(tab_label_of(&tab, &panes, "/bin/zsh"), "tmp");
+
+        // Manual rename overrides the derived label; clearing it restores the live directory.
+        tab.title = "pinned".to_owned();
+        assert_eq!(tab_label_of(&tab, &panes, "/bin/zsh"), "pinned");
+        tab.title.clear();
+        assert_eq!(tab_label_of(&tab, &panes, "/bin/zsh"), "tmp");
+    }
+
+    #[test]
+    fn search_highlights_apply_only_to_the_focused_pane() {
+        let left = PaneId::from_raw(1);
+        let right = PaneId::from_raw(2);
+        let float_pane = PaneId::from_raw(3);
+        let search = Overlay::Search(SearchOverlay {
+            query: "bun".to_owned(),
+            hits: vec![SearchHit {
+                line: 0,
+                column: 2,
+                length: 3,
+            }],
+            current: 0,
+            case_sensitive: false,
+            ..SearchOverlay::default()
+        });
+
+        assert!(
+            search_for_pane(Some(left), left, &search).is_some(),
+            "focused split receives search highlights"
+        );
+        assert!(
+            search_for_pane(Some(left), right, &search).is_none(),
+            "unfocused sibling split must not paint highlights from the focused pane"
+        );
+        assert!(
+            search_for_pane(Some(float_pane), left, &search).is_none(),
+            "mosaic panes behind a visible float must not paint the float's highlights"
+        );
+        assert!(
+            search_for_pane(Some(left), left, &Overlay::None).is_none(),
+            "no search overlay means no highlights"
+        );
+    }
+
+    #[test]
+    fn per_pane_search_states_stay_independent_across_splits() {
+        let left = PaneId::from_raw(1);
+        let right = PaneId::from_raw(2);
+        let mut searches: BTreeMap<PaneId, SearchOverlay> = BTreeMap::new();
+        searches.insert(
+            left,
+            SearchOverlay {
+                query: "bun".to_owned(),
+                hits: vec![SearchHit {
+                    line: 0,
+                    column: 2,
+                    length: 3,
+                }],
+                current: 0,
+                case_sensitive: false,
+                ..SearchOverlay::default()
+            },
+        );
+        searches.insert(
+            right,
+            SearchOverlay {
+                query: "cargo".to_owned(),
+                hits: vec![SearchHit {
+                    line: 1,
+                    column: 0,
+                    length: 5,
+                }],
+                current: 0,
+                case_sensitive: false,
+                ..SearchOverlay::default()
+            },
+        );
+
+        let left_overlay = Overlay::Search(searches.get(&left).cloned().unwrap());
+        let right_overlay = Overlay::Search(searches.get(&right).cloned().unwrap());
+        assert_eq!(
+            search_for_pane(Some(left), left, &left_overlay).map(|s| s.query.as_str()),
+            Some("bun")
+        );
+        assert!(search_for_pane(Some(left), right, &left_overlay).is_none());
+        assert_eq!(
+            search_for_pane(Some(right), right, &right_overlay).map(|s| s.query.as_str()),
+            Some("cargo")
+        );
+    }
+
+    #[test]
+    fn scrollback_search_hit_projects_into_viewport_only_when_scrolled_into_view() {
+        let hit = SearchHit {
+            line: -3,
+            column: 2,
+            length: 4,
+        };
+        let rows = 10i32;
+        assert!(!(0..rows).contains(&hit.line));
+        assert!((0..rows).contains(&(hit.line + 5)));
+        assert_eq!(hit.line + 5, 2);
+        assert!(!(0..rows).contains(&(hit.line + 20)));
     }
 
     // --- Terminal images ---------------------------------------------------
@@ -5481,6 +6860,96 @@ mod tests {
     }
 
     #[test]
+    fn a_combined_transfer_virtual_placement_registers_and_draws_via_placeholders() {
+        // `ratatui-image` (`fist`) transmits chunked `a=T,U=1` with a 32-bit `i=` and
+        // immediately writes `U+10EEEE` cells with 24-bit fg + 3rd diacritic MSB +
+        // left-to-right inheritance.
+        let mut engine = image_engine();
+        let mut images = SessionImages::new(SessionId::from_raw(90), engine.line_range().0);
+
+        // First anchor an older copy of the same 32-bit id (`0x51878ECD` = 1367837389).
+        engine.process(&kitty_zeros(16, 32, "i=1367837389"));
+        assert_eq!(images.intake(&mut engine, image_metrics(), true), 1);
+        assert_eq!(images.items().count(), 1);
+
+        // Now re-transmit via chunked `a=T,U=1` (`q=2`, closing chunk omits `i=`).
+        // 16x32 RGBA = 2048 bytes = 682*3 + 2 -> 682*"AAAA" + "AAA=".
+        let mut payload = "AAAA".repeat(16 * 32 * 4 / 3);
+        payload.push_str("AAA=");
+        let (first, rest) = payload.split_at(payload.len() / 2);
+        engine.process(
+            format!("\x1b_Gq=2,i=1367837389,a=T,U=1,f=32,t=d,s=16,v=32,m=1;{first}\x1b\\")
+                .as_bytes(),
+        );
+        engine.process(format!("\x1b_Gq=2,m=0;{rest}\x1b\\").as_bytes());
+
+        assert_eq!(
+            images.intake(&mut engine, image_metrics(), true),
+            0,
+            "a combined virtual placement anchors nothing"
+        );
+        assert_eq!(
+            images.items().count(),
+            0,
+            "the prior anchored placement of the same image was superseded"
+        );
+        assert_eq!(images.dropped_anchors(), 1);
+        assert_eq!(
+            images.virtual_placements(),
+            [VirtualPlacement {
+                image_id: 1367837389,
+                placement_id: None,
+                columns: None,
+                rows: None,
+            }]
+        );
+
+        let truecolor_placeholder = |id: u32, diacritics: &[usize]| -> String {
+            let r = (id >> 16) & 0xff;
+            let g = (id >> 8) & 0xff;
+            let b = id & 0xff;
+            let mut text = format!("\x1b[38;2;{r};{g};{b}m\u{10EEEE}");
+            for &index in diacritics {
+                text.push(kitty_diacritics::diacritic_at(index).expect("a table entry"));
+            }
+            text
+        };
+        let text = format!(
+            "{}{}\r\n{}{}",
+            truecolor_placeholder(1367837389, &[0, 0, 0x51]),
+            truecolor_placeholder(1367837389, &[]),
+            truecolor_placeholder(1367837389, &[1, 0, 0x51]),
+            truecolor_placeholder(1367837389, &[]),
+        );
+        engine.process(text.as_bytes());
+        let snapshot = engine.snapshot();
+        let items = placeholder_items(&snapshot, &images, image_grid());
+        assert_eq!(
+            items.len(),
+            4,
+            "all four placeholder cells draw slices of the 32-bit image id"
+        );
+        assert_eq!(items[0].uv, [0.0, 0.0, 0.5, 0.5]);
+        assert_eq!(items[1].uv, [0.5, 0.0, 1.0, 0.5]);
+        assert_eq!(items[2].uv, [0.0, 0.5, 0.5, 1.0]);
+        assert_eq!(items[3].uv, [0.5, 0.5, 1.0, 1.0]);
+    }
+
+    #[test]
+    fn an_oversized_combined_transfer_virtual_placement_is_dropped_without_virtual_record() {
+        let mut engine = image_engine();
+        // Tiny budget (16 bytes) so a 16x16 RGBA image (1024 bytes) fails registration.
+        let mut images =
+            SessionImages::with_budget(SessionId::from_raw(91), engine.line_range().0, 16);
+
+        engine.process(&kitty_zeros(16, 16, "U=1,i=7"));
+        assert_eq!(images.intake(&mut engine, image_metrics(), true), 0);
+        assert_eq!(images.dropped_anchors(), 1);
+        assert!(images.is_empty());
+        assert!(images.virtual_placements().is_empty());
+    }
+
+    #[test]
     fn a_virtual_placement_declared_before_an_anchor_does_not_supersede_it() {
         // S5 with S9, reverse order: the rule is one-directional. A virtual placement
         // recorded first forgets nothing (there is no anchor yet), and the anchor that
@@ -6214,7 +7683,7 @@ mod floating_tests {
     fn float_rects(float: &Floating) -> Vec<(PaneId, Rect)> {
         let rect = chrome::float_rect(content());
         float
-            .tab
+            .active_tab()
             .layout(rect, config())
             .into_iter()
             .map(|placement| (placement.pane, placement.rect))
@@ -6375,7 +7844,7 @@ mod floating_tests {
         let (float, _, _) = split_floating();
         let rect = chrome::float_rect(content());
         let rects: Vec<(PaneId, Rect)> = float
-            .tab
+            .active_tab()
             .layout(rect, config())
             .into_iter()
             .map(|placement| (placement.pane, placement.rect))
@@ -6391,7 +7860,7 @@ mod floating_tests {
             );
             assert_eq!(pane_at_point(&rects, centre_x, centre_y), Some(*pane));
             assert_eq!(
-                float.tab.pane_rect(*pane, rect, config()),
+                float.active_tab().pane_rect(*pane, rect, config()),
                 Some(*pane_rect),
                 "each pane has its own rectangle, not the whole float"
             );
@@ -6401,7 +7870,7 @@ mod floating_tests {
             );
         }
 
-        let dividers = float.tab.dividers(rect, config());
+        let dividers = float.active_tab().dividers(rect, config());
         assert_eq!(dividers.len(), 1, "one divider for two floating panes");
         let (split, axis, divider) = dividers[0];
         assert_eq!(axis, SplitAxis::Vertical);
@@ -6463,9 +7932,9 @@ mod floating_tests {
     fn a_divider_is_resolved_by_exactly_one_split_tree() {
         let rect = chrome::float_rect(content());
         let (float, _, _) = split_floating();
-        let float_split = float.tab.dividers(rect, config())[0].0;
+        let float_split = float.active_tab().dividers(rect, config())[0].0;
         assert_eq!(
-            split_with_raw(&float.tab, rect, config(), float_split.raw()),
+            split_with_raw(float.active_tab(), rect, config(), float_split.raw()),
             Some(float_split)
         );
 
@@ -6539,6 +8008,87 @@ mod floating_tests {
         );
         assert!(!split_lands_in_floating(None));
         assert!(pane_at_point(&[], 1.0, 1.0).is_none(), "no rects, no hit");
+    }
+
+    #[test]
+    fn floating_supports_multiple_tabs_navigation_reordering_and_close() {
+        let mut float = floating(true);
+        let first_pane = float.active_pane();
+        let first_tab = float.active_tab_id();
+        assert_eq!(float.tab_count(), 1);
+        assert_eq!(float.close_tab(first_tab), None);
+
+        let second_pane = PaneId::from_raw(30);
+        let second_session = SessionId::from_raw(30);
+        let second_tab = float.add_tab(second_pane, second_session);
+        assert_eq!(float.tab_count(), 2);
+        assert_eq!(float.active_tab_id(), second_tab);
+        assert_eq!(float.active_pane(), second_pane);
+        assert!(float.contains(first_pane));
+        assert!(float.contains(second_pane));
+        assert_eq!(float.panes(), vec![first_pane, second_pane]);
+
+        // Switching and reordering tabs inside the float.
+        assert!(float.previous_tab());
+        assert_eq!(float.active_tab_id(), first_tab);
+        assert_eq!(float.active_pane(), first_pane);
+        assert!(float.next_tab());
+        assert_eq!(float.active_tab_id(), second_tab);
+        assert!(float.move_tab(1, 0));
+        assert_eq!(float.active_index(), Some(0));
+        assert!(float.select_index(1));
+        assert_eq!(float.active_tab_id(), first_tab);
+
+        // Focusing a pane from an inactive floating tab brings that tab forward.
+        assert!(float.focus(second_pane));
+        assert_eq!(float.active_tab_id(), second_tab);
+
+        // Closing the active tab removes only its panes/sessions and focuses its neighbour.
+        let removed = float.close_tab(second_tab).expect("non-last tab closes");
+        assert_eq!(removed, vec![(second_pane, second_session)]);
+        assert_eq!(float.tab_count(), 1);
+        assert_eq!(float.active_tab_id(), first_tab);
+        assert!(!float.contains(second_pane));
+        assert_eq!(float.session_of(second_pane), None);
+
+        // Closing the only pane of a tab when another tab exists closes just that tab.
+        let third_pane = PaneId::from_raw(31);
+        let third_session = SessionId::from_raw(31);
+        let _third_tab = float.add_tab(third_pane, third_session);
+        assert_eq!(float.tab_count(), 2);
+        assert!(float.close_pane(third_pane));
+        assert_eq!(float.tab_count(), 1);
+        assert_eq!(float.active_tab_id(), first_tab);
+        assert!(
+            !float.close_pane(first_pane),
+            "last pane of last tab ends float"
+        );
+    }
+
+    #[test]
+    fn detaching_floating_panes_handles_splits_multiple_tabs_and_empty_state() {
+        let (mut float, first, second) = split_floating();
+        let detached = float.detach_pane(second).expect("split pane detaches");
+        assert_eq!(detached, (SessionId::from_raw(22), false));
+        assert_eq!(float.pane_count(), 1);
+        assert_eq!(float.active_pane(), first);
+        assert_eq!(float.session_of(second), None);
+
+        let third = PaneId::from_raw(55);
+        let third_session = SessionId::from_raw(55);
+        float.add_tab(third, third_session);
+        assert_eq!(float.tab_count(), 2);
+
+        let detached_tab = float
+            .detach_pane(third)
+            .expect("tab pane detaches and closes empty tab");
+        assert_eq!(detached_tab, (third_session, false));
+        assert_eq!(float.tab_count(), 1);
+        assert_eq!(float.active_pane(), first);
+
+        let detached_last = float.detach_pane(first).expect("last pane reports empty");
+        assert_eq!(detached_last, (SessionId::from_raw(21), true));
+        assert!(float.sessions.is_empty());
     }
 }
 

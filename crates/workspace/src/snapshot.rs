@@ -341,4 +341,64 @@ mod tests {
         assert_eq!(restored.active_index, 0);
         assert_eq!(restored.tabs[0].active_pane, restored.tabs[0].panes()[0]);
     }
+
+    #[test]
+    fn multi_window_workspace_round_trips_and_restores_every_window_and_split_cwd() {
+        let mut panes_one = BTreeMap::new();
+        let w1_a = PaneId::next();
+        let w1_b = PaneId::next();
+        let mut meta_a = Pane::new(w1_a);
+        meta_a.cwd = Some(PathBuf::from("/tmp/alpha"));
+        let mut meta_b = Pane::new(w1_b);
+        meta_b.cwd = Some(PathBuf::from("/tmp/beta"));
+        panes_one.insert(w1_a, meta_a);
+        panes_one.insert(w1_b, meta_b);
+        let mut tab_one = Tab::new("alpha", w1_a);
+        tab_one.split_focused(SplitAxis::Vertical, w1_b);
+        let mut snap_one =
+            snapshot_window(&WindowState::new(WindowId::next(), tab_one), &panes_one);
+        snap_one.width = 1400;
+        snap_one.height = 900;
+
+        let mut panes_two = BTreeMap::new();
+        let w2_a = PaneId::next();
+        let mut meta_c = Pane::new(w2_a);
+        meta_c.cwd = Some(PathBuf::from("/tmp/gamma"));
+        panes_two.insert(w2_a, meta_c);
+        let mut snap_two = snapshot_window(
+            &WindowState::new(WindowId::next(), Tab::new("gamma", w2_a)),
+            &panes_two,
+        );
+        snap_two.width = 1100;
+        snap_two.height = 700;
+
+        let snapshot = WorkspaceSnapshot {
+            version: SNAPSHOT_VERSION,
+            windows: vec![snap_one, snap_two],
+        };
+        let toml_text = toml::to_string_pretty(&snapshot).unwrap();
+        let parsed: WorkspaceSnapshot = toml::from_str(&toml_text).unwrap();
+        assert_eq!(parsed.windows.len(), 2);
+
+        let restored_one = restore_window(&parsed.windows[0], PaneId::next).unwrap();
+        let restored_two = restore_window(&parsed.windows[1], PaneId::next).unwrap();
+        assert_eq!(restored_one.tabs[0].pane_count(), 2);
+        let cwds_one: Vec<Option<PathBuf>> = restored_one.tabs[0]
+            .panes()
+            .into_iter()
+            .map(|id| restored_one.panes[&id].cwd.clone())
+            .collect();
+        assert_eq!(
+            cwds_one,
+            vec![
+                Some(PathBuf::from("/tmp/alpha")),
+                Some(PathBuf::from("/tmp/beta")),
+            ]
+        );
+        let p2 = restored_two.tabs[0].active_pane;
+        assert_eq!(
+            restored_two.panes[&p2].cwd,
+            Some(PathBuf::from("/tmp/gamma"))
+        );
+    }
 }

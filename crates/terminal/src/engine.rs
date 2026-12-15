@@ -21,7 +21,7 @@ use crate::image::{ImageMessage, ImageScanner};
 use crate::shell::{ShellMark, ShellMarkScanner, ShellPiece};
 use crate::snapshot::{
     CellFlags, CellSnapshot, CursorSnapshot, CursorVisual, KittyFlags, ModeFlags, RowSnapshot,
-    SemanticMark, Snapshot, SnapshotColor,
+    SemanticMark, SemanticMarkKind, Snapshot, SnapshotColor,
 };
 
 /// Number of distinct colours the terminal core can report.
@@ -240,6 +240,10 @@ pub struct TerminalEngine {
     /// Marks recorded so far, in arrival order, capped by
     /// [`MAX_SEMANTIC_MARKS`] and pruned when their row is trimmed away.
     semantic_marks: Vec<SemanticMark>,
+    /// Timestamp when the active `OSC 133;C` command started running.
+    command_started_at: Option<std::time::Instant>,
+    /// Measured wall-clock duration of the most recently finished `OSC 133` command.
+    last_command_duration: Option<std::time::Duration>,
     /// Scrollback length the marks were last re-anchored against. The difference
     /// to the grid's `history_size()` is how far the content moved since.
     measured_history: usize,
@@ -291,6 +295,8 @@ impl TerminalEngine {
             sync_scan: Vec::new(),
             marks: ShellMarkScanner::new(),
             semantic_marks: Vec::new(),
+            command_started_at: None,
+            last_command_duration: None,
             measured_history: 0,
             base: Point::new(Line(0), Column(0)),
             cols,
@@ -524,6 +530,16 @@ impl TerminalEngine {
         &self.semantic_marks
     }
 
+    /// Timestamp when the active `OSC 133;C` command started, if one is running.
+    pub fn command_started_at(&self) -> Option<std::time::Instant> {
+        self.command_started_at
+    }
+
+    /// Wall-clock duration of the most recently finished `OSC 133` command.
+    pub fn last_command_duration(&self) -> Option<std::time::Duration> {
+        self.last_command_duration
+    }
+
     // --- Shell integration ---------------------------------------------------
 
     /// Records an `OSC 133` mark against the row the cursor is on.
@@ -538,6 +554,18 @@ impl TerminalEngine {
     fn record_mark(&mut self, mark: ShellMark) {
         if self.is_alternate_screen() {
             return;
+        }
+        let now = std::time::Instant::now();
+        match mark.kind {
+            SemanticMarkKind::CommandStart => {
+                self.command_started_at = Some(now);
+            }
+            SemanticMarkKind::CommandFinished => {
+                if let Some(started) = self.command_started_at.take() {
+                    self.last_command_duration = Some(now.saturating_duration_since(started));
+                }
+            }
+            SemanticMarkKind::PromptStart | SemanticMarkKind::PromptEnd => {}
         }
         self.semantic_marks.push(SemanticMark {
             kind: mark.kind,
@@ -745,6 +773,67 @@ impl TerminalEngine {
         }
     }
 
+    /// Sets a selection directly from inclusive buffer coordinates `(line, column)`.
+    ///
+    /// Used by keyboard copy mode so selecting spans scrollback and screen rows
+    /// without needing pointer coordinates.
+    pub fn set_buffer_selection(
+        &mut self,
+        anchor: (i32, usize),
+        cursor: (i32, usize),
+        kind: SelectionKind,
+    ) {
+        let (top, bottom) = self.line_range();
+        let max_col = self.cols.saturating_sub(1) as usize;
+        let anchor_point = Point::new(
+            Line(anchor.0.clamp(top, bottom)),
+            Column(anchor.1.min(max_col)),
+        );
+        let cursor_point = Point::new(
+            Line(cursor.0.clamp(top, bottom)),
+            Column(cursor.1.min(max_col)),
+        );
+
+        let selection = match kind {
+            SelectionKind::Lines => {
+                let (start, end) = if anchor_point.line <= cursor_point.line {
+                    (anchor_point, cursor_point)
+                } else {
+                    (cursor_point, anchor_point)
+                };
+                let mut sel = Selection::new(SelectionType::Lines, start, Side::Left);
+                sel.update(end, Side::Right);
+                sel
+            }
+            SelectionKind::Block => {
+                let top_line = anchor_point.line.min(cursor_point.line);
+                let bottom_line = anchor_point.line.max(cursor_point.line);
+                let left_col = anchor_point.column.min(cursor_point.column);
+                let right_col = anchor_point.column.max(cursor_point.column);
+                let mut sel = Selection::new(
+                    SelectionType::Block,
+                    Point::new(top_line, left_col),
+                    Side::Left,
+                );
+                sel.update(Point::new(bottom_line, right_col), Side::Right);
+                sel
+            }
+            SelectionKind::Simple | SelectionKind::SimpleOrExisting | SelectionKind::Semantic => {
+                let (start, end) = if anchor_point <= cursor_point {
+                    (anchor_point, cursor_point)
+                } else {
+                    (cursor_point, anchor_point)
+                };
+                let mut sel = Selection::new(SelectionType::Simple, start, Side::Left);
+                sel.update(end, Side::Right);
+                sel
+            }
+        };
+
+        self.term.selection = Some(selection);
+        self.dirty = true;
+    }
+
     pub fn has_selection(&self) -> bool {
         self.term.selection.is_some()
     }
@@ -809,6 +898,11 @@ impl TerminalEngine {
             text.pop();
         }
         text
+    }
+
+    /// Text of one buffer line by numeric index (negative lines live in scrollback).
+    pub fn buffer_line_text(&self, line: i32) -> String {
+        self.line_text(Line(line))
     }
 
     /// Range of buffer lines currently held, oldest first.
@@ -1637,5 +1731,56 @@ mod image_anchor_tests {
         assert_eq!(captured.len(), 2, "one read, two images");
         assert_eq!(captured[0].cursor, Point::new(Line(0), Column(1)));
         assert_eq!(captured[1].cursor, Point::new(Line(2), Column(3)));
+    }
+}
+
+#[cfg(test)]
+mod buffer_selection_tests {
+    use super::*;
+
+    #[test]
+    fn buffer_selection_supports_forward_backward_line_block_and_scrollback() {
+        let mut engine = TerminalEngine::new(EngineOptions {
+            cols: 20,
+            rows: 4,
+            ..Default::default()
+        });
+        engine.process(b"hist-alpha\r\nhist-beta\r\nscreen-0\r\nscreen-1\r\nscreen-2\r\nscreen-3");
+        let (top, _) = engine.line_range();
+        assert!(top < 0, "first lines must be in scrollback");
+
+        // Forward and backward simple selection in scrollback select identically.
+        engine.set_buffer_selection((top, 5), (top, 9), SelectionKind::Simple);
+        assert_eq!(engine.selection_text().as_deref(), Some("alpha"));
+        engine.set_buffer_selection((top, 9), (top, 5), SelectionKind::Simple);
+        assert_eq!(engine.selection_text().as_deref(), Some("alpha"));
+
+        // Line selection captures whole rows even when columns are mid-line.
+        engine.set_buffer_selection((top, 2), (top + 1, 1), SelectionKind::Lines);
+        let lines_text = engine.selection_text().unwrap();
+        assert!(lines_text.contains("hist-alpha"));
+        assert!(lines_text.contains("hist-beta"));
+
+        // Block selection extracts a rectangular column slice.
+        engine.set_buffer_selection((top, 0), (top + 1, 3), SelectionKind::Block);
+        assert_eq!(engine.selection_text().as_deref(), Some("hist\nhist"));
+    }
+
+    #[test]
+    fn osc_133_tracks_running_and_finished_command_duration() {
+        let mut engine = TerminalEngine::new(EngineOptions {
+            cols: 40,
+            rows: 10,
+            ..Default::default()
+        });
+        assert!(engine.command_started_at().is_none());
+        assert!(engine.last_command_duration().is_none());
+
+        engine.process(b"\x1b]133;C\x07running...\r\n");
+        assert!(engine.command_started_at().is_some());
+
+        engine.process(b"\x1b]133;D;0\x07");
+        assert!(engine.command_started_at().is_none());
+        assert!(engine.last_command_duration().is_some());
     }
 }

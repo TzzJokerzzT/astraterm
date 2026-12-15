@@ -127,10 +127,10 @@ pub fn session_spec(
 
 /// Builds the specification for a session created from an existing pane.
 ///
-/// A pane opened from another pane — the floating terminal and a new tab — starts
-/// where that pane is *now*: the live directory ([`crate::manager::Session::cwd`],
-/// refreshed from the child's own process) outranks the
-/// `[terminal] working_directory` policy, and an explicit
+/// A pane opened from another pane — a new tab, a split (mosaic or floating), and
+/// the floating terminal — starts where that pane is *now*: the live directory
+/// ([`crate::manager::Session::cwd`], refreshed from the child's own process) outranks
+/// the `[terminal] working_directory` policy, and an explicit
 /// [`WorkingDirectory::Path`] still outranks both.
 ///
 /// `live_cwd` must be the live value, never the directory the pane was created in.
@@ -607,6 +607,24 @@ mod tests {
             spec.pty.cwd,
             astraterm_config::schema::home_dir().filter(|home| home.is_dir())
         );
+    }
+
+    #[test]
+    fn a_split_starts_in_the_panes_live_directory() {
+        // `split_pane` and `split_floating` inherit the focused pane's live directory
+        // even under the default `home` policy, while an explicit path still wins.
+        let live = tempfile::tempdir().unwrap();
+        let config = Config::default();
+        let spec = session_spec_inheriting(
+            &config,
+            None,
+            None,
+            Some(live.path().to_path_buf()),
+            80,
+            24,
+            (8, 16),
+        );
+        assert_eq!(spec.pty.cwd.as_deref(), Some(live.path()));
     }
 
     #[test]

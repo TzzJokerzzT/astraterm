@@ -17,39 +17,80 @@ Visual identity: dark, minimal, productivity-first. The default theme is
 **Status:** [docs/STATUS.md](docs/STATUS.md) — the current version, the
 crate-by-crate state and the measured numbers.
 
-## What AstraTerm is (and is not)
+## Features
 
-- A standalone graphical terminal emulator with its own window.
-- A native multiplexer: tabs, splits, focus and pane lifecycle live in Rust.
-- Configurable through TOML and a native settings panel that share one typed
-  model.
+AstraTerm is a standalone graphical terminal emulator with a native Rust
+multiplexer (not an Electron/webview wrapper, and not a tmux wrapper), sharing one
+typed TOML configuration model with a live graphical settings panel.
 
-It is **not** a terminal emulator built on Electron or a webview, and it does
-**not** shell out to tmux for tabs or splits.
+### Multiplexing, floating terminal & workspaces
 
-Rendering and desktop niceties that ship today:
+- **Native tabs and nested splits**: tabs can sit at the top, bottom, hidden, or
+  on the right as a Warp-style vertical strip with configurable width; split panes
+  support interactive dividers, equalization, zoom, pane swapping
+  (`Ctrl+Shift+J`/`K`), promoting a pane to its own tab (`Ctrl+Shift+M`), and
+  per-tab Broadcast Input (`Ctrl+Shift+B` with `[B]` / `BROADCAST` / amber
+  headers).
+- **Multi-tab floating terminal**: `Ctrl+Shift+Grave` toggles an overlay terminal
+  with its own tab strip, per-tab split trees, live-CWD inheritance, and pane
+  transfer between mosaic and float (`Ctrl+Shift+Alt+F`). Hiding it keeps running
+  shells alive and shows `float hidden` in the status bar.
+- **Live directory inheritance & dynamic tab titles**: new tabs, splits, and the
+  floating terminal inherit the active pane's current `/proc` working directory,
+  and tab titles follow that live directory name until manually renamed.
+- **Session restore & named workspaces**: `workspace.toml` automatically restores
+  multi-window layouts and each pane's working directory; Named Workspaces
+  (`Ctrl+Alt+W`) let you save, switch, list, and delete layouts under
+  `$XDG_STATE_HOME/astraterm/workspaces/` with auto-save on switch, Command Palette
+  switching, and a `ws:<name>` status indicator.
 
-- **Translucent background**: `[window] opacity` (0.1–1.0) applies live; only the
-  background fades, text stays crisp. Blur is a compositor rule — see
-  [docs/CONFIGURATION.md](docs/CONFIGURATION.md#blur-behind-the-window) for the
-  Hyprland/Omarchy, KDE and GNOME steps.
-- **Status bar** with session information on the left and **CPU, RAM and the clock**
-  on the right, sampled from `/proc` once per second and only while it is visible.
-- **Tabs on top, bottom, hidden, or on the right** as a Warp-style vertical strip
-  with a configurable width.
-- **Theme editor** in the settings panel: adjust the palette with live preview, name
-  the result and save it to `~/.config/astraterm/themes/`.
-- **Floating terminal**: `ctrl+shift+grave` opens one that floats over the layout with
-  its own shell; hiding it keeps the session alive and shows a `float hidden` marker in
-  the status bar.
-- **Kitty keyboard protocol** (on by default), opt-in ligatures (`font.ligatures`),
-  opt-in images (kitty graphics with full placement and control, iTerm2 `OSC 1337`,
-  sixel) and **desktop notifications**
-  from `OSC 9`/`OSC 777` with a window attention hint.
-- **Password prompts in a window**: `sudo -A`, `ssh`, `ssh-add` and `git` ask through
-  `SSH_ASKPASS`/`SUDO_ASKPASS`/`GIT_ASKPASS`, which AstraTerm answers with one small
-  masked window instead of a terminal prompt. On by default; `[askpass]` in
-  `config.toml` turns it off or narrows it.
+### Productivity overlays & navigation
+
+- **Command Palette (`Ctrl+Shift+P`)**: fuzzy launcher across all 62 actions, open
+  mosaic and floating tabs in every window, launch profiles, themes, and saved
+  named workspaces.
+- **Interactive Keyboard Shortcuts Editor (`Ctrl+Alt+K`)**: floating reference
+  showing plain-language descriptions for every action with live chord recording,
+  unbinding, and reset-to-defaults saved atomically to `config.toml`.
+- **Per-pane full-scrollback search (`Ctrl+Shift+F`)**: remembers each pane's own
+  search state independently across splits and tabs, with live case-sensitivity
+  (`Alt+C`) and regular-expression (`Alt+R`) toggles.
+- **Vi-style Copy Mode (`Ctrl+Shift+Space`)**: keyboard-only buffer navigation and
+  selection (`hjkl`, `w`/`b`/`e`, `gg`/`G`, `v`/`V`/`Ctrl+V`, `/`/`?`, `y`).
+- **Quick Hints (`Ctrl+Shift+H`)**: home-row keyboard badges over visible URLs,
+  `OSC 8` hyperlinks, file paths, and git hashes (`Tab` toggles open/copy vs
+  prompt paste).
+
+### Shell integration (`OSC 133`) & remote control
+
+- **Prompt & command tooling**: prompt jumping (`Ctrl+Shift+Up`/`Down`), live
+  running and finished command durations in the status bar (`running <dur>` /
+  `exit <code> (<dur>)`), direct clipboard copy of the last command's output
+  (`Ctrl+Shift+Y`), and exporting the last output or full scrollback to
+  `$VISUAL`/`$EDITOR` in a new tab (`Ctrl+Shift+O`).
+- **Unix socket IPC (`astraterm msg`)**: remote-control CLI over
+  `$ASTRATERM_SOCKET` or `$XDG_RUNTIME_DIR/astraterm/ipc.sock` for opening tabs,
+  splits, or windows, sending text, switching themes/workspaces, and querying
+  status.
+
+### Rendering, protocols & desktop integration
+
+- **Translucent wgpu rendering**: `[window] opacity` (0.1–1.0) applies live while
+  text stays crisp (compositor blur steps are in
+  [docs/CONFIGURATION.md](docs/CONFIGURATION.md#blur-behind-the-window)), with
+  retained-canvas damaged-row repaints, grid-anchored glyphs, opt-in ligatures
+  (`font.ligatures`), and typography controls (`integer_cell_width`, `hinting`,
+  `solid_shades`).
+- **Status bar & live theme editor**: session/workspace metadata on the left and
+  `/proc`-sampled CPU, RAM, and clock on the right; `Ctrl+,` opens the native
+  settings panel with a live theme color editor saving to
+  `~/.config/astraterm/themes/`.
+- **Modern terminal & desktop protocols**: kitty keyboard protocol (on by
+  default), `XTVERSION` (`CSI > q`), opt-in inline images (kitty graphics with
+  `t=f`/`t=t` file transports and `U=1` Unicode placeholders, iTerm2 `OSC 1337`,
+  sixel with HLS), `OSC 9`/`OSC 777` desktop notifications with window attention
+  hint, native `arboard` clipboard (text + image paste as temp path), and masked
+  floating `askpass` cards for `ssh`/`sudo -A`/`git`.
 
 Every option is documented with what it does and when to change it in
 [docs/CONFIGURATION.md](docs/CONFIGURATION.md#option-reference).
@@ -147,7 +188,8 @@ The first run writes a documented default `config.toml`, then opens a shell in
 
 The command line takes `--working-directory <DIR>`, `--profile <NAME>`,
 `--command <ARGV>…` (an argument vector, never a shell string), `--title <TEXT>`,
-`--config <PATH>`, `--new-window`, `--debug` and `--version`.
+`--config <PATH>`, `--new-window`, `--debug`, `--version`, and the
+`astraterm msg <subcommand>` remote-control client.
 
 Installing it on `PATH` for the current user is covered by
 [packaging](#packaging).
@@ -212,44 +254,87 @@ Select a theme with `[appearance] theme = "midnight"`.
 
 ## Keyboard shortcuts
 
-These are the defaults from `default_keybindings()` in
-`crates/config/src/keys.rs`; every one of them can be rebound in the `[keys]`
-table of `config.toml`.
+All **62 actions** are inspectable and editable live from inside AstraTerm via the
+Keyboard Shortcuts overlay (`Ctrl+Alt+K`), or configured in the `[keys]` table of
+`config.toml` (`default_keybindings()` in `crates/config/src/keys.rs`).
 
-| Action | Shortcut |
+### Windows & tabs
+
+| Action | Default shortcut | `[keys]` name |
+|---|---|---|
+| New window | `Ctrl+Shift+N` | `new-window` |
+| New tab | `Ctrl+Shift+T` | `new-tab` |
+| Close tab | `Ctrl+Shift+Alt+W` | `close-tab` |
+| Rename tab | `Ctrl+Shift+R` | `rename-tab` |
+| Next tab | `Ctrl+PageDown` | `next-tab` |
+| Previous tab | `Ctrl+PageUp` | `previous-tab` |
+| Move tab left / right | `Ctrl+Shift+Alt+Left` / `Ctrl+Shift+Alt+Right` | `move-tab-left` / `move-tab-right` |
+| Go to tab 1–9 | `Alt+1` … `Alt+9` | `tab-1` … `tab-9` |
+
+### Splits, panes & floating terminal
+
+| Action | Default shortcut | `[keys]` name |
+|---|---|---|
+| Split horizontally (stacked) | `Ctrl+Shift+D` | `new-split-horizontal` |
+| Split vertically (side-by-side) | `Ctrl+Shift+E` | `new-split-vertical` |
+| Close pane | `Ctrl+Shift+W` | `close-pane` |
+| Focus pane left/right/up/down | `Alt+Left` / `Alt+Right` / `Alt+Up` / `Alt+Down` | `focus-left` / `focus-right` / `focus-up` / `focus-down` |
+| Resize pane left/right/up/down | `Ctrl+Alt+Left` / `Ctrl+Alt+Right` / `Ctrl+Alt+Up` / `Ctrl+Alt+Down` | `resize-left` / `resize-right` / `resize-up` / `resize-down` |
+| Equalize splits | `Ctrl+Shift+0` | `equalize-splits` |
+| Zoom pane | `Ctrl+Shift+Z` | `toggle-zoom` |
+| Swap pane next / previous | `Ctrl+Shift+J` / `Ctrl+Shift+K` | `swap-pane-next` / `swap-pane-previous` |
+| Move pane to new tab | `Ctrl+Shift+M` | `move-pane-to-new-tab` |
+| Toggle floating terminal | `Ctrl+Shift+Grave` | `toggle-floating` |
+| Move pane between mosaic and float | `Ctrl+Shift+Alt+F` | `toggle-pane-floating` |
+| Toggle broadcast input | `Ctrl+Shift+B` | `toggle-broadcast` |
+
+### Search, copy mode & clipboard
+
+| Action | Default shortcut | `[keys]` name |
+|---|---|---|
+| Search scrollback | `Ctrl+Shift+F` | `search` |
+| Next match | `Ctrl+G` | `search-next` |
+| Previous match | `Ctrl+Shift+G` | `search-previous` |
+| Copy mode (vi keyboard selection) | `Ctrl+Shift+Space` | `copy-mode` |
+| Quick hints (URLs, paths, hashes) | `Ctrl+Shift+H` | `quick-hints` |
+| Copy selection | `Ctrl+Shift+C` | `copy` |
+| Paste | `Ctrl+Shift+V` | `paste` |
+| Scroll page up / down | `Shift+PageUp` / `Shift+PageDown` | `scroll-page-up` / `scroll-page-down` |
+| Scroll to top / bottom | `Ctrl+Shift+Home` / `Ctrl+Shift+End` | `scroll-to-top` / `scroll-to-bottom` |
+
+### Shell integration (`OSC 133`) & editor
+
+| Action | Default shortcut | `[keys]` name |
+|---|---|---|
+| Previous prompt / next prompt | `Ctrl+Shift+Up` / `Ctrl+Shift+Down` | `jump-to-previous-prompt` / `jump-to-next-prompt` |
+| Copy last command output | `Ctrl+Shift+Y` | `copy-last-output` |
+| Open last output / scrollback in `$EDITOR` | `Ctrl+Shift+O` | `edit-scrollback` |
+
+### Overlays, workspaces & application
+
+| Action | Default shortcut | `[keys]` name |
+|---|---|---|
+| Command palette | `Ctrl+Shift+P` | `command-palette` |
+| Named workspaces manager | `Ctrl+Alt+W` | `workspaces` |
+| Keyboard shortcuts reference & editor | `Ctrl+Alt+K` | `keyboard-shortcuts` |
+| Open settings & theme editor | `Ctrl+,` | `open-settings` |
+| Reload configuration | `Ctrl+Shift+,` | `reload-config` |
+| Toggle status bar | `Ctrl+Shift+S` | `toggle-status-bar` |
+| Increase font size | `Ctrl+=` or `Ctrl++` | `increase-font-size` |
+| Decrease font size | `Ctrl+-` | `decrease-font-size` |
+| Reset font size | `Ctrl+0` | `reset-font-size` |
+| Send next key literally | `Ctrl+Shift+Enter` | `send-literal-next` |
+| Quit | `Ctrl+Shift+Q` | `quit` |
+
+### In-overlay controls
+
+| Overlay | Key bindings |
 |---|---|
-| New tab | `Ctrl+Shift+T` |
-| Close tab | `Ctrl+Shift+Alt+W` |
-| Rename tab | `Ctrl+Shift+R` |
-| Move tab left / right | `Ctrl+Shift+Alt+Left` / `Ctrl+Shift+Alt+Right` |
-| Next tab | `Ctrl+PageDown` |
-| Previous tab | `Ctrl+PageUp` |
-| Go to tab 1–9 | `Alt+1` … `Alt+9` |
-| Split horizontally | `Ctrl+Shift+D` |
-| Split vertically | `Ctrl+Shift+E` |
-| Close pane | `Ctrl+Shift+W` |
-| Focus pane left/right/up/down | `Alt+Left` / `Alt+Right` / `Alt+Up` / `Alt+Down` |
-| Resize pane left/right/up/down | `Ctrl+Alt+Left` / `Ctrl+Alt+Right` / `Ctrl+Alt+Up` / `Ctrl+Alt+Down` |
-| Equalize splits | `Ctrl+Shift+0` |
-| Zoom pane | `Ctrl+Shift+Z` |
-| Increase font size | `Ctrl+=` or `Ctrl++` |
-| Decrease font size | `Ctrl+-` |
-| Reset font size | `Ctrl+0` |
-| Search scrollback | `Ctrl+Shift+F` |
-| Next match | `Ctrl+G` |
-| Previous match | `Ctrl+Shift+G` |
-| Copy selection | `Ctrl+Shift+C` |
-| Paste | `Ctrl+Shift+V` |
-| Scroll page up / down | `Shift+PageUp` / `Shift+PageDown` |
-| Scroll to top / bottom | `Ctrl+Shift+Home` / `Ctrl+Shift+End` |
-| Previous prompt / next prompt | `Ctrl+Shift+Up` / `Ctrl+Shift+Down` |
-| Open settings | `Ctrl+,` |
-| Reload configuration | `Ctrl+Shift+,` |
-| Toggle status bar | `Ctrl+Shift+S` |
-| Toggle floating terminal | `Ctrl+Shift+Grave` |
-| New window | `Ctrl+Shift+N` |
-| Send next key literally | `Ctrl+Shift+Enter` |
-| Quit | `Ctrl+Shift+Q` |
+| Search (`Ctrl+Shift+F`) | `Alt+C` toggles case sensitivity, `Alt+R` toggles regex, `Enter`/`Shift+Enter` steps matches, `Esc` closes |
+| Copy mode (`Ctrl+Shift+Space`) | `hjkl`, `w`/`b`/`e`, `gg`/`G` move; `v`/`V`/`Ctrl+V` select; `/`/`?` search; `y` copies |
+| Quick hints (`Ctrl+Shift+H`) | Type badge keys to trigger target; `Tab` toggles open/copy vs paste into prompt |
+| Workspaces (`Ctrl+Alt+W`) | `Enter` switches, `Ctrl+S` saves current layout, `Del`/`Ctrl+D` deletes, typing filters |
+| Shortcuts (`Ctrl+Alt+K`) | `Enter` records new chord, `Del` unbinds, `Ctrl+R` resets one, `Ctrl+Shift+R` resets all |
 
 The mouse is part of the same model. Double click selects the word under the
 pointer (`[terminal] word_delimiters`), triple click selects the line, `Alt`+drag
@@ -269,6 +354,22 @@ Chord syntax in `[keys]`: lower-case tokens joined by `+`, for example
 `backtick` (or `grave`). Alternate chords are separated by `|`
 (`increase-font-size = "ctrl+=|ctrl+plus"`); an empty value or `none` unbinds an
 action.
+
+## Remote control (`astraterm msg`)
+
+A running AstraTerm instance listens on `$ASTRATERM_SOCKET` (defaulting to
+`$XDG_RUNTIME_DIR/astraterm/ipc.sock`) with user-private permissions so scripts
+and external tools can automate layouts and themes:
+
+```sh
+astraterm msg status
+astraterm msg new-tab --cwd ~/Projects --title api
+astraterm msg split --direction vertical --command nvim
+astraterm msg send-text "cargo test" --enter
+astraterm msg set-theme midnight
+astraterm msg workspace save backend
+astraterm msg workspace switch frontend
+```
 
 ## Packaging
 
@@ -362,9 +463,15 @@ publishing** (see the comment at the top of the file).
   off, captured sequences are dropped without decoding a byte. With it on, a
   payload is capped at 8 MiB, a decoded image at 4096 pixels per axis and
   2048×2048 pixels (16 MiB of RGBA), the declared size is checked before the
-  pixel buffer is sized, the per-session store holds at most 64 MiB and at most
-  256 registered images, and nothing is ever fetched from the network or written
-  to a path a payload names.
+  pixel buffer is sized, and the per-session store holds at most 64 MiB and 256
+  registered images. Kitty `t=f`/`t=t` file transports only open regular files
+  under the strict policy in [docs/SECURITY.md](docs/SECURITY.md) (`O_NOFOLLOW`,
+  100 ms read timeout, at most two concurrent reads, no symlinks/FIFOs/devices,
+  and nothing is fetched from the network).
+- **Private IPC socket and scrollback exports.** The `astraterm msg` Unix domain
+  socket creates its parent directory with `0o700` and socket with `0o600` (with
+  64 KiB framed payloads), and `edit-scrollback` exports temporary files with
+  `0o600` permissions.
 - **SSH goes through the system OpenSSH client.** AstraTerm starts `ssh` with an
   argument vector, never a shell string, never disables host-key checking and
   **never stores SSH passwords or private keys** in its configuration. SSH
@@ -388,44 +495,49 @@ publishing** (see the comment at the top of the file).
 
 ## Known limitations
 
-- Copy and search text use the cell's base character only: a copied emoji keeps
-  its glyph but loses its variation selectors and joiners, which the renderer does
-  keep.
-- `OSC 133` marks are cleared when the grid is resized, are not recorded while the
-  alternate screen is up, and are dropped when one parser piece moves the buffer
-  more than 64 lines, because the movement can no longer be measured.
-- Ligatures are opt-in (`font.ligatures`, off by default) and images are opt-in
-  (`terminal.images`, off by default because the payload is untrusted input).
-- Image protocols cover kitty graphics — `a=T` transmits and displays, `a=t`
-  transmits without drawing, `a=p` places an image already sent, `a=q` answers
-  whether a payload would load and `a=d` deletes — with chunked transfers (only the
-  first chunk names the image, as the protocol requires), placement geometry
-  (`c`/`r` scale to a cell box keeping the aspect ratio, `x`/`y`/`w`/`h` pick the
-  source rectangle, `X`/`Y` offset inside the cell), `z` to put an image above or
-  below the text, plus iTerm2 `OSC 1337;File=` and sixel including HLS palettes.
-  Animation, Unicode placeholders, the file and shared-memory transports, zlib
-  compression, indexed-colour formats and the delete selectors other than `a` and
+- **Base-character copy and search normalization**: Copy and scrollback search
+  operate on each cell's base character: copied emojis keep their base glyph but
+  lose variation selectors and ZWJ sequences (which the renderer still shapes and
+  draws).
+- **Shell integration (`OSC 133`) scope**: `copy-last-output` (`Ctrl+Shift+Y`),
+  prompt jumping, and command execution duration require the shell to emit
+  `OSC 133` marks (`edit-scrollback` falls back to the full buffer when marks
+  are absent). Marks clear on terminal resize, are not recorded on the alternate
+  screen, and are dropped when a single parser piece scrolls more than 64 lines.
+- **No process persistence daemon on restore**: `workspace.toml` and named
+  workspaces (`Ctrl+Alt+W`) save and restore window/tab/split layouts and each
+  pane's working directory with fresh shells rather than re-attaching live
+  running processes; the floating terminal intentionally stays outside saved
+  layouts.
+- **Opt-in features**: Ligatures (`font.ligatures`) and inline images
+  (`terminal.images`) default to off because image payloads are untrusted input.
+- **Image protocol gaps**: Kitty graphics supports `a=T`/`a=t`/`a=p`/`a=q`/`a=d`,
+  chunked transfers (`m=1`), placement geometry (`c`/`r`/`x`/`y`/`w`/`h`/`X`/`Y`/`z`/`p`),
+  `t=f`/`t=t` file transports (under [docs/SECURITY.md](docs/SECURITY.md)), and
+  `U=1` Unicode placeholders (`U+10EEEE`), alongside iTerm2 `OSC 1337;File=` and
+  sixel (RGB and HLS palettes). Animation, shared-memory transport (`t=s`), zlib
+  compression, indexed-colour formats, and delete selectors other than `a` and
   `i` are refused rather than approximated.
-- Desktop notifications use `notify-send`; without libnotify the terminal still shows
-  them in the status bar.
-- The audible bell (`[terminal] bell = "audible"`) degrades to the visual answer
-  when no sound backend exists, so on such a system the setting changes nothing
-  audible.
-- Search is plain substring matching (no regular expressions) and searches the
-  buffer, not just the screen.
-- Blur is compositor-specific: transparency works, blur needs a compositor rule
-  (for example a Hyprland `blur` layer rule). The application never claims
-  universal blur support.
-- `/etc/astraterm/config.toml` is installed as documentation and a copy
-  template; the loader reads only the per-user file.
-- The icon set is generated from `assets/icons/logo.png`; regenerate it with
-  `sh assets/icons/generate-icons.sh` after changing the artwork and commit the
-  resulting PNGs.
-- Settings that are declared but not yet consumed: `remember_geometry`,
-  `appearance.style`, `appearance.show_window_controls`, `background_blur` (a
-  compositor rule), `appearance.accent_color`, `font.fallbacks`,
-  `gpu_acceleration` and per-profile `theme`/`font_size`. See
-  [docs/CONFIGURATION.md](docs/CONFIGURATION.md).
+- **Clipboard (`OSC 52`) remains disabled**: Applications cannot read or write the
+  system clipboard via `OSC 52` (`Osc52::Disabled` has no toggle).
+- **Desktop notifications & bell fallbacks**: Desktop notifications require
+  `notify-send` (falling back to the status bar alone when absent); `[terminal]
+  bell = "audible"` degrades to the visual status/border flash when no audio
+  backend exists.
+- **Compositor-dependent blur**: Window background transparency works via
+  `[window] opacity`, whereas background blur depends on external compositor rules
+  (for example Hyprland `blur` rules).
+- **Packaging & system config templates**: `/etc/astraterm/config.toml` is
+  installed as a reference template only (AstraTerm reads only the per-user XDG
+  config file). Changing `assets/icons/logo.png` requires regenerating PNG icons via
+  `sh assets/icons/generate-icons.sh`.
+- **Accepted but unconsumed config keys**: `window.remember_geometry` is kept for
+  config compatibility (saved window dimensions in `workspace.toml` are always
+  restored when valid), while `appearance.style`, `appearance.show_window_controls`,
+  `appearance.background_blur`, `appearance.accent_color`, `font.fallbacks`,
+  `performance.gpu_acceleration`, and per-profile `theme`/`font_size` are
+  parsed/validated without changing runtime behaviour (see
+  [docs/CONFIGURATION.md](docs/CONFIGURATION.md)).
 
 ## License
 

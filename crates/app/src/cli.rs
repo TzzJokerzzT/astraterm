@@ -2,7 +2,9 @@
 
 use std::path::PathBuf;
 
-use clap::Parser;
+use clap::{Parser, Subcommand, ValueEnum};
+
+use crate::ipc::IpcRequest;
 
 /// AstraTerm — a fast, native terminal emulator for Linux.
 #[derive(Parser, Debug, Clone, Default)]
@@ -57,6 +59,133 @@ pub struct Cli {
     /// Enable verbose logging (equivalent to RUST_LOG=astraterm=debug).
     #[arg(long)]
     pub debug: bool,
+
+    #[command(subcommand)]
+    pub subcommand: Option<CliCommand>,
+}
+
+/// Top-level CLI subcommands.
+#[derive(Subcommand, Debug, Clone)]
+pub enum CliCommand {
+    /// Control a running AstraTerm window over its Unix domain socket.
+    Msg {
+        /// Override the Unix socket path (defaults to $ASTRATERM_SOCKET or $XDG_RUNTIME_DIR/astraterm/ipc.sock).
+        #[arg(long, value_name = "PATH")]
+        socket: Option<PathBuf>,
+        #[command(subcommand)]
+        action: MsgAction,
+    },
+}
+
+/// Split orientation argument for `astraterm msg split`.
+#[derive(ValueEnum, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SplitDirectionArg {
+    Vertical,
+    Horizontal,
+}
+
+/// Remote-control subcommands accepted by `astraterm msg`.
+#[derive(Subcommand, Debug, Clone)]
+pub enum MsgAction {
+    /// Open a new tab in the focused window.
+    NewTab {
+        #[arg(long, value_name = "DIR")]
+        cwd: Option<PathBuf>,
+        #[arg(long, value_name = "NAME")]
+        profile: Option<String>,
+        #[arg(long, value_name = "TEXT")]
+        title: Option<String>,
+        #[arg(long, value_name = "ARGV", num_args = 1.., trailing_var_arg = true, allow_hyphen_values = true)]
+        command: Vec<String>,
+    },
+    /// Split the focused pane in the focused window.
+    Split {
+        #[arg(long, value_enum, default_value_t = SplitDirectionArg::Vertical)]
+        direction: SplitDirectionArg,
+        #[arg(long, value_name = "DIR")]
+        cwd: Option<PathBuf>,
+        #[arg(long, value_name = "ARGV", num_args = 1.., trailing_var_arg = true, allow_hyphen_values = true)]
+        command: Vec<String>,
+    },
+    /// Open a new AstraTerm OS window.
+    NewWindow {
+        #[arg(long, value_name = "NAME")]
+        profile: Option<String>,
+    },
+    /// Send text (and optionally Return) to the focused pane (or broadcasting tab).
+    SendText {
+        text: String,
+        #[arg(long)]
+        enter: bool,
+    },
+    /// Switch the active theme live across open windows.
+    SetTheme { name: String },
+    /// Show, hide or create the floating terminal in the focused window.
+    ToggleFloating,
+    /// Rename the active tab in the focused window.
+    RenameTab { title: String },
+    /// Reload configuration and custom themes from disk.
+    ReloadConfig,
+    /// Manage named workspaces.
+    Workspace {
+        #[command(subcommand)]
+        action: WorkspaceMsgAction,
+    },
+    /// Print status of open windows, tabs and the active workspace.
+    Status,
+}
+
+/// Workspace operations under `astraterm msg workspace`.
+#[derive(Subcommand, Debug, Clone)]
+pub enum WorkspaceMsgAction {
+    /// Save the current layout under `<name>`.
+    Save { name: String },
+    /// Switch to the saved workspace `<name>`.
+    Switch { name: String },
+    /// List saved workspaces.
+    List,
+    /// Delete the saved workspace `<name>`.
+    Delete { name: String },
+}
+
+impl MsgAction {
+    pub fn into_request(self) -> IpcRequest {
+        match self {
+            MsgAction::NewTab {
+                cwd,
+                profile,
+                title,
+                command,
+            } => IpcRequest::NewTab {
+                cwd,
+                profile,
+                title,
+                command,
+            },
+            MsgAction::Split {
+                direction,
+                cwd,
+                command,
+            } => IpcRequest::Split {
+                vertical: direction == SplitDirectionArg::Vertical,
+                cwd,
+                command,
+            },
+            MsgAction::NewWindow { profile } => IpcRequest::NewWindow { profile },
+            MsgAction::SendText { text, enter } => IpcRequest::SendText { text, enter },
+            MsgAction::SetTheme { name } => IpcRequest::SetTheme { name },
+            MsgAction::ToggleFloating => IpcRequest::ToggleFloating,
+            MsgAction::RenameTab { title } => IpcRequest::RenameTab { title },
+            MsgAction::ReloadConfig => IpcRequest::ReloadConfig,
+            MsgAction::Workspace { action } => match action {
+                WorkspaceMsgAction::Save { name } => IpcRequest::WorkspaceSave { name },
+                WorkspaceMsgAction::Switch { name } => IpcRequest::WorkspaceSwitch { name },
+                WorkspaceMsgAction::List => IpcRequest::WorkspaceList,
+                WorkspaceMsgAction::Delete { name } => IpcRequest::WorkspaceDelete { name },
+            },
+            MsgAction::Status => IpcRequest::Status,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -171,5 +300,64 @@ mod tests {
         assert!(cli.command.is_empty());
         assert!(!cli.debug);
         assert!(cli.askpass.is_none());
+        assert!(cli.subcommand.is_none());
+    }
+
+    #[test]
+    fn parses_msg_remote_control_subcommands() {
+        let cli = Cli::parse_from([
+            "astraterm",
+            "msg",
+            "--socket",
+            "/tmp/test.sock",
+            "new-tab",
+            "--cwd",
+            "/tmp",
+            "--title",
+            "api",
+            "--command",
+            "nvim",
+            "README.md",
+        ]);
+        let Some(CliCommand::Msg { socket, action }) = cli.subcommand else {
+            panic!("expected msg subcommand");
+        };
+        assert_eq!(
+            socket.as_deref(),
+            Some(std::path::Path::new("/tmp/test.sock"))
+        );
+        assert_eq!(
+            action.into_request(),
+            IpcRequest::NewTab {
+                cwd: Some(PathBuf::from("/tmp")),
+                profile: None,
+                title: Some("api".to_owned()),
+                command: vec!["nvim".to_owned(), "README.md".to_owned()],
+            }
+        );
+
+        let split_cli = Cli::parse_from(["astraterm", "msg", "split", "--direction", "horizontal"]);
+        let Some(CliCommand::Msg { action, .. }) = split_cli.subcommand else {
+            panic!("expected msg subcommand");
+        };
+        assert_eq!(
+            action.into_request(),
+            IpcRequest::Split {
+                vertical: false,
+                cwd: None,
+                command: Vec::new(),
+            }
+        );
+
+        let ws_cli = Cli::parse_from(["astraterm", "msg", "workspace", "save", "backend"]);
+        let Some(CliCommand::Msg { action, .. }) = ws_cli.subcommand else {
+            panic!("expected msg subcommand");
+        };
+        assert_eq!(
+            action.into_request(),
+            IpcRequest::WorkspaceSave {
+                name: "backend".to_owned()
+            }
+        );
     }
 }

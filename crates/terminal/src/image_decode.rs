@@ -89,6 +89,11 @@ pub struct DecodedImage {
     /// so this must survive decoding: the decoder's caller is what decides whether to
     /// anchor a placement.
     pub display: bool,
+    /// `U=1` on an `a=T` transfer: the sender transmits the pixels and declares a
+    /// virtual placement in one command, so the caller registers the pixels and records
+    /// a [`VirtualPlacement`](crate::image::VirtualPlacement) instead of anchoring a
+    /// regular [`ImagePlacement`](crate::image::ImagePlacement).
+    pub virtual_placement: bool,
     /// Placement fields of the same kitty header, for the anchoring slice.
     pub hints: PlacementHints,
 }
@@ -135,6 +140,7 @@ impl DecodedImage {
             rgba,
             image_id: None,
             display: true,
+            virtual_placement: false,
             hints: PlacementHints::default(),
         }
     }
@@ -407,6 +413,8 @@ struct KittyTransfer {
     data: Vec<u8>,
     /// Whether the transfer also draws, from the first chunk's `a=` (S9.1).
     display: bool,
+    /// Whether the first chunk carried `U=1` (combined transmit + virtual placement).
+    placeholder: bool,
     /// Placement fields of the first chunk. Chunks after the first repeat only
     /// `m` and `i`, so the first one is the only place they appear.
     hints: PlacementHints,
@@ -612,6 +620,7 @@ impl ImageDecoder {
             let mut image = finish_transfer(&transfer, limits)?;
             image.image_id = Some(transfer.id);
             image.display = transfer.display;
+            image.virtual_placement = transfer.placeholder;
             image.hints = transfer.hints;
             return Ok(Some(Decoded::Image(image)));
         }
@@ -619,6 +628,7 @@ impl ImageDecoder {
         let mut image = decode_kitty_data(&header, data, limits)?;
         image.image_id = header.id;
         image.display = header.display;
+        image.virtual_placement = header.placeholder;
         image.hints = header.hints;
         Ok(Some(Decoded::Image(image)))
     }
@@ -655,6 +665,7 @@ impl ImageDecoder {
                 height: header.height,
                 data: data.to_vec(),
                 display: header.display,
+                placeholder: header.placeholder,
                 hints: header.hints,
             }),
         }
@@ -717,7 +728,7 @@ fn finish_transfer(
         quiet: 0,
         delete: None,
         display: transfer.display,
-        placeholder: false,
+        placeholder: transfer.placeholder,
         hints: transfer.hints,
     };
     decode_kitty_data(&header, &transfer.data, limits)
@@ -1369,11 +1380,21 @@ fn parse_kitty_header(header: &[u8]) -> Result<KittyHeader, DecodeError> {
     if saw_selector && parsed.action != KittyAction::Delete {
         return Err(DecodeError::Unsupported);
     }
-    // `U=1` describes a placement, because it is the prototype a run of placeholder
-    // cells refers to (S5). On a transfer or a delete it names something this slice
-    // does not define, so it stays refused exactly as it was.
-    if parsed.placeholder && parsed.action != KittyAction::Placement {
-        return Err(DecodeError::Unsupported);
+    // `U=1` describes a virtual placement: accepted on `a=p` and on `a=T` (including
+    // omitted `a=`, which defaults to transmit-and-display). On `a=t`, `a=q` or `a=d`
+    // it remains unsupported.
+    if parsed.placeholder {
+        match parsed.action {
+            KittyAction::Placement => {}
+            KittyAction::Transfer if parsed.display => {
+                if parsed.id.is_none() {
+                    return Err(DecodeError::Malformed(
+                        "kitty virtual placement without an image id",
+                    ));
+                }
+            }
+            _ => return Err(DecodeError::Unsupported),
+        }
     }
     Ok(parsed)
 }
@@ -3014,10 +3035,9 @@ mod tests {
     fn a_file_transport_decodes_while_shared_memory_and_placeholders_stay_refused() {
         // S1, S6.2 and P6: `t=f` names a path the policy reads, so it decodes now.
         // `t=s` reads another process's shared segment — a different exposure from a
-        // path the program could already read — and a transfer that carries `U=1` asks
-        // for a virtual placement, which this slice defines for `a=p` only. Both stay
-        // refused, as they were before this slice, and so does a transport nobody
-        // defined.
+        // path the program could already read — and a transmit-only transfer (`a=t`)
+        // carrying `U=1` is not a valid virtual-placement command (`a=p` or `a=T` is).
+        // Both stay refused, and so does a transport nobody defined.
         // A real read takes a place in the process-wide cap, so this case runs under the
         // lock that keeps every such case apart.
         let _serial = file_transport_case();
@@ -3034,7 +3054,106 @@ mod tests {
             "t=f reads a file now"
         );
 
-        for header in [&b"f=100,t=s"[..], &b"f=100,U=1"[..], &b"f=100,t=x"[..]] {
+        for header in [
+            &b"f=100,t=s"[..],
+            &b"a=t,f=100,U=1,i=1"[..],
+            &b"f=100,t=x"[..],
+        ] {
+            assert_eq!(
+                decode(
+                    &kitty_png_with_header(header, &png),
+                    &DecodeLimits::default()
+                ),
+                Err(DecodeError::Unsupported),
+                "{header:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_combined_transfer_virtual_placement_decodes_single_and_chunked() {
+        let png = png_bytes(1, 1, &[9, 8, 7, 6]);
+        let image = decoded_image(
+            &kitty_png_with_header(b"a=T,U=1,f=100,i=7,c=2,r=1,p=6", &png),
+            &DecodeLimits::default(),
+        );
+        assert!(image.virtual_placement);
+        assert_eq!(image.image_id, Some(7));
+        assert_eq!(image.hints.columns, Some(2));
+        assert_eq!(image.hints.rows, Some(1));
+        assert_eq!(image.hints.placement_id, Some(6));
+        assert_eq!(image.pixel(0, 0), Some([9, 8, 7, 6]));
+
+        let bare = decoded_image(
+            &kitty_png_with_header(b"a=T,U=1,f=100,i=7", &png),
+            &DecodeLimits::default(),
+        );
+        assert!(bare.virtual_placement);
+        assert_eq!(bare.image_id, Some(7));
+        assert_eq!(bare.hints, PlacementHints::default());
+
+        // Multi-chunk `m=1` raw RGBA transfer matching `ratatui-image` (`fist`):
+        // only the first chunk carries `a=T,U=1,i=...,s=...,v=...`, and the closing
+        // chunk omits `i=`.
+        let raw_b64 = b64_encode(&[10, 20, 30, 255, 40, 50, 60, 255]);
+        let (first, rest) = raw_b64.split_at(raw_b64.len() / 2);
+        let mut decoder = ImageDecoder::new();
+        assert_eq!(
+            decoder.decode(
+                &message(
+                    ImageProtocol::Kitty,
+                    [
+                        b"q=2,i=1367837389,a=T,U=1,f=32,t=d,s=2,v=1,m=1;".as_slice(),
+                        first,
+                    ]
+                    .concat()
+                ),
+                &DecodeLimits::default()
+            ),
+            Ok(None)
+        );
+        let decoded = decoder
+            .decode(
+                &message(
+                    ImageProtocol::Kitty,
+                    [b"q=2,m=0;".as_slice(), rest].concat(),
+                ),
+                &DecodeLimits::default(),
+            )
+            .expect("closing chunk decodes")
+            .expect("closing chunk completes the image");
+        let chunked = expect_image(decoded);
+        assert!(chunked.virtual_placement);
+        assert_eq!(chunked.image_id, Some(1367837389));
+        assert_eq!(chunked.pixel(0, 0), Some([10, 20, 30, 255]));
+        assert_eq!(chunked.pixel(1, 0), Some([40, 50, 60, 255]));
+    }
+
+    #[test]
+    fn a_combined_transfer_virtual_placement_requires_an_image_id() {
+        let png = png_bytes(1, 1, &[1, 2, 3, 4]);
+        for header in [&b"a=T,U=1,f=100"[..], &b"U=1,f=100"[..]] {
+            assert_eq!(
+                decode(
+                    &kitty_png_with_header(header, &png),
+                    &DecodeLimits::default()
+                ),
+                Err(DecodeError::Malformed(
+                    "kitty virtual placement without an image id"
+                )),
+                "{header:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_non_display_action_with_unicode_placeholder_stays_unsupported() {
+        let png = png_bytes(1, 1, &[1, 2, 3, 4]);
+        for header in [
+            &b"a=t,U=1,f=100,i=7"[..],
+            &b"a=d,U=1,i=7"[..],
+            &b"a=q,U=1,f=100,i=7"[..],
+        ] {
             assert_eq!(
                 decode(
                     &kitty_png_with_header(header, &png),

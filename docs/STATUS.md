@@ -1,7 +1,7 @@
 # Status
 
-**Usable: a real terminal with native tabs and splits.** Version **1.6.0**. The
-whole stack is implemented and covered by **938 automated tests**
+**Usable: a real terminal with native tabs and splits.** Version **1.7.0**. The
+whole stack is implemented and covered by **988 automated tests**
 (`cargo test --workspace`) plus manual verification on Wayland/Hyprland with
 Neovim, zsh and the Omarchy prompt:
 
@@ -21,7 +21,7 @@ Neovim, zsh and the Omarchy prompt:
 Build, run and packaging instructions live in the [README](../README.md); this
 page records the state and the numbers.
 
-## What 1.1 to 1.6 added
+## What 1.1 to 1.7 added
 
 - **The terminal answers who it is (1.6.0).** The XTVERSION query (`CSI > q`, and the
   `CSI > Ps q` form some clients send) is answered with `DCS >| AstraTerm(<version>) ST`
@@ -41,7 +41,8 @@ page records the state and the numbers.
   resolves inside the temp directory or `$XDG_RUNTIME_DIR`. That filesystem work runs on
   a worker the caller waits at most 100 ms for, with at most two reads in flight across
   the process. The policy itself is written out in [docs/SECURITY.md](SECURITY.md).
-- **Unicode placeholders (1.6.0).** `a=p` with `U=1` records a virtual placement and
+- **Unicode placeholders (1.6.0).** `a=p` or `a=T` (with `i=`, including chunked `m=1`
+  transfers) with `U=1` records a virtual placement and
   draws nothing by itself; the cells carrying `U+10EEEE` draw the image slice they name —
   row, column and the id's most significant byte in the diacritics, the image id in the
   foreground colour — and never reach the text shaper, which is what used to freeze the
@@ -64,14 +65,47 @@ page records the state and the numbers.
   key arrived, choosing whether the selection gesture writes the clipboard or the
   primary selection; a middle click pastes the primary.
 - **A floating terminal that is a real workspace (1.2.0).** It opens in the
-  directory of the pane you are in, holds its own split tree with dividers and
-  per-pane sizes, and clicking a floating pane focuses it. It stays outside the
-  mosaic: reflow, layout and the restored workspace never see it.
-- **Directory inheritance (1.2.0).** A new tab starts where the active tab is; a
-  floating pane starts where you opened it from. Both follow the pane's live
-  directory, refreshed from `/proc`, so a `cd` in the parent is inherited rather
-  than the directory the parent started in. An explicit `working_directory` path
-  still wins.
+  directory of the pane you are in, supports multiple tabs (with its own tab strip
+  when more than one tab is open, tab shortcuts routed while visible, and live-CWD
+  inheritance), holds its own split tree per tab with dividers and per-pane sizes,
+  and clicking a floating pane focuses it. It stays outside the mosaic: reflow,
+  layout and the restored workspace never see it.
+- **Per-pane search and multi-window restoration.** Scrollback search state is
+  kept per pane (floating and mosaic) so switching splits or tabs preserves each
+  pane's own query, and `workspace.toml` restores every saved window with each
+  pane's saved working directory.
+- **Command palette, regex scrollback search, copy mode, quick hints, floating shortcuts editor & multiplexer controls.**
+  `Ctrl+Shift+P` opens a fuzzy command palette over actions, tabs across all windows,
+  profiles and themes, while `Ctrl+Alt+K` opens a floating keyboard shortcuts window
+  showing plain-language descriptions for every action and letting you record new
+  chords, unbind actions or reset defaults live to `config.toml`. Scrollback search (`Ctrl+Shift+F`) walks the full buffer in
+  buffer coordinates with live `Alt+C` (case sensitivity) and `Alt+R` (regex) toggles.
+  `Ctrl+Shift+Space` enters vi-style keyboard copy mode (`hjkl`, `w`/`b`/`e`, `gg`/`G`,
+  `v`/`V`/`Ctrl+V`, `/`/`?`, `y`), and `Ctrl+Shift+H` overlays home-row hint badges on
+  visible URLs, `OSC 8` hyperlinks, file paths and git hashes (`Tab` toggles open/copy vs
+  prompt paste). Splits also support pane swapping (`Ctrl+Shift+J`/`K`), promoting a
+  pane to its own tab (`Ctrl+Shift+M`), moving a pane between mosaic and float
+  (`Ctrl+Shift+Alt+F`), and per-tab input broadcast (`Ctrl+Shift+B`) with `[B]` /
+  `BROADCAST` / amber pane headers.
+- **Shell integration (`OSC 133`) command duration, output capture & editor export.**
+  The status bar reports elapsed duration for running and completed commands,
+  `Ctrl+Shift+Y` copies the last command's output directly to the clipboard, and
+  `Ctrl+Shift+O` exports the last command output (or full scrollback) to a `0o600`
+  temporary file opened with `$VISUAL` / `$EDITOR` in a new tab.
+- **Named workspaces (`Ctrl+Alt+W`) & Command Palette switching.** Save, list, switch,
+  and delete named multi-window layouts under `$XDG_STATE_HOME/astraterm/workspaces/`
+  while auto-saving the previous named workspace on switch and surfacing `ws:<name>`
+  in the status bar.
+- **Unix domain socket IPC remote control (`astraterm msg`).** Drives a running
+  AstraTerm instance over `$ASTRATERM_SOCKET` or `$XDG_RUNTIME_DIR/astraterm/ipc.sock`
+  (`new-tab`, `split`, `new-window`, `send-text`, `set-theme`, `toggle-floating`,
+  `rename-tab`, `reload-config`, `workspace save|switch|list|delete`, `status`).
+- **Directory inheritance and live tab titles (1.2.0).** A new tab, a split
+  (mosaic or floating), and the floating terminal start where the active pane is
+  now: all follow the pane's live directory, refreshed from `/proc`, so a `cd` in
+  the parent is inherited rather than the directory the parent started in. An explicit
+  `working_directory` path still wins. Tab labels automatically follow the active
+  pane's live directory name unless manually renamed with `rename-tab`.
 - **Grid-anchored glyphs (1.2.0, 1.3.0).** A cell whose glyph does not advance
   exactly one cell — emoji, CJK, a fallback script — is placed on its grid column
   instead of pushing the rest of the row, which is what keeps a powerlevel10k

@@ -35,7 +35,7 @@ pub const PUMP_BUDGET_BYTES: usize = 256 * 1024;
 pub const PUMP_BUDGET_CHUNKS: usize = 512;
 
 /// How often the session refreshes its cached working directory.
-const CWD_REFRESH_INTERVAL: Duration = Duration::from_millis(500);
+const CWD_REFRESH_INTERVAL: Duration = Duration::from_millis(200);
 
 /// Shared grace period for shutting down every session on exit.
 const SHUTDOWN_GRACE: Duration = Duration::from_millis(400);
@@ -79,6 +79,8 @@ pub struct Session {
     #[cfg(test)]
     reject_winsize: bool,
     last_cwd_check: Instant,
+    /// True when output arrived inside the throttle window so one trailing check is due.
+    cwd_refresh_pending: bool,
     /// Bytes dropped by the input queue (should stay zero; reported for honesty).
     pub input_drops: u64,
     /// Wake callback used by PTY threads (kept so a session can be re-wired).
@@ -183,19 +185,44 @@ impl Session {
     /// Refreshes the cached working directory from `/proc`.
     ///
     /// Reading `/proc/<pid>/cwd` is cheap and needs no extra dependency; it is
-    /// throttled so the event loop never reads it more than twice per second.
-    pub fn refresh_cwd(&mut self) {
+    /// throttled so the event loop never reads it more than five times per second.
+    /// When output arrives inside the throttle window, `cwd_refresh_pending` is armed
+    /// so a single trailing check catches a `cd` after the burst stops.
+    pub fn refresh_cwd(&mut self) -> bool {
         if self.last_cwd_check.elapsed() < CWD_REFRESH_INTERVAL {
-            return;
+            self.cwd_refresh_pending = true;
+            return false;
         }
+        self.refresh_cwd_now()
+    }
+
+    /// Reads `/proc/<pid>/cwd` immediately, bypassing the throttle window.
+    ///
+    /// Returns `true` when the cached working directory changed.
+    pub fn refresh_cwd_now(&mut self) -> bool {
         self.last_cwd_check = Instant::now();
-        let Some(pid) = self.child_pid else { return };
+        self.cwd_refresh_pending = false;
+        let Some(pid) = self.child_pid else {
+            return false;
+        };
         if let Ok(path) = std::fs::read_link(format!("/proc/{pid}/cwd"))
             && self.cwd.as_deref() != Some(path.as_path())
         {
             self.cwd = Some(path);
             self.dirty = true;
+            return true;
         }
+        false
+    }
+
+    /// Remaining wait until a deferred trailing `/proc/<pid>/cwd` check is due.
+    pub fn cwd_refresh_wait(&self, now: Instant) -> Option<Duration> {
+        if !self.cwd_refresh_pending {
+            return None;
+        }
+        Some(
+            CWD_REFRESH_INTERVAL.saturating_sub(now.saturating_duration_since(self.last_cwd_check)),
+        )
     }
 
     /// The text of the current selection, if any.
@@ -443,6 +470,7 @@ impl SessionManager {
             #[cfg(test)]
             reject_winsize: false,
             last_cwd_check: Instant::now(),
+            cwd_refresh_pending: false,
             input_drops: 0,
             waker: self.waker.clone(),
         };
@@ -965,5 +993,35 @@ mod tests {
             .unwrap();
         assert_eq!(manager.for_pane(pane).map(|session| session.id), Some(id));
         assert!(manager.for_pane(PaneId::next()).is_none());
+    }
+
+    #[test]
+    fn refresh_cwd_throttles_with_pending_wait_and_immediate_refresh_catches_cd() {
+        let mut manager = SessionManager::new();
+        let start = tempfile::tempdir().unwrap();
+        let target = tempfile::tempdir().unwrap();
+        let mut s = spec("/bin/sh", &[]);
+        s.pty.cwd = Some(start.path().to_path_buf());
+        let id = manager.create(PaneId::next(), &s, 80, 24).unwrap();
+
+        // Newly created session is inside the throttle window.
+        {
+            let session = manager.get_mut(id).unwrap();
+            assert!(!session.refresh_cwd());
+            assert!(session.cwd_refresh_wait(Instant::now()).is_some());
+        }
+
+        let cmd = format!(
+            "cd {} && printf 'AT_%s\\n' TARGET\n",
+            target.path().display()
+        );
+        manager.write(id, cmd.as_bytes());
+        let _ = pump_until(&mut manager, "AT_TARGET");
+
+        let session = manager.get_mut(id).unwrap();
+        assert!(session.refresh_cwd_now());
+        assert_eq!(session.cwd.as_deref(), Some(target.path()));
+        assert_eq!(session.cwd_refresh_wait(Instant::now()), None);
+        assert!(!session.refresh_cwd_now());
     }
 }

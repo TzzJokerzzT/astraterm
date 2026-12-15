@@ -28,26 +28,35 @@ use astraterm_terminal::input::{
     self, KeyEventType, MouseEvent, MouseKind, TermKey, encode_key, encode_mouse,
 };
 use astraterm_terminal::snapshot::ModeFlags;
-use astraterm_workspace::snapshot::{WorkspaceSnapshot, restore_window, snapshot_window};
+use astraterm_workspace::snapshot::{
+    WindowSnapshot, WorkspaceSnapshot, restore_window, snapshot_window,
+};
 use astraterm_workspace::{Pane, Tab, WindowState};
 use winit::application::ApplicationHandler;
-use winit::dpi::LogicalSize;
+use winit::dpi::{LogicalSize, PhysicalSize};
 use winit::event::{ElementState, Ime, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, EventLoopProxy};
 use winit::keyboard::ModifiersState;
 use winit::window::{ImePurpose, UserAttentionType, Window, WindowId as WinitWindowId};
 
 use crate::cli::Cli;
+use crate::copy_mode::{self, CopyKey, CopyModeOutcome};
 use crate::copy_on_select::{CopyOnSelect, gesture_target};
+use crate::hints::{self, HintKind, HintStep, HintsOverlay};
+use crate::ipc::{IpcRequest, IpcResponse, IpcServer};
 use crate::keys;
+use crate::palette::{
+    PaletteItem, PaletteKind, PaletteOverlay, VISIBLE_ROWS as PALETTE_VISIBLE_ROWS,
+};
 use crate::paste;
 use crate::prefs::{FONT_SIZE_STEP, Preferences, next_font_size};
+use crate::shortcuts::{ShortcutsMode, ShortcutsMutation, ShortcutsOverlay};
 use crate::ui::{
     ClickInfo, ConfirmDialog, DragState, ExitCleanup, Floating, FloatingPress, Overlay,
-    PendingAction, RenameOverlay, SearchOverlay, SessionImages, WindowUi, closes_floating,
-    divider_drag_at, open_clicked_url, plan_exit_cleanup, plan_floating_press,
-    split_lands_in_floating,
+    PendingAction, RenameOverlay, SessionImages, WindowUi, closes_floating, divider_drag_at,
+    open_clicked_url, plan_exit_cleanup, plan_floating_press, split_lands_in_floating,
 };
+use crate::workspaces::{self, WorkspacesMode, WorkspacesOverlay};
 
 /// Selection the explicit copy and the keyboard paste always use.
 ///
@@ -239,6 +248,11 @@ pub enum UserEvent {
         window: WinitWindowId,
         message: String,
     },
+    /// Remote-control command arriving from the Unix domain socket IPC thread.
+    Ipc {
+        request: IpcRequest,
+        reply: crossbeam_channel::Sender<IpcResponse>,
+    },
 }
 
 /// Application state shared by all windows.
@@ -305,6 +319,10 @@ pub struct Application {
     last_draw: Option<Instant>,
     /// Idle work is owed a frame the budget deferred, so the next pass draws it.
     idle_pending: bool,
+    /// Name of the currently active saved workspace, if any.
+    active_workspace: Option<String>,
+    /// Unix domain socket listener for `astraterm msg` remote control.
+    _ipc_server: Option<IpcServer>,
 }
 
 impl Application {
@@ -363,6 +381,25 @@ impl Application {
         }
         let preferences = Preferences::load(&state_paths.preferences_file());
 
+        let ipc_proxy = proxy.clone();
+        let ipc_server = match IpcServer::start(state_paths.ipc_socket_path(), move |request| {
+            let (tx, rx) = crossbeam_channel::bounded(1);
+            if ipc_proxy
+                .send_event(UserEvent::Ipc { request, reply: tx })
+                .is_err()
+            {
+                return IpcResponse::err("application event loop is closed");
+            }
+            rx.recv_timeout(Duration::from_secs(5))
+                .unwrap_or_else(|_| IpcResponse::err("timed out waiting for event loop"))
+        }) {
+            Ok(server) => server,
+            Err(error) => {
+                tracing::warn!(error = %error, "IPC socket listener could not start");
+                None
+            }
+        };
+
         // One worker for every clipboard write, started before the first frame so a
         // selection never has to wait for it.
         let clipboard = Clipboard::detect();
@@ -401,6 +438,8 @@ impl Application {
             bell: astraterm_platform::bell::Bell::detect(),
             last_draw: None,
             idle_pending: false,
+            active_workspace: None,
+            _ipc_server: ipc_server,
         })
     }
 
@@ -413,20 +452,52 @@ impl Application {
 
     // --- Window creation -----------------------------------------------------
 
-    fn create_window(&mut self, event_loop: &ActiveEventLoop, restore: bool) -> anyhow::Result<()> {
+    fn load_workspace_snapshot(&self, config: &Config) -> Option<WorkspaceSnapshot> {
+        if !config.workspace.restore_on_startup {
+            return None;
+        }
+        let path = self.state_paths.workspace_file();
+        let text = std::fs::read_to_string(&path).ok()?;
+        match toml::from_str::<WorkspaceSnapshot>(&text) {
+            Ok(snapshot) if !snapshot.windows.is_empty() => Some(snapshot),
+            Ok(_) => None,
+            Err(_) => {
+                tracing::warn!(path = %path.display(), "workspace metadata is invalid; starting fresh");
+                None
+            }
+        }
+    }
+
+    fn create_window_from_snapshot(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        window_snapshot: Option<&WindowSnapshot>,
+    ) -> anyhow::Result<()> {
+        self.create_window_with_profile(event_loop, window_snapshot, None)
+    }
+
+    fn create_window_with_profile(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        window_snapshot: Option<&WindowSnapshot>,
+        profile: Option<ProfileId>,
+    ) -> anyhow::Result<()> {
         let config = self.effective_config();
-        let attributes = PlatformName::apply(Window::default_attributes())
+        let mut attributes = PlatformName::apply(Window::default_attributes())
             .with_title("AstraTerm")
-            .with_inner_size(LogicalSize::new(
-                config.window.width as f64,
-                config.window.height as f64,
-            ))
             .with_maximized(config.window.startup_maximized)
             // Always translucent: the surface alpha mode is fixed at creation, and the
             // painted alpha (from `[window] opacity`) decides how much shows through,
             // so the settings panel can change opacity without a new window.
             .with_transparent(true)
             .with_decorations(config.window.show_window_controls);
+        attributes = match restored_window_size(window_snapshot, &config) {
+            Some((w, h)) => attributes.with_inner_size(PhysicalSize::new(w, h)),
+            None => attributes.with_inner_size(LogicalSize::new(
+                config.window.width as f64,
+                config.window.height as f64,
+            )),
+        };
         let window = Arc::new(event_loop.create_window(attributes)?);
         // Composed text reaches the terminal as raw bytes, not as key events:
         // dead keys (`´` then `a`), and every character an input method composes.
@@ -459,7 +530,7 @@ impl Application {
         let grid = crate::ui::initial_grid(&config, metrics, renderer.scale(), renderer.size())
             .unwrap_or(FALLBACK_GRID);
 
-        // A profile named on the command line applies to the first window.
+        // A profile named on the command line applies to fresh windows.
         let cli_profile = self
             .cli
             .profile
@@ -477,10 +548,10 @@ impl Application {
                 "the requested profile does not exist in the configuration"
             );
         }
-        let (workspace, panes) = if restore {
-            self.restored_workspace(&config, metrics, grid)
-        } else {
-            self.fresh_workspace(&config, metrics, cli_profile, grid)
+        let effective_profile = profile.or(cli_profile);
+        let (workspace, panes) = match window_snapshot {
+            Some(ws) => self.restored_window_workspace(ws, &config, metrics, grid),
+            None => self.fresh_workspace(&config, metrics, effective_profile, grid),
         };
 
         let mut ui = WindowUi::new(
@@ -492,6 +563,7 @@ impl Application {
             config,
             metrics,
         );
+        ui.active_workspace = self.active_workspace.clone();
         for pane in ui.panes.keys().copied().collect::<Vec<_>>() {
             if let Some(session) = self.sessions.for_pane(pane) {
                 ui.session_bindings.insert(pane, session.id);
@@ -568,27 +640,15 @@ impl Application {
         (WindowState::new(WindowId::next(), tab), panes)
     }
 
-    /// Rebuilds the persisted layout, recreating sessions (never processes).
-    fn restored_workspace(
+    /// Rebuilds one persisted window layout, recreating fresh sessions in each
+    /// pane's saved working directory (never processes).
+    fn restored_window_workspace(
         &mut self,
+        window_snapshot: &WindowSnapshot,
         config: &Config,
         metrics: astraterm_core::CellMetrics,
         grid: (u16, u16),
     ) -> (WindowState, BTreeMap<PaneId, Pane>) {
-        if !config.workspace.restore_on_startup {
-            return self.fresh_workspace(config, metrics, None, grid);
-        }
-        let path = self.state_paths.workspace_file();
-        let Ok(text) = std::fs::read_to_string(&path) else {
-            return self.fresh_workspace(config, metrics, None, grid);
-        };
-        let Ok(snapshot) = toml::from_str::<WorkspaceSnapshot>(&text) else {
-            tracing::warn!(path = %path.display(), "workspace metadata is invalid; starting fresh");
-            return self.fresh_workspace(config, metrics, None, grid);
-        };
-        let Some(window_snapshot) = snapshot.windows.first() else {
-            return self.fresh_workspace(config, metrics, None, grid);
-        };
         let Some(restored) = restore_window(window_snapshot, PaneId::next) else {
             return self.fresh_workspace(config, metrics, None, grid);
         };
@@ -612,7 +672,7 @@ impl Application {
                 metrics.width.round().max(1.0) as u16,
                 metrics.height.max(1) as u16,
             );
-            let mut spec = astraterm_session::session_spec(
+            let mut spec = astraterm_session::session_spec_inheriting(
                 config,
                 profile_ref,
                 profile_id,
@@ -629,7 +689,7 @@ impl Application {
                 tracing::warn!(error = %error, "could not recreate a session");
             }
             let mut pane_meta = Pane::new(*pane);
-            pane_meta.cwd = meta.cwd.clone();
+            pane_meta.cwd = spec.pty.cwd.clone();
             pane_meta.profile = profile_id;
             pane_meta.title = meta.label.clone().unwrap_or_default();
             panes.insert(*pane, pane_meta);
@@ -658,13 +718,19 @@ impl Application {
                 .clipboard_writer
                 .set(ClipboardSelection::Clipboard, &text);
         }
+        // Drain and answer kitty `a=q` probes before writing VT parser replies (`DA1`,
+        // `DSR`, `CPR`). Clients such as `ratatui-image` (`fist`) send the kitty query
+        // followed by `CSI c` / `CSI 6 n` in one write and use the trailing `DA1`/`CPR`
+        // reply as the end-of-probe sentinel; writing `DA1`/`CPR` first makes them miss
+        // the `OK` answer and conclude the terminal has no kitty graphics support.
+        self.intake_images();
         for (session, bytes) in report.replies {
             self.sessions.reply(session, &bytes);
         }
         for event in self.sessions.drain_events() {
             self.handle_session_event(event);
         }
-        self.intake_images();
+        self.prune_closed_images();
         if report.bytes_processed > 0 || report.exits > 0 {
             for ui in self.windows.values_mut() {
                 ui.window.request_redraw();
@@ -672,6 +738,18 @@ impl Application {
                 // here instead of on a poll.
                 ui.sync_ime_area(&self.sessions, false);
             }
+        }
+    }
+
+    /// Drops decoded pixel stores for sessions that have closed.
+    fn prune_closed_images(&mut self) {
+        // A closed session must not keep its decoded pixels alive. Session ids are
+        // never reused, so a stale entry can never become live again. The map is
+        // only walked when it holds something, which is never the case while the
+        // option is off.
+        if !self.images.is_empty() {
+            let live: Vec<SessionId> = self.sessions.iter().map(|session| session.id).collect();
+            self.images.retain(|id, _| live.contains(id));
         }
     }
 
@@ -735,21 +813,18 @@ impl Application {
         for (id, reply) in replies {
             self.sessions.reply(id, &reply);
         }
-        // A closed session must not keep its decoded pixels alive. Session ids are
-        // never reused, so a stale entry can never become live again. The map is
-        // only walked when it holds something, which is never the case while the
-        // option is off.
-        if !self.images.is_empty() {
-            let live: Vec<SessionId> = self.sessions.iter().map(|session| session.id).collect();
-            self.images.retain(|id, _| live.contains(id));
-        }
     }
 
     fn handle_session_event(&mut self, event: SessionEvent) {
         match event {
             SessionEvent::Output { session } => {
-                if let Some(session) = self.sessions.get_mut(session) {
-                    session.refresh_cwd();
+                let changed = self.sessions.get_mut(session).and_then(|session| {
+                    session
+                        .refresh_cwd()
+                        .then(|| (session.pane, session.cwd.clone()))
+                });
+                if let Some((pane, cwd)) = changed {
+                    self.sync_pane_cwd(pane, cwd);
                 }
             }
             SessionEvent::Title { session, title } => {
@@ -1018,6 +1093,7 @@ impl Application {
                                 if closed {
                                     ui.panes.remove(&pane);
                                     ui.session_bindings.remove(&pane);
+                                    ui.searches.remove(&pane);
                                     ui.window.request_redraw();
                                 }
                                 closed
@@ -1041,6 +1117,7 @@ impl Application {
                                     for pane in panes {
                                         ui.panes.remove(&pane);
                                         ui.session_bindings.remove(&pane);
+                                        ui.searches.remove(&pane);
                                     }
                                     ui.window.request_redraw();
                                 }
@@ -1206,7 +1283,13 @@ impl Application {
     fn active_context(&self) -> Option<(WinitWindowId, Option<PaneId>, TabId)> {
         let window_id = self.focused?;
         let ui = self.windows.get(&window_id)?;
-        Some((window_id, ui.focused_pane(), ui.workspace.active_tab))
+        Some((window_id, ui.focused_pane(), ui.driven_tab_id()))
+    }
+
+    fn floating_is_visible(&self, window_id: WinitWindowId) -> bool {
+        self.windows
+            .get(&window_id)
+            .is_some_and(|ui| split_lands_in_floating(ui.floating.as_ref()))
     }
 
     // --- Commands ------------------------------------------------------------
@@ -1220,17 +1303,28 @@ impl Application {
         match command {
             AppCommand::Quit => self.request_quit(event_loop, PendingAction::Quit),
             AppCommand::CloseWindow { .. } => self.request_close_window(event_loop, window_id),
-            AppCommand::NewWindow { .. } => {
-                if let Err(error) = self.create_window(event_loop, false) {
+            AppCommand::NewWindow { profile } => {
+                if let Err(error) = self.create_window_with_profile(event_loop, None, profile) {
                     tracing::error!(error = %error, "could not open a new window");
                 }
             }
             AppCommand::NewTab { profile } => {
-                if let Err(error) = self.open_tab(window_id, profile) {
+                let result = if self.floating_is_visible(window_id) {
+                    self.open_floating_tab(window_id, profile)
+                } else {
+                    self.open_tab(window_id, profile)
+                };
+                if let Err(error) = result {
                     tracing::error!(error = %error, "could not create a tab");
                 }
             }
-            AppCommand::CloseTab { .. } => self.request_close_tab(window_id, active_tab),
+            AppCommand::CloseTab { .. } => {
+                if self.floating_is_visible(window_id) {
+                    self.close_floating_tab(window_id, active_tab);
+                } else {
+                    self.request_close_tab(window_id, active_tab);
+                }
+            }
             AppCommand::ClosePane { .. } => {
                 if let Some(pane) = focused_pane {
                     // The floating terminal is not in the split tree, so closing one of
@@ -1284,6 +1378,7 @@ impl Application {
                     .with_window(window_id, |ui| ui.focus_pane(pane))
                     .unwrap_or(false);
                 if focused {
+                    self.sync_search_to_focus(window_id);
                     self.with_window(window_id, |ui| ui.window.request_redraw());
                 }
             }
@@ -1295,25 +1390,59 @@ impl Application {
                     ui.focus_direction(direction);
                     ui.window.request_redraw();
                 });
+                self.sync_search_to_focus(window_id);
             }
             AppCommand::NextTab => {
-                self.with_window(window_id, |ui| ui.workspace.next_tab());
+                if self.floating_is_visible(window_id) {
+                    self.with_window(window_id, |ui| {
+                        if let Some(floating) = ui.floating.as_mut() {
+                            floating.next_tab();
+                        }
+                    });
+                } else {
+                    self.with_window(window_id, |ui| ui.workspace.next_tab());
+                }
                 self.after_tab_change(window_id);
             }
             AppCommand::PreviousTab => {
-                self.with_window(window_id, |ui| ui.workspace.previous_tab());
+                if self.floating_is_visible(window_id) {
+                    self.with_window(window_id, |ui| {
+                        if let Some(floating) = ui.floating.as_mut() {
+                            floating.previous_tab();
+                        }
+                    });
+                } else {
+                    self.with_window(window_id, |ui| ui.workspace.previous_tab());
+                }
                 self.after_tab_change(window_id);
             }
             AppCommand::SelectTab { index } => {
-                self.with_window(window_id, |ui| ui.workspace.select_index(index));
+                if self.floating_is_visible(window_id) {
+                    self.with_window(window_id, |ui| {
+                        if let Some(floating) = ui.floating.as_mut() {
+                            floating.select_index(index);
+                        }
+                    });
+                } else {
+                    self.with_window(window_id, |ui| ui.workspace.select_index(index));
+                }
                 self.after_tab_change(window_id);
             }
             AppCommand::MoveTab { from, to } => {
+                let floats = self.floating_is_visible(window_id);
                 self.with_window(window_id, |ui| {
-                    ui.workspace.move_tab(from, to);
+                    if floats {
+                        if let Some(floating) = ui.floating.as_mut() {
+                            floating.move_tab(from, to);
+                        }
+                    } else {
+                        ui.workspace.move_tab(from, to);
+                    }
                     ui.window.request_redraw();
                 });
-                self.persist_workspace();
+                if !floats {
+                    self.persist_workspace();
+                }
             }
             AppCommand::RenameTab { tab, title } => {
                 // An empty title means "ask the user"; a non-empty one is a direct set.
@@ -1321,7 +1450,7 @@ impl Application {
                     let current = self
                         .windows
                         .get(&window_id)
-                        .and_then(|ui| ui.workspace.tab(tab))
+                        .and_then(|ui| ui.tab(tab))
                         .map(|tab| tab.title.clone())
                         .unwrap_or_default();
                     self.with_window(window_id, |ui| {
@@ -1329,28 +1458,50 @@ impl Application {
                         ui.window.request_redraw();
                     });
                 } else {
-                    self.with_window(window_id, |ui| {
-                        if let Some(tab) = ui.workspace.tab_mut(tab) {
-                            tab.title = title;
-                        }
-                        ui.window.request_redraw();
-                    });
+                    let is_mosaic = self
+                        .with_window(window_id, |ui| {
+                            if let Some(target) = ui.tab_mut(tab) {
+                                target.title = title;
+                            }
+                            ui.window.request_redraw();
+                            ui.workspace.tab(tab).is_some()
+                        })
+                        .unwrap_or(false);
+                    if is_mosaic {
+                        self.persist_workspace();
+                    }
                 }
             }
             AppCommand::MoveTabRelative { delta } => {
+                let floats = self.floating_is_visible(window_id);
                 let moved = self
                     .with_window(window_id, |ui| {
-                        let Some(from) = ui.workspace.active_index() else {
+                        let (active, count) = if floats {
+                            let Some(floating) = ui.floating.as_ref() else {
+                                return false;
+                            };
+                            (floating.active_index(), floating.tab_count())
+                        } else {
+                            (ui.workspace.active_index(), ui.workspace.tabs.len())
+                        };
+                        let Some(from) = active else {
                             return false;
                         };
-                        let count = ui.workspace.tabs.len() as i32;
-                        let to = (from as i32 + delta).clamp(0, count - 1) as usize;
-                        ui.workspace.move_tab(from, to)
+                        let to = (from as i32 + delta).clamp(0, count as i32 - 1) as usize;
+                        if floats {
+                            ui.floating
+                                .as_mut()
+                                .is_some_and(|floating| floating.move_tab(from, to))
+                        } else {
+                            ui.workspace.move_tab(from, to)
+                        }
                     })
                     .unwrap_or(false);
                 if moved {
                     self.with_window(window_id, |ui| ui.window.request_redraw());
-                    self.persist_workspace();
+                    if !floats {
+                        self.persist_workspace();
+                    }
                 }
             }
             AppCommand::ResizeDivider {
@@ -1389,10 +1540,22 @@ impl Application {
             AppCommand::CopySelection => self.copy_selection(window_id),
             AppCommand::Paste => self.paste(window_id, EXPLICIT_CLIPBOARD),
             AppCommand::Search { .. } => {
+                let saved = self
+                    .windows
+                    .get(&window_id)
+                    .and_then(|ui| {
+                        let pane = ui.focused_pane()?;
+                        Some(ui.searches.get(&pane).cloned().unwrap_or_default())
+                    })
+                    .unwrap_or_default();
+                let query = saved.query.clone();
                 self.with_window(window_id, |ui| {
-                    ui.overlay = Overlay::Search(SearchOverlay::default());
+                    ui.overlay = Overlay::Search(saved);
                     ui.window.request_redraw();
                 });
+                if !query.is_empty() {
+                    self.refresh_highlights(window_id, &query);
+                }
             }
             AppCommand::SearchNext => self.step_search(window_id, true),
             AppCommand::SearchPrevious => self.step_search(window_id, false),
@@ -1460,6 +1623,17 @@ impl Application {
                     ui.set_status("next key goes to the terminal");
                 });
             }
+            AppCommand::SwapPane { forward } => self.swap_pane(window_id, forward),
+            AppCommand::MovePaneToNewTab => self.move_pane_to_new_tab(window_id),
+            AppCommand::TogglePaneFloating => self.toggle_pane_floating(window_id),
+            AppCommand::ToggleBroadcast => self.toggle_broadcast(window_id),
+            AppCommand::OpenCommandPalette => self.open_command_palette(window_id),
+            AppCommand::EnterCopyMode => self.enter_copy_mode(window_id),
+            AppCommand::OpenQuickHints => self.open_quick_hints(window_id),
+            AppCommand::OpenKeyboardShortcuts => self.open_keyboard_shortcuts(window_id),
+            AppCommand::CopyLastOutput => self.copy_last_output(window_id),
+            AppCommand::EditScrollback => self.edit_scrollback(window_id),
+            AppCommand::OpenWorkspaces => self.open_workspaces_overlay(window_id),
         }
 
         // Any command can move the focus, the cursor, the split rectangles or the cell
@@ -1499,6 +1673,178 @@ impl Application {
     }
 
     /// Divider the resize shortcuts act on, in the layout the keyboard drives.
+    fn swap_pane(&mut self, window_id: WinitWindowId, forward: bool) {
+        let floats = self.floating_is_visible(window_id);
+        let swapped = self
+            .with_window(window_id, |ui| {
+                let ok = ui
+                    .driven_tab_mut()
+                    .is_some_and(|tab| tab.swap_focused(forward));
+                if ok {
+                    ui.window.request_redraw();
+                }
+                ok
+            })
+            .unwrap_or(false);
+        if swapped {
+            self.sync_sizes(window_id);
+            if !floats {
+                self.persist_workspace();
+            }
+            self.refresh_titles();
+        }
+    }
+
+    fn move_pane_to_new_tab(&mut self, window_id: WinitWindowId) {
+        enum Outcome {
+            Moved(String),
+            Status(&'static str),
+        }
+        let outcome = self.with_window(window_id, |ui| {
+            let Some(pane) = ui.focused_pane() else {
+                return Outcome::Status("no focused pane");
+            };
+            if split_lands_in_floating(ui.floating.as_ref()) {
+                let old_tab = ui.driven_tab_id();
+                let Some((_, now_empty)) = ui
+                    .floating
+                    .as_mut()
+                    .and_then(|floating| floating.detach_pane(pane))
+                else {
+                    return Outcome::Status("could not detach floating pane");
+                };
+                if now_empty {
+                    ui.floating = None;
+                    ui.broadcast_tabs.remove(&old_tab);
+                } else if let Some(floating) = ui.floating.as_mut() {
+                    if floating.tab(old_tab).is_none() {
+                        ui.broadcast_tabs.remove(&old_tab);
+                    }
+                    floating.set_visible(false);
+                }
+                ui.workspace.add_tab(Tab::new(String::new(), pane));
+                ui.window.request_redraw();
+                return Outcome::Moved("moved pane to new tab".to_owned());
+            }
+
+            let Some(tab) = ui.workspace.active_tab_mut() else {
+                return Outcome::Status("no active tab");
+            };
+            if tab.pane_count() <= 1 {
+                return Outcome::Status("pane is already in its own tab");
+            }
+            if !tab.close_pane(pane) {
+                return Outcome::Status("could not detach pane from tab");
+            }
+            ui.workspace.add_tab(Tab::new(String::new(), pane));
+            ui.window.request_redraw();
+            Outcome::Moved("moved pane to new tab".to_owned())
+        });
+        match outcome {
+            Some(Outcome::Moved(message)) => {
+                self.after_tab_change(window_id);
+                self.persist_workspace();
+                self.with_window(window_id, |ui| ui.set_status(message));
+            }
+            Some(Outcome::Status(message)) => {
+                self.with_window(window_id, |ui| ui.set_status(message));
+            }
+            None => {}
+        }
+    }
+
+    fn toggle_pane_floating(&mut self, window_id: WinitWindowId) {
+        enum Outcome {
+            Moved(String),
+            Status(&'static str),
+        }
+        let outcome = self.with_window(window_id, |ui| {
+            let Some(pane) = ui.focused_pane() else {
+                return Outcome::Status("no focused pane");
+            };
+            if split_lands_in_floating(ui.floating.as_ref()) {
+                let old_tab = ui.driven_tab_id();
+                let Some((_, now_empty)) = ui
+                    .floating
+                    .as_mut()
+                    .and_then(|floating| floating.detach_pane(pane))
+                else {
+                    return Outcome::Status("could not detach floating pane");
+                };
+                if now_empty {
+                    ui.floating = None;
+                    ui.broadcast_tabs.remove(&old_tab);
+                } else if let Some(floating) = ui.floating.as_mut() {
+                    if floating.tab(old_tab).is_none() {
+                        ui.broadcast_tabs.remove(&old_tab);
+                    }
+                    floating.set_visible(false);
+                }
+                let attached = ui
+                    .workspace
+                    .active_tab_mut()
+                    .and_then(|tab| tab.split_focused(SplitAxis::Vertical, pane))
+                    .is_some();
+                if !attached {
+                    ui.workspace.add_tab(Tab::new(String::new(), pane));
+                }
+                ui.window.request_redraw();
+                return Outcome::Moved("moved pane to workspace".to_owned());
+            }
+
+            if ui.workspace.pane_count() <= 1 {
+                return Outcome::Status("cannot float the only mosaic pane");
+            }
+            let Some(session_id) = ui.session_bindings.get(&pane).copied() else {
+                return Outcome::Status("pane has no active session");
+            };
+            let tab_id = ui.workspace.active_tab;
+            let detached_from_tab = ui
+                .workspace
+                .active_tab_mut()
+                .is_some_and(|tab| tab.close_pane(pane));
+            if !detached_from_tab {
+                if !ui.workspace.close_tab(tab_id) {
+                    return Outcome::Status("cannot detach the last tab");
+                }
+                ui.broadcast_tabs.remove(&tab_id);
+            }
+            if let Some(floating) = ui.floating.as_mut() {
+                floating.add_tab(pane, session_id);
+                floating.set_visible(true);
+            } else {
+                ui.floating = Some(Floating::new(pane, session_id));
+            }
+            ui.window.request_redraw();
+            Outcome::Moved("moved pane to floating terminal".to_owned())
+        });
+        match outcome {
+            Some(Outcome::Moved(message)) => {
+                self.after_tab_change(window_id);
+                self.persist_workspace();
+                self.with_window(window_id, |ui| ui.set_status(message));
+            }
+            Some(Outcome::Status(message)) => {
+                self.with_window(window_id, |ui| ui.set_status(message));
+            }
+            None => {}
+        }
+    }
+
+    fn toggle_broadcast(&mut self, window_id: WinitWindowId) {
+        self.with_window(window_id, |ui| {
+            let tab_id = ui.driven_tab_id();
+            let pane_count = ui.driven_tab().map_or(0, Tab::pane_count);
+            if ui.broadcast_tabs.remove(&tab_id) {
+                ui.set_status("broadcast disabled");
+            } else {
+                ui.broadcast_tabs.insert(tab_id);
+                ui.set_status(format!("broadcast enabled ({pane_count} pane(s))"));
+            }
+        });
+    }
+
+    /// Divider the resize shortcuts act on, in the layout the keyboard drives.
     fn focused_split(
         &self,
         window_id: WinitWindowId,
@@ -1509,7 +1855,7 @@ impl Application {
         // The dividers live in the rectangle their layout was computed in: the
         // floating box for the float, the terminal area otherwise.
         let rect = if split_lands_in_floating(ui.floating.as_ref()) {
-            ui.floating_rect()?
+            ui.floating_content_rect()?
         } else {
             ui.terminal_rect()
         };
@@ -1538,63 +1884,143 @@ impl Application {
 
     fn after_tab_change(&mut self, window_id: WinitWindowId) {
         self.sync_sizes(window_id);
+        self.sync_search_to_focus(window_id);
         self.with_window(window_id, |ui| ui.window.request_redraw());
+        self.sync_ime_area(window_id);
         self.refresh_titles();
     }
 
+    /// Loads the newly focused pane's saved search state when the search bar is open.
+    fn sync_search_to_focus(&mut self, window_id: WinitWindowId) {
+        let next = self.windows.get(&window_id).and_then(|ui| {
+            if !matches!(ui.overlay, Overlay::Search(_)) {
+                return None;
+            }
+            let pane = ui.focused_pane()?;
+            Some(ui.searches.get(&pane).cloned().unwrap_or_default())
+        });
+        let Some(saved) = next else { return };
+        let query = saved.query.clone();
+        self.with_window(window_id, |ui| {
+            ui.overlay = Overlay::Search(saved);
+            ui.window.request_redraw();
+        });
+        if !query.is_empty() {
+            self.refresh_highlights(window_id, &query);
+        }
+    }
+
     fn step_search(&mut self, window_id: WinitWindowId, forward: bool) {
-        // The borrow of `ui` must not outlive the call into the session manager, so
-        // the search state is copied out and back.
-        let Some(mut overlay) = self
+        let Some(pane) = self
             .windows
             .get(&window_id)
-            .and_then(|ui| match &ui.overlay {
-                Overlay::Search(search) => Some(search.clone()),
-                _ => None,
-            })
+            .and_then(WindowUi::focused_pane)
         else {
             return;
         };
-        if overlay.highlights.is_empty() {
+        let (is_overlay_open, mut overlay) = match self.windows.get(&window_id) {
+            Some(ui) => match &ui.overlay {
+                Overlay::Search(search) => (true, search.clone()),
+                Overlay::None => {
+                    let Some(saved) = ui.searches.get(&pane).cloned() else {
+                        return;
+                    };
+                    if saved.query.is_empty() {
+                        return;
+                    }
+                    (false, saved)
+                }
+                _ => return,
+            },
+            None => return,
+        };
+        if overlay.hits.is_empty()
+            && !overlay.query.is_empty()
+            && overlay.regex_error.is_none()
+            && let Some(session) = self.sessions.for_pane(pane)
+        {
+            match astraterm_terminal::search::find_all(
+                &session.engine,
+                &overlay.query,
+                overlay.case_sensitive,
+                overlay.regex,
+            ) {
+                Ok(hits) => overlay.hits = hits,
+                Err(error) => {
+                    overlay.regex_error = Some(error);
+                    return;
+                }
+            }
+        }
+        if overlay.hits.is_empty() {
             return;
         }
-        let count = overlay.highlights.len();
+        let count = overlay.hits.len();
         overlay.current = if forward {
             (overlay.current + 1) % count
         } else {
             (overlay.current + count - 1) % count
         };
-        let row = overlay.highlights[overlay.current].0;
-        if let Some(pane) = self
-            .windows
-            .get(&window_id)
-            .and_then(WindowUi::focused_pane)
-            && let Some(session) = self.sessions.for_pane_mut(pane)
-        {
+        let line = overlay.hits[overlay.current].line;
+        if let Some(session) = self.sessions.for_pane_mut(pane) {
             let rows = session.engine.size().1 as i32;
             let offset = session.engine.display_offset() as i32;
-            let buffer_line = row as i32 - offset;
-            let desired = (rows / 2 - buffer_line).max(0);
+            let (top, _) = session.engine.line_range();
+            let max_offset = (-top).max(0);
+            let desired = (rows / 2 - line).clamp(0, max_offset);
             let delta = desired - offset;
             if delta != 0 {
                 session.engine.scroll_display(delta);
             }
         }
         self.with_window(window_id, |ui| {
-            ui.overlay = Overlay::Search(overlay);
+            ui.searches.insert(pane, overlay.clone());
+            if is_overlay_open {
+                ui.overlay = Overlay::Search(overlay);
+            }
             ui.window.request_redraw();
         });
+    }
+
+    /// Updates the cached directory on `pane` and requests a redraw when it changed.
+    fn sync_pane_cwd(&mut self, pane: PaneId, cwd: Option<PathBuf>) -> bool {
+        for ui in self.windows.values_mut() {
+            if let Some(meta) = ui.panes.get_mut(&pane) {
+                if meta.cwd != cwd {
+                    meta.cwd = cwd;
+                    ui.window.request_redraw();
+                    return true;
+                }
+                return false;
+            }
+        }
+        false
     }
 
     /// Live working directory of `pane`, falling back to the directory recorded
     /// when the pane was created.
     ///
-    /// `Session::cwd` is refreshed from `/proc/<pid>/cwd`, while `Pane::cwd` is
-    /// written once at creation: only the live value says where the user is now.
-    fn parent_live_cwd(&self, pane: Option<PaneId>, recorded: Option<PathBuf>) -> Option<PathBuf> {
-        let live = pane
-            .and_then(|pane| self.sessions.for_pane(pane))
-            .and_then(|session| session.cwd.clone());
+    /// `Session::cwd` is refreshed from `/proc/<pid>/cwd`, while `Pane::cwd` mirrors
+    /// it for tab labels and persistence: forcing an immediate refresh here guarantees
+    /// a newly opened tab or split sees the latest `cd` even inside the throttle window.
+    fn parent_live_cwd(
+        &mut self,
+        pane: Option<PaneId>,
+        recorded: Option<PathBuf>,
+    ) -> Option<PathBuf> {
+        let refreshed = pane.and_then(|pane_id| {
+            let session = self.sessions.for_pane_mut(pane_id)?;
+            let changed = session.refresh_cwd_now();
+            Some((pane_id, changed, session.cwd.clone()))
+        });
+        let live = if let Some((pane_id, changed, cwd)) = refreshed {
+            if changed {
+                self.sync_pane_cwd(pane_id, cwd.clone());
+            }
+            cwd
+        } else {
+            None
+        };
         parent_directory(recorded, live)
     }
 
@@ -1602,6 +2028,17 @@ impl Application {
         &mut self,
         window_id: WinitWindowId,
         profile: Option<ProfileId>,
+    ) -> anyhow::Result<()> {
+        self.open_tab_with_options(window_id, profile, None, None, Vec::new())
+    }
+
+    fn open_tab_with_options(
+        &mut self,
+        window_id: WinitWindowId,
+        profile: Option<ProfileId>,
+        cwd_override: Option<PathBuf>,
+        title_override: Option<String>,
+        command_override: Vec<String>,
     ) -> anyhow::Result<()> {
         let config = self.config.config().clone();
         let Some((cols, rows, cell, parent, recorded_cwd)) =
@@ -1630,30 +2067,37 @@ impl Application {
         };
 
         // A new tab starts where the active tab's focused pane is now, not where that
-        // pane was created (S3, S4, S6).
-        let live_cwd = self.parent_live_cwd(parent, recorded_cwd);
+        // pane was created (S3, S4, S6), unless the caller specified an explicit directory.
+        let initial_cwd = cwd_override.or_else(|| self.parent_live_cwd(parent, recorded_cwd));
         let profile_ref =
             profile.and_then(|id| config.profiles.get(id.raw().saturating_sub(1) as usize));
-        let spec = astraterm_session::session_spec_inheriting(
+        let mut spec = astraterm_session::session_spec_inheriting(
             &config,
             profile_ref,
             profile,
-            live_cwd,
+            initial_cwd,
             cols,
             rows,
             cell,
         );
+        if !command_override.is_empty() {
+            spec.pty.program = command_override[0].clone();
+            spec.pty.args = command_override[1..].to_vec();
+        }
         let pane = PaneId::next();
         let session = self.sessions.create(pane, &spec, cols, rows)?;
 
         let mut meta = Pane::new(pane);
         meta.profile = profile;
         meta.cwd = spec.pty.cwd.clone();
-        if let Some(label) = spec.label.clone() {
+        if let Some(title) = &title_override {
+            meta.title = title.clone();
+        } else if let Some(label) = spec.label.clone() {
             meta.title = label;
         }
         self.with_window(window_id, |ui| {
-            ui.workspace.add_tab(Tab::new(String::new(), pane));
+            ui.workspace
+                .add_tab(Tab::new(title_override.unwrap_or_default(), pane));
             ui.panes.insert(pane, meta);
             ui.session_bindings.insert(pane, session);
             ui.window.request_redraw();
@@ -1670,42 +2114,55 @@ impl Application {
         pane: PaneId,
         axis: SplitAxis,
     ) -> anyhow::Result<()> {
+        self.split_pane_with_options(window_id, pane, axis, None, Vec::new())
+    }
+
+    fn split_pane_with_options(
+        &mut self,
+        window_id: WinitWindowId,
+        pane: PaneId,
+        axis: SplitAxis,
+        cwd_override: Option<PathBuf>,
+        command_override: Vec<String>,
+    ) -> anyhow::Result<()> {
         let config = self.config.config().clone();
-        let Some((cols, rows, cell, cwd, profile_id)) = self.windows.get(&window_id).map(|ui| {
-            let (cols, rows) = ui.grid_size(ui.terminal_rect());
-            let cwd = ui.panes.get(&pane).and_then(|meta| meta.cwd.clone());
-            let profile_id = ui.panes.get(&pane).and_then(|meta| meta.profile);
-            (
-                cols,
-                rows,
+        let Some((cols, rows, cell, recorded_cwd, profile_id)) =
+            self.windows.get(&window_id).map(|ui| {
+                let (cols, rows) = ui.grid_size(ui.terminal_rect());
+                let recorded_cwd = ui.panes.get(&pane).and_then(|meta| meta.cwd.clone());
+                let profile_id = ui.panes.get(&pane).and_then(|meta| meta.profile);
                 (
-                    ui.metrics.width.round().max(1.0) as u16,
-                    ui.metrics.height.max(1) as u16,
-                ),
-                cwd,
-                profile_id,
-            )
-        }) else {
+                    cols,
+                    rows,
+                    (
+                        ui.metrics.width.round().max(1.0) as u16,
+                        ui.metrics.height.max(1) as u16,
+                    ),
+                    recorded_cwd,
+                    profile_id,
+                )
+            })
+        else {
             return Ok(());
         };
 
-        let cwd = cwd.or_else(|| {
-            self.sessions
-                .for_pane(pane)
-                .and_then(|session| session.cwd.clone())
-        });
+        let initial_cwd = cwd_override.or_else(|| self.parent_live_cwd(Some(pane), recorded_cwd));
         let profile_ref =
             profile_id.and_then(|id| config.profiles.get(id.raw().saturating_sub(1) as usize));
         let new_pane = PaneId::next();
-        let spec = astraterm_session::session_spec(
+        let mut spec = astraterm_session::session_spec_inheriting(
             &config,
             profile_ref,
             profile_id,
-            cwd.clone(),
+            initial_cwd,
             (cols / 2).max(1),
             rows,
             cell,
         );
+        if !command_override.is_empty() {
+            spec.pty.program = command_override[0].clone();
+            spec.pty.args = command_override[1..].to_vec();
+        }
         let session = self
             .sessions
             .create(new_pane, &spec, (cols / 2).max(1), rows)?;
@@ -1725,8 +2182,11 @@ impl Application {
         }
 
         let mut meta = Pane::new(new_pane);
-        meta.cwd = cwd;
+        meta.cwd = spec.pty.cwd.clone();
         meta.profile = profile_id;
+        if let Some(label) = spec.label.clone() {
+            meta.title = label;
+        }
         self.with_window(window_id, |ui| {
             ui.panes.insert(new_pane, meta);
             ui.session_bindings.insert(new_pane, session);
@@ -1734,6 +2194,7 @@ impl Application {
         });
         self.sync_sizes(window_id);
         self.persist_workspace();
+        self.refresh_titles();
         Ok(())
     }
 
@@ -1852,6 +2313,71 @@ impl Application {
         Ok(())
     }
 
+    /// Opens a new tab inside the visible floating terminal, inheriting the active
+    /// floating pane's live directory.
+    fn open_floating_tab(
+        &mut self,
+        window_id: WinitWindowId,
+        profile: Option<ProfileId>,
+    ) -> anyhow::Result<()> {
+        let config = self.config.config().clone();
+        let Some((cols, rows, cell, parent, recorded_cwd)) =
+            self.windows.get(&window_id).and_then(|ui| {
+                let rect = ui.floating_content_rect()?;
+                let (cols, rows) = ui.grid_size(rect);
+                let parent = ui.floating.as_ref()?.active_pane();
+                let recorded_cwd = ui.panes.get(&parent).and_then(|meta| meta.cwd.clone());
+                Some((
+                    cols,
+                    rows,
+                    (
+                        ui.metrics.width.round().max(1.0) as u16,
+                        ui.metrics.height.max(1) as u16,
+                    ),
+                    parent,
+                    recorded_cwd,
+                ))
+            })
+        else {
+            return Ok(());
+        };
+
+        let live_cwd = self.parent_live_cwd(Some(parent), recorded_cwd);
+        let profile_ref =
+            profile.and_then(|id| config.profiles.get(id.raw().saturating_sub(1) as usize));
+        let spec = astraterm_session::session_spec_inheriting(
+            &config,
+            profile_ref,
+            profile,
+            live_cwd,
+            cols,
+            rows,
+            cell,
+        );
+        let pane = PaneId::next();
+        let session = self.sessions.create(pane, &spec, cols, rows)?;
+
+        let mut meta = Pane::new(pane);
+        meta.profile = profile;
+        meta.cwd = spec.pty.cwd.clone();
+        if let Some(label) = spec.label.clone() {
+            meta.title = label;
+        }
+        self.with_window(window_id, |ui| {
+            if let Some(floating) = ui.floating.as_mut() {
+                floating.add_tab(pane, session);
+                ui.panes.insert(pane, meta);
+                ui.session_bindings.insert(pane, session);
+                ui.window.request_redraw();
+            }
+        });
+        // Adding a second tab introduces the floating tab strip, so existing floating
+        // tabs also shrink slightly to make room for it.
+        self.sync_sizes(window_id);
+        self.refresh_titles();
+        Ok(())
+    }
+
     /// Splits the focused pane of the floating terminal (S7).
     ///
     /// The new pane joins the float's own layout, so the mosaic's pane count, ratios
@@ -1861,7 +2387,7 @@ impl Application {
         let config = self.config.config().clone();
         let Some((cols, rows, cell, parent, recorded_cwd, profile_id)) =
             self.windows.get(&window_id).and_then(|ui| {
-                let rect = ui.floating_rect()?;
+                let rect = ui.floating_content_rect()?;
                 let (cols, rows) = ui.grid_size(rect);
                 let parent = ui.floating.as_ref()?.active_pane();
                 let meta = ui.panes.get(&parent);
@@ -1881,11 +2407,9 @@ impl Application {
             return Ok(());
         };
 
-        // The policy decides first, exactly as it does for a mosaic split: a profile
-        // or `[terminal] working_directory` directory wins, and the split pane's live
-        // directory only resolves a `current`/`inherit` policy (S4). Under the default
-        // `home` policy the new floating pane therefore starts in `$HOME`, like a
-        // mosaic split and unlike a new tab or the float itself, which inherit.
+        // A floating split inherits the focused floating pane's live directory just like
+        // mosaic splits, new tabs, and the float itself; an explicit `WorkingDirectory::Path`
+        // still wins.
         let cwd = self.parent_live_cwd(Some(parent), recorded_cwd);
         let profile_ref =
             profile_id.and_then(|id| config.profiles.get(id.raw().saturating_sub(1) as usize));
@@ -1896,11 +2420,11 @@ impl Application {
             SplitAxis::Vertical => ((cols / 2).max(1), rows),
             SplitAxis::Horizontal => (cols, (rows / 2).max(1)),
         };
-        let spec = astraterm_session::session_spec(
+        let spec = astraterm_session::session_spec_inheriting(
             &config,
             profile_ref,
             profile_id,
-            cwd.clone(),
+            cwd,
             start_cols,
             start_rows,
             cell,
@@ -1923,8 +2447,11 @@ impl Application {
         }
 
         let mut meta = Pane::new(new_pane);
-        meta.cwd = cwd;
+        meta.cwd = spec.pty.cwd.clone();
         meta.profile = profile_id;
+        if let Some(label) = spec.label.clone() {
+            meta.title = label;
+        }
         self.with_window(window_id, |ui| {
             ui.panes.insert(new_pane, meta);
             ui.session_bindings.insert(new_pane, session);
@@ -1960,6 +2487,7 @@ impl Application {
                 if closed {
                     ui.panes.remove(&pane);
                     ui.session_bindings.remove(&pane);
+                    ui.searches.remove(&pane);
                     ui.window.request_redraw();
                 }
                 closed
@@ -1991,6 +2519,7 @@ impl Application {
             for pane in panes {
                 ui.panes.remove(&pane);
                 ui.session_bindings.remove(&pane);
+                ui.searches.remove(&pane);
             }
             ui.window.request_redraw();
         });
@@ -1999,6 +2528,39 @@ impl Application {
             self.last_notification.remove(&session);
         }
         self.sync_sizes(window_id);
+        self.refresh_titles();
+    }
+
+    /// Closes one floating tab, or destroys the floating terminal if it was the last.
+    fn close_floating_tab(&mut self, window_id: WinitWindowId, tab: TabId) {
+        let Some(removed) = self
+            .with_window(window_id, |ui| {
+                let removed = ui
+                    .floating
+                    .as_mut()
+                    .and_then(|floating| floating.close_tab(tab));
+                if let Some(ref pairs) = removed {
+                    ui.broadcast_tabs.remove(&tab);
+                    for (pane, _) in pairs {
+                        ui.panes.remove(pane);
+                        ui.session_bindings.remove(pane);
+                        ui.searches.remove(pane);
+                    }
+                    ui.window.request_redraw();
+                }
+                removed
+            })
+            .flatten()
+        else {
+            self.close_floating(window_id);
+            return;
+        };
+        for (_, session) in removed {
+            self.sessions.close(session);
+            self.last_notification.remove(&session);
+        }
+        self.sync_sizes(window_id);
+        self.refresh_titles();
     }
 
     fn request_close_tab(&mut self, window_id: WinitWindowId, tab: TabId) {
@@ -2055,9 +2617,11 @@ impl Application {
             .filter_map(|pane| self.sessions.for_pane(*pane).map(|session| session.id))
             .collect();
         self.with_window(window_id, |ui| {
+            ui.broadcast_tabs.remove(&tab);
             for pane in &panes {
                 ui.panes.remove(pane);
                 ui.session_bindings.remove(pane);
+                ui.searches.remove(pane);
             }
             ui.window.request_redraw();
         });
@@ -2119,6 +2683,7 @@ impl Application {
                 if closed {
                     ui.panes.remove(&pane);
                     ui.session_bindings.remove(&pane);
+                    ui.searches.remove(&pane);
                     ui.window.request_redraw();
                 }
                 closed
@@ -2228,6 +2793,104 @@ impl Application {
         self.queue_copy(window_id, EXPLICIT_CLIPBOARD, text);
     }
 
+    fn copy_last_output(&mut self, window_id: WinitWindowId) {
+        let Some(pane) = self
+            .windows
+            .get(&window_id)
+            .and_then(WindowUi::focused_pane)
+        else {
+            return;
+        };
+        let output = self
+            .sessions
+            .for_pane(pane)
+            .and_then(|session| crate::prompt::extract_last_command_output(&session.engine));
+        let Some(text) = output.filter(|s| !s.is_empty()) else {
+            self.with_window(window_id, |ui| {
+                ui.set_status("no command output recorded (requires OSC 133)");
+            });
+            return;
+        };
+        self.queue_copy(window_id, EXPLICIT_CLIPBOARD, text);
+        self.with_window(window_id, |ui| ui.set_status("copied last command output"));
+    }
+
+    fn edit_scrollback(&mut self, window_id: WinitWindowId) {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+
+        let Some(pane) = self
+            .windows
+            .get(&window_id)
+            .and_then(WindowUi::focused_pane)
+        else {
+            return;
+        };
+        let text = self.sessions.for_pane(pane).and_then(|session| {
+            crate::prompt::extract_last_command_output(&session.engine)
+                .filter(|s| !s.is_empty())
+                .or_else(|| Some(crate::prompt::extract_scrollback_text(&session.engine)))
+        });
+        let Some(content) = text.filter(|s| !s.is_empty()) else {
+            self.with_window(window_id, |ui| ui.set_status("scrollback is empty"));
+            return;
+        };
+
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let path = std::env::temp_dir().join(format!(
+            "astraterm-scrollback-{}-{stamp}.txt",
+            std::process::id()
+        ));
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&path);
+        match file {
+            Ok(mut handle) => {
+                if let Err(error) = handle.write_all(content.as_bytes()) {
+                    self.with_window(window_id, |ui| {
+                        ui.set_status(format!("could not write scrollback file: {error}"));
+                    });
+                    return;
+                }
+            }
+            Err(error) => {
+                self.with_window(window_id, |ui| {
+                    ui.set_status(format!("could not create scrollback file: {error}"));
+                });
+                return;
+            }
+        }
+
+        // Hide the floating overlay if open so the new editor tab takes focus directly.
+        self.with_window(window_id, |ui| {
+            if let Some(floating) = ui.floating.as_mut() {
+                floating.set_visible(false);
+            }
+        });
+
+        let visual = std::env::var("VISUAL").ok();
+        let editor = std::env::var("EDITOR").ok();
+        let command =
+            crate::prompt::resolve_editor_command(visual.as_deref(), editor.as_deref(), &path);
+        if let Err(error) = self.open_tab_with_options(
+            window_id,
+            None,
+            None,
+            Some("scrollback".to_owned()),
+            command,
+        ) {
+            tracing::error!(error = %error, "could not open scrollback in editor");
+            self.with_window(window_id, |ui| {
+                ui.set_status(format!("editor launch failed: {error}"));
+            });
+        }
+    }
+
     /// The selection text of the focused pane, if there is one.
     fn selection_text(&self, window_id: WinitWindowId) -> Option<String> {
         let pane = self
@@ -2309,25 +2972,40 @@ impl Application {
                 return;
             }
         };
-        let Some(modes) = self
-            .sessions
-            .for_pane(pane)
-            .map(|session| session.engine.modes())
-        else {
-            return;
-        };
-        let encoded = match &payload {
-            ClipboardPaste::Text(text) => paste::encode_pasted_text(text, modes),
-            ClipboardPaste::Image { path } => paste::encode_pasted_image(path, modes),
-        };
-        match encoded {
-            Ok(bytes) => {
-                if let Some(session) = self.sessions.for_pane_mut(pane) {
-                    session.write(&bytes);
+        let targets: Vec<PaneId> = self
+            .windows
+            .get(&window_id)
+            .map(|ui| {
+                let targets = ui.input_target_panes();
+                if targets.contains(&pane) {
+                    targets
+                } else {
+                    vec![pane]
                 }
-            }
-            Err(error) => {
-                self.with_window(window_id, |ui| ui.set_status(error.message()));
+            })
+            .unwrap_or_else(|| vec![pane]);
+        for target in targets {
+            let Some(modes) = self
+                .sessions
+                .for_pane(target)
+                .map(|session| session.engine.modes())
+            else {
+                continue;
+            };
+            let encoded = match &payload {
+                ClipboardPaste::Text(text) => paste::encode_pasted_text(text, modes),
+                ClipboardPaste::Image { path } => paste::encode_pasted_image(path, modes),
+            };
+            match encoded {
+                Ok(bytes) => {
+                    if let Some(session) = self.sessions.for_pane_mut(target) {
+                        session.write(&bytes);
+                    }
+                }
+                Err(error) => {
+                    self.with_window(window_id, |ui| ui.set_status(error.message()));
+                    break;
+                }
             }
         }
     }
@@ -2453,6 +3131,136 @@ impl Application {
         }
     }
 
+    fn save_workspace_by_name(&mut self, raw: &str) -> Result<String, String> {
+        let name = workspaces::sanitize_workspace_name(raw)?;
+        let snapshot = workspace_snapshot(&self.windows)
+            .ok_or_else(|| "no open windows to save".to_owned())?;
+        workspaces::save_named_workspace(&self.state_paths.workspaces_dir(), &name, &snapshot)?;
+        self.active_workspace = Some(name.clone());
+        for ui in self.windows.values_mut() {
+            ui.active_workspace = Some(name.clone());
+            ui.window.request_redraw();
+        }
+        Ok(name)
+    }
+
+    fn delete_workspace_by_name(&mut self, raw: &str) -> Result<String, String> {
+        let name = workspaces::sanitize_workspace_name(raw)?;
+        workspaces::delete_named_workspace(&self.state_paths.workspaces_dir(), &name)?;
+        if self.active_workspace.as_deref() == Some(name.as_str()) {
+            self.active_workspace = None;
+            for ui in self.windows.values_mut() {
+                ui.active_workspace = None;
+                ui.window.request_redraw();
+            }
+        }
+        Ok(name)
+    }
+
+    fn switch_workspace(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        raw: &str,
+    ) -> Result<String, String> {
+        let name = workspaces::sanitize_workspace_name(raw)?;
+        let snapshot = workspaces::load_named_workspace(&self.state_paths.workspaces_dir(), &name)?;
+        if snapshot.windows.is_empty() {
+            return Err(format!("workspace `{name}` contains no windows"));
+        }
+
+        if let Some(current) = self.active_workspace.clone()
+            && current != name
+            && let Some(current_snap) = workspace_snapshot(&self.windows)
+            && let Err(error) = workspaces::save_named_workspace(
+                &self.state_paths.workspaces_dir(),
+                &current,
+                &current_snap,
+            )
+        {
+            tracing::warn!(workspace = %current, error = %error, "could not auto-save workspace before switch");
+        }
+
+        let Some(primary_id) = self.focused.or_else(|| self.windows.keys().next().copied()) else {
+            return Err("no open window to restore workspace into".to_owned());
+        };
+
+        // Close secondary windows first so the primary window keeps the event loop alive.
+        let extra_ids: Vec<WinitWindowId> = self
+            .windows
+            .keys()
+            .copied()
+            .filter(|id| *id != primary_id)
+            .collect();
+        for id in extra_ids {
+            if let Some(ui) = self.windows.remove(&id) {
+                let sessions: Vec<SessionId> = ui.session_bindings.values().copied().collect();
+                for session in sessions {
+                    self.sessions.close(session);
+                    self.last_notification.remove(&session);
+                    self.images.remove(&session);
+                }
+                self.focused_windows.remove(&id);
+                ui.window.set_visible(false);
+                drop(ui);
+            }
+        }
+
+        let config = self.effective_config();
+        let Some((metrics, grid, old_sessions)) = self.windows.get(&primary_id).map(|ui| {
+            let metrics = ui.metrics;
+            let grid = ui.grid_size(ui.terminal_rect());
+            let old_sessions: Vec<SessionId> = ui.session_bindings.values().copied().collect();
+            (metrics, grid, old_sessions)
+        }) else {
+            return Err("primary window vanished during workspace switch".to_owned());
+        };
+        for session in old_sessions {
+            self.sessions.close(session);
+            self.last_notification.remove(&session);
+            self.images.remove(&session);
+        }
+
+        let (workspace, panes) =
+            self.restored_window_workspace(&snapshot.windows[0], &config, metrics, grid);
+        let mut bindings = BTreeMap::new();
+        for pane in panes.keys().copied() {
+            if let Some(session) = self.sessions.for_pane(pane) {
+                bindings.insert(pane, session.id);
+            }
+        }
+        self.with_window(primary_id, |ui| {
+            ui.workspace = workspace;
+            ui.panes = panes;
+            ui.session_bindings = bindings;
+            ui.searches.clear();
+            ui.broadcast_tabs.clear();
+            ui.floating = None;
+            ui.overlay = Overlay::None;
+            ui.active_workspace = Some(name.clone());
+            ui.window.focus_window();
+            ui.window.request_redraw();
+        });
+        self.sync_sizes(primary_id);
+
+        for ws in &snapshot.windows[1..] {
+            if let Err(error) = self.create_window_from_snapshot(event_loop, Some(ws)) {
+                tracing::warn!(error = %error, "could not restore additional workspace window");
+            }
+        }
+
+        self.active_workspace = Some(name.clone());
+        for ui in self.windows.values_mut() {
+            ui.active_workspace = Some(name.clone());
+        }
+        self.focused = Some(primary_id);
+        self.persist_workspace();
+        self.refresh_titles();
+        self.with_window(primary_id, |ui| {
+            ui.set_status(format!("workspace: {name}"));
+        });
+        Ok(name)
+    }
+
     // --- Input ---------------------------------------------------------------
 
     fn handle_key(
@@ -2474,18 +3282,1023 @@ impl Application {
             Overlay::Settings(_) => 2,
             Overlay::Confirm(_) => 3,
             Overlay::Rename(_) => 4,
+            Overlay::Palette(_) => 5,
+            Overlay::CopyMode(_) => 6,
+            Overlay::Hints(_) => 7,
+            Overlay::Shortcuts(_) => 8,
+            Overlay::Workspaces(_) => 9,
         });
         match overlay {
             Some(2) => self.handle_settings_key(window_id, event),
             Some(3) => self.handle_confirm_key(event_loop, window_id, event),
             Some(1) => self.handle_search_key(window_id, event),
             Some(4) => self.handle_rename_key(window_id, event),
+            Some(5) => self.handle_palette_key(event_loop, window_id, event),
+            Some(6) => self.handle_copy_mode_key(window_id, event),
+            Some(7) => self.handle_hints_key(window_id, event),
+            Some(8) => self.handle_shortcuts_key(window_id, event),
+            Some(9) => self.handle_workspaces_key(event_loop, window_id, event),
             _ => self.handle_terminal_key(event_loop, window_id, event),
         }
         // A key can move the cursor through the child's echo (which arrives as output),
         // through a shortcut that switched pane or tab, or through a scroll; the area
         // is re-derived here and sent only if the cell actually changed.
         self.sync_ime_area(window_id);
+    }
+
+    fn open_command_palette(&mut self, window_id: WinitWindowId) {
+        let config = self.config.config().clone();
+        let (themes, _) = available_themes(self.config.themes_dir());
+        let mut items = Vec::new();
+
+        // 1. Open tabs across all windows (mosaic + floating).
+        let multi_window = self.windows.len() > 1;
+        for (win_num, ui) in self.windows.values().enumerate() {
+            let win_prefix = if multi_window {
+                format!("W{} · ", win_num + 1)
+            } else {
+                String::new()
+            };
+            for (index, tab) in ui.workspace.tabs.iter().enumerate() {
+                let pane = tab.zoomed.unwrap_or(tab.active_pane);
+                let cwd = ui
+                    .panes
+                    .get(&pane)
+                    .and_then(|meta| meta.cwd.as_ref())
+                    .map(|path| path.display().to_string())
+                    .unwrap_or_default();
+                let active_mark = if tab.id == ui.workspace.active_tab {
+                    " (active)"
+                } else {
+                    ""
+                };
+                items.push(PaletteItem {
+                    kind: PaletteKind::SwitchTab {
+                        window: ui.id,
+                        tab_index: index,
+                        floating: false,
+                    },
+                    category: "Tab",
+                    title: format!("{win_prefix}{}{active_mark}", ui.tab_label(tab)),
+                    subtitle: cwd,
+                    shortcut: if index < 9 && !multi_window {
+                        format!("alt+{}", index + 1)
+                    } else {
+                        String::new()
+                    },
+                });
+            }
+            if let Some(floating) = &ui.floating {
+                for (index, tab) in floating.workspace.tabs.iter().enumerate() {
+                    let pane = tab.zoomed.unwrap_or(tab.active_pane);
+                    let cwd = ui
+                        .panes
+                        .get(&pane)
+                        .and_then(|meta| meta.cwd.as_ref())
+                        .map(|path| path.display().to_string())
+                        .unwrap_or_default();
+                    items.push(PaletteItem {
+                        kind: PaletteKind::SwitchTab {
+                            window: ui.id,
+                            tab_index: index,
+                            floating: true,
+                        },
+                        category: "Float",
+                        title: format!("{win_prefix}{}", ui.tab_label(tab)),
+                        subtitle: cwd,
+                        shortcut: String::new(),
+                    });
+                }
+            }
+        }
+
+        // 2. Application actions with current chords.
+        let mut chord_map = astraterm_config::keys::default_keybindings();
+        for (name, chord) in &config.keys {
+            chord_map.insert(name.clone(), chord.clone());
+        }
+        for action in ActionId::ALL {
+            if action == ActionId::CommandPalette {
+                continue;
+            }
+            let chord = chord_map
+                .get(action.as_str())
+                .filter(|value| !value.is_empty() && !value.eq_ignore_ascii_case("none"))
+                .cloned()
+                .unwrap_or_default();
+            items.push(PaletteItem {
+                kind: PaletteKind::Action(action),
+                category: "Action",
+                title: action.label().to_owned(),
+                subtitle: action.as_str().to_owned(),
+                shortcut: chord,
+            });
+        }
+
+        // 3. Configured launch profiles.
+        for (index, profile) in config.profiles.iter().enumerate() {
+            let profile_id = ProfileId::from_raw(index as u64 + 1);
+            let target_desc = if !profile.command.is_empty() {
+                profile.command.join(" ")
+            } else if !profile.shell.is_empty() {
+                profile.shell.clone()
+            } else {
+                "default shell".to_owned()
+            };
+            items.push(PaletteItem {
+                kind: PaletteKind::LaunchProfileTab(profile_id),
+                category: "Profile",
+                title: format!("Open `{}` in tab", profile.name),
+                subtitle: target_desc.clone(),
+                shortcut: String::new(),
+            });
+            items.push(PaletteItem {
+                kind: PaletteKind::LaunchProfileWindow(profile_id),
+                category: "Profile",
+                title: format!("Open `{}` in window", profile.name),
+                subtitle: target_desc,
+                shortcut: String::new(),
+            });
+        }
+
+        // 4. Available themes.
+        for theme in themes {
+            let active = theme.name.eq_ignore_ascii_case(&config.appearance.theme);
+            let kind_label = if theme.is_light() { "light" } else { "dark" };
+            items.push(PaletteItem {
+                kind: PaletteKind::SelectTheme(theme.name.clone()),
+                category: "Theme",
+                title: theme.name,
+                subtitle: if active {
+                    format!("{kind_label} · active")
+                } else {
+                    kind_label.to_owned()
+                },
+                shortcut: String::new(),
+            });
+        }
+
+        // 5. Saved named workspaces.
+        for ws in workspaces::list_workspaces(
+            &self.state_paths.workspaces_dir(),
+            self.active_workspace.as_deref(),
+        ) {
+            items.push(PaletteItem {
+                kind: PaletteKind::SwitchWorkspace(ws.name.clone()),
+                category: "Workspace",
+                title: ws.name,
+                subtitle: if ws.active {
+                    format!("{}w · {}t · {}p · active", ws.windows, ws.tabs, ws.panes)
+                } else {
+                    format!("{}w · {}t · {}p", ws.windows, ws.tabs, ws.panes)
+                },
+                shortcut: String::new(),
+            });
+        }
+
+        self.with_window(window_id, |ui| {
+            ui.overlay = Overlay::Palette(PaletteOverlay::new(items));
+            ui.window.request_redraw();
+        });
+    }
+
+    fn handle_palette_key(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        window_id: WinitWindowId,
+        event: &winit::event::KeyEvent,
+    ) {
+        use winit::keyboard::{Key, NamedKey as WK};
+        enum PaletteKey {
+            Close,
+            Run,
+            Move(i32),
+            ClearQuery,
+            Backspace,
+            Char(char),
+        }
+        let alt_not_altgr = self.mods.alt_key()
+            && !self.mods.control_key()
+            && !keys::altgr_composition_of(event, self.mods);
+        let key = match &event.logical_key {
+            Key::Named(WK::Escape) => PaletteKey::Close,
+            Key::Named(WK::Enter) => PaletteKey::Run,
+            Key::Named(WK::ArrowUp) => PaletteKey::Move(-1),
+            Key::Named(WK::ArrowDown) => PaletteKey::Move(1),
+            Key::Named(WK::PageUp) => PaletteKey::Move(-8),
+            Key::Named(WK::PageDown) => PaletteKey::Move(8),
+            Key::Named(WK::Backspace) => PaletteKey::Backspace,
+            Key::Named(WK::Space) if !self.mods.control_key() && !alt_not_altgr => {
+                PaletteKey::Char(' ')
+            }
+            Key::Character(text) => {
+                let Some(ch) = text.chars().next() else {
+                    return;
+                };
+                if self.mods.control_key() {
+                    match ch.to_ascii_lowercase() {
+                        'p' | 'k' => PaletteKey::Move(-1),
+                        'n' | 'j' => PaletteKey::Move(1),
+                        'u' => PaletteKey::ClearQuery,
+                        _ => return,
+                    }
+                } else if alt_not_altgr {
+                    return;
+                } else {
+                    PaletteKey::Char(ch)
+                }
+            }
+            _ => return,
+        };
+
+        let chosen = self
+            .with_window(window_id, |ui| {
+                let Overlay::Palette(palette) = &mut ui.overlay else {
+                    return None;
+                };
+                let mut result = None;
+                match key {
+                    PaletteKey::Close => ui.overlay = Overlay::None,
+                    PaletteKey::Run => {
+                        result = palette.selected_item().map(|item| item.kind.clone());
+                        ui.overlay = Overlay::None;
+                    }
+                    PaletteKey::Move(delta) => palette.move_selection(delta, PALETTE_VISIBLE_ROWS),
+                    PaletteKey::ClearQuery => palette.clear_query(),
+                    PaletteKey::Backspace => palette.pop(),
+                    PaletteKey::Char(ch) => palette.push(ch),
+                }
+                ui.window.request_redraw();
+                result
+            })
+            .flatten();
+
+        if let Some(kind) = chosen {
+            self.execute_palette_kind(event_loop, window_id, kind);
+        }
+    }
+
+    fn execute_palette_kind(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        window_id: WinitWindowId,
+        kind: PaletteKind,
+    ) {
+        match kind {
+            PaletteKind::Action(action) => {
+                if let Some(command) = keys::command_for(action) {
+                    let command = self.substitute_context(window_id, action, command);
+                    self.dispatch(event_loop, command);
+                }
+            }
+            PaletteKind::SwitchTab {
+                window,
+                tab_index,
+                floating,
+            } => {
+                let target_winit_id = self
+                    .windows
+                    .iter()
+                    .find(|(_, ui)| ui.id == window)
+                    .map(|(winit_id, _)| *winit_id);
+                let Some(target) = target_winit_id else {
+                    return;
+                };
+                self.with_window(target, |ui| {
+                    if floating {
+                        if let Some(float_state) = ui.floating.as_mut() {
+                            float_state.set_visible(true);
+                            float_state.select_index(tab_index);
+                        }
+                    } else {
+                        if let Some(float_state) = ui.floating.as_mut() {
+                            float_state.set_visible(false);
+                        }
+                        ui.workspace.select_index(tab_index);
+                    }
+                    ui.window.focus_window();
+                });
+                self.after_tab_change(target);
+            }
+            PaletteKind::LaunchProfileTab(profile) => {
+                if let Err(error) = self.open_tab(window_id, Some(profile)) {
+                    tracing::error!(error = %error, "could not launch profile tab");
+                    self.with_window(window_id, |ui| {
+                        ui.set_status(format!("profile launch failed: {error}"));
+                    });
+                }
+            }
+            PaletteKind::LaunchProfileWindow(profile) => {
+                if let Err(error) = self.create_window_with_profile(event_loop, None, Some(profile))
+                {
+                    tracing::error!(error = %error, "could not launch profile window");
+                    self.with_window(window_id, |ui| {
+                        ui.set_status(format!("profile window failed: {error}"));
+                    });
+                }
+            }
+            PaletteKind::SelectTheme(name) => {
+                if let Err(error) = self
+                    .config
+                    .update(|config| config.appearance.theme = name.clone())
+                {
+                    tracing::warn!(error = %error, "could not save selected theme");
+                    self.with_window(window_id, |ui| {
+                        ui.set_status(format!("could not apply theme: {error}"));
+                    });
+                    return;
+                }
+                self.apply_config();
+                self.with_window(window_id, |ui| ui.set_status(format!("theme: {name}")));
+            }
+            PaletteKind::SwitchWorkspace(name) => {
+                if let Err(error) = self.switch_workspace(event_loop, &name) {
+                    tracing::warn!(workspace = %name, error = %error, "could not switch workspace");
+                    self.with_window(window_id, |ui| ui.set_status(error));
+                }
+            }
+        }
+    }
+
+    fn enter_copy_mode(&mut self, window_id: WinitWindowId) {
+        let Some(pane) = self
+            .windows
+            .get(&window_id)
+            .and_then(WindowUi::focused_pane)
+        else {
+            return;
+        };
+        let Some(state) = self
+            .sessions
+            .for_pane(pane)
+            .map(|session| copy_mode::enter(pane, &session.engine))
+        else {
+            return;
+        };
+        self.with_window(window_id, |ui| {
+            ui.overlay = Overlay::CopyMode(state);
+            ui.window.request_redraw();
+        });
+    }
+
+    fn handle_copy_mode_key(&mut self, window_id: WinitWindowId, event: &winit::event::KeyEvent) {
+        use winit::keyboard::{Key, NamedKey as WK};
+        let key = match &event.logical_key {
+            Key::Named(WK::Escape) => CopyKey::Escape,
+            Key::Named(WK::Enter) => CopyKey::Enter,
+            Key::Named(WK::Backspace) => CopyKey::Backspace,
+            Key::Named(WK::ArrowLeft) => CopyKey::Left,
+            Key::Named(WK::ArrowRight) => CopyKey::Right,
+            Key::Named(WK::ArrowUp) => CopyKey::Up,
+            Key::Named(WK::ArrowDown) => CopyKey::Down,
+            Key::Named(WK::Home) => CopyKey::LineStart,
+            Key::Named(WK::End) => CopyKey::LineEnd,
+            Key::Named(WK::PageUp) => CopyKey::HalfPageUp,
+            Key::Named(WK::PageDown) => CopyKey::HalfPageDown,
+            Key::Named(WK::Space) => CopyKey::Char(' '),
+            Key::Character(text) => {
+                let Some(ch) = text.chars().next() else {
+                    return;
+                };
+                if self.mods.control_key() {
+                    match ch.to_ascii_lowercase() {
+                        'u' => CopyKey::HalfPageUp,
+                        'd' => CopyKey::HalfPageDown,
+                        'v' => CopyKey::ToggleBlock,
+                        'c' => CopyKey::Escape,
+                        _ => return,
+                    }
+                } else {
+                    CopyKey::Char(ch)
+                }
+            }
+            _ => return,
+        };
+
+        let Some(mut state) = self
+            .windows
+            .get(&window_id)
+            .and_then(|ui| match &ui.overlay {
+                Overlay::CopyMode(cm) => Some(cm.clone()),
+                _ => None,
+            })
+        else {
+            return;
+        };
+
+        let Some(session) = self.sessions.for_pane_mut(state.pane) else {
+            self.with_window(window_id, |ui| {
+                ui.overlay = Overlay::None;
+                ui.window.request_redraw();
+            });
+            return;
+        };
+        let outcome = copy_mode::handle_key(&mut state, &mut session.engine, key);
+        match outcome {
+            CopyModeOutcome::Stay => {
+                self.with_window(window_id, |ui| {
+                    ui.overlay = Overlay::CopyMode(state);
+                    ui.window.request_redraw();
+                });
+            }
+            CopyModeOutcome::CopyAndExit(text) => {
+                self.with_window(window_id, |ui| {
+                    ui.overlay = Overlay::None;
+                    ui.window.request_redraw();
+                });
+                if !text.is_empty() {
+                    self.queue_copy(window_id, EXPLICIT_CLIPBOARD, text);
+                }
+            }
+            CopyModeOutcome::Exit => {
+                self.with_window(window_id, |ui| {
+                    ui.overlay = Overlay::None;
+                    ui.window.request_redraw();
+                });
+            }
+        }
+    }
+
+    fn open_quick_hints(&mut self, window_id: WinitWindowId) {
+        let Some(pane) = self
+            .windows
+            .get(&window_id)
+            .and_then(WindowUi::focused_pane)
+        else {
+            return;
+        };
+        let found = self
+            .sessions
+            .for_pane_mut(pane)
+            .map(|session| {
+                let snapshot = session.snapshot();
+                hints::scan_snapshot(&snapshot)
+            })
+            .unwrap_or_default();
+        if found.is_empty() {
+            self.with_window(window_id, |ui| ui.set_status("no hints on screen"));
+            return;
+        }
+        self.with_window(window_id, |ui| {
+            ui.overlay = Overlay::Hints(HintsOverlay::new(pane, found));
+            ui.window.request_redraw();
+        });
+    }
+
+    fn handle_hints_key(&mut self, window_id: WinitWindowId, event: &winit::event::KeyEvent) {
+        use winit::keyboard::{Key, NamedKey as WK};
+        let shift = self.mods.shift_key();
+        let outcome = self
+            .with_window(window_id, |ui| {
+                let Overlay::Hints(hints) = &mut ui.overlay else {
+                    return None;
+                };
+                let pane = hints.pane;
+                let paste_mode = hints.paste_mode;
+                let step = match &event.logical_key {
+                    Key::Named(WK::Escape) => Some(HintStep::Cancelled),
+                    Key::Named(WK::Tab) => Some(hints.toggle_mode()),
+                    Key::Named(WK::Backspace) => {
+                        hints.pop_char();
+                        Some(HintStep::Pending)
+                    }
+                    Key::Character(text) => {
+                        text.chars().next().map(|ch| hints.step_char(ch, shift))
+                    }
+                    _ => None,
+                };
+                if matches!(step, Some(HintStep::Cancelled | HintStep::Matched { .. })) {
+                    ui.overlay = Overlay::None;
+                }
+                ui.window.request_redraw();
+                step.map(|step| (pane, paste_mode, step))
+            })
+            .flatten();
+
+        let Some((pane, paste_mode, HintStep::Matched { hint, force_paste })) = outcome else {
+            return;
+        };
+
+        if paste_mode || force_paste {
+            if let Some(modes) = self.sessions.for_pane(pane).map(|s| s.engine.modes())
+                && let Ok(bytes) = paste::encode_pasted_text(&hint.text, modes)
+                && let Some(session) = self.sessions.for_pane_mut(pane)
+            {
+                session.write(&bytes);
+                let label = hint.kind.label();
+                self.with_window(window_id, |ui| {
+                    ui.set_status(format!("pasted {label}: {}", hint.text));
+                });
+            }
+            return;
+        }
+
+        match hint.kind {
+            HintKind::Osc8 | HintKind::Url => match linux::open_url(&hint.text) {
+                Ok(()) => {
+                    self.with_window(window_id, |ui| {
+                        ui.set_status(format!("opened {}", hint.text))
+                    });
+                }
+                Err(error) => {
+                    self.with_window(window_id, |ui| ui.set_status(error));
+                }
+            },
+            HintKind::Path | HintKind::Hash => {
+                self.queue_copy(window_id, EXPLICIT_CLIPBOARD, hint.text);
+            }
+        }
+    }
+
+    fn open_workspaces_overlay(&mut self, window_id: WinitWindowId) {
+        let items = workspaces::list_workspaces(
+            &self.state_paths.workspaces_dir(),
+            self.active_workspace.as_deref(),
+        );
+        let active = self.active_workspace.clone();
+        self.with_window(window_id, |ui| {
+            let mut overlay = WorkspacesOverlay::new(active, items);
+            let line_height = (ui.metrics.height as f32 * 1.35).max(1.0) as u32;
+            let card_height = (ui.size.height.saturating_sub(32)) as f32 * 0.72;
+            let rows = ((card_height as u32).saturating_sub(line_height * 4 + 32)
+                / line_height.max(1)) as usize;
+            overlay.set_visible_rows(rows.clamp(4, 14));
+            ui.overlay = Overlay::Workspaces(overlay);
+            ui.window.request_redraw();
+        });
+    }
+
+    fn handle_workspaces_key(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        window_id: WinitWindowId,
+        event: &winit::event::KeyEvent,
+    ) {
+        use winit::keyboard::{Key, NamedKey as WK};
+
+        let is_save_prompt = self.windows.get(&window_id).is_some_and(|ui| {
+            matches!(
+                ui.overlay,
+                Overlay::Workspaces(WorkspacesOverlay {
+                    mode: WorkspacesMode::SavePrompt { .. },
+                    ..
+                })
+            )
+        });
+
+        if is_save_prompt {
+            match &event.logical_key {
+                Key::Named(WK::Escape) => {
+                    self.with_window(window_id, |ui| {
+                        if let Overlay::Workspaces(ws) = &mut ui.overlay {
+                            ws.cancel_save_prompt();
+                        }
+                        ui.window.request_redraw();
+                    });
+                }
+                Key::Named(WK::Enter) => {
+                    let raw = self
+                        .windows
+                        .get(&window_id)
+                        .and_then(|ui| match &ui.overlay {
+                            Overlay::Workspaces(WorkspacesOverlay {
+                                mode: WorkspacesMode::SavePrompt { buffer },
+                                ..
+                            }) => Some(buffer.clone()),
+                            _ => None,
+                        })
+                        .unwrap_or_default();
+                    let result = self.save_workspace_by_name(&raw);
+                    let dir = self.state_paths.workspaces_dir();
+                    let active = self.active_workspace.clone();
+                    let items = workspaces::list_workspaces(&dir, active.as_deref());
+                    self.with_window(window_id, |ui| {
+                        if let Overlay::Workspaces(ws) = &mut ui.overlay {
+                            ws.cancel_save_prompt();
+                            ws.refresh(active, items);
+                            match result {
+                                Ok(name) => {
+                                    ws.notice = Some((format!("saved workspace `{name}`"), false));
+                                }
+                                Err(err) => {
+                                    ws.notice = Some((err, true));
+                                }
+                            }
+                        }
+                        ui.window.request_redraw();
+                    });
+                }
+                Key::Named(WK::Backspace) => {
+                    self.with_window(window_id, |ui| {
+                        if let Overlay::Workspaces(WorkspacesOverlay {
+                            mode: WorkspacesMode::SavePrompt { buffer },
+                            ..
+                        }) = &mut ui.overlay
+                        {
+                            buffer.pop();
+                        }
+                        ui.window.request_redraw();
+                    });
+                }
+                Key::Character(text)
+                    if self.mods.control_key() && text.eq_ignore_ascii_case("u") =>
+                {
+                    self.with_window(window_id, |ui| {
+                        if let Overlay::Workspaces(WorkspacesOverlay {
+                            mode: WorkspacesMode::SavePrompt { buffer },
+                            ..
+                        }) = &mut ui.overlay
+                        {
+                            buffer.clear();
+                        }
+                        ui.window.request_redraw();
+                    });
+                }
+                Key::Character(text) if !self.mods.control_key() => {
+                    if let Some(ch) = text.chars().next()
+                        && !ch.is_control()
+                    {
+                        self.with_window(window_id, |ui| {
+                            if let Overlay::Workspaces(WorkspacesOverlay {
+                                mode: WorkspacesMode::SavePrompt { buffer },
+                                ..
+                            }) = &mut ui.overlay
+                                && buffer.chars().count() < 64
+                            {
+                                buffer.push(ch);
+                            }
+                            ui.window.request_redraw();
+                        });
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
+
+        enum WsKey {
+            Close,
+            Switch,
+            StartSave,
+            Delete,
+            Move(i32),
+            ClearFilter,
+            Backspace,
+            Char(char),
+        }
+
+        let alt_not_altgr = self.mods.alt_key()
+            && !self.mods.control_key()
+            && !keys::altgr_composition_of(event, self.mods);
+        let key = match &event.logical_key {
+            Key::Named(WK::Escape) => WsKey::Close,
+            Key::Named(WK::Enter) => WsKey::Switch,
+            Key::Named(WK::Delete) => WsKey::Delete,
+            Key::Named(WK::ArrowUp) => WsKey::Move(-1),
+            Key::Named(WK::ArrowDown) => WsKey::Move(1),
+            Key::Named(WK::PageUp) => WsKey::Move(-8),
+            Key::Named(WK::PageDown) => WsKey::Move(8),
+            Key::Named(WK::Backspace) => WsKey::Backspace,
+            Key::Character(text) => {
+                let Some(ch) = text.chars().next() else {
+                    return;
+                };
+                if self.mods.control_key() {
+                    match ch.to_ascii_lowercase() {
+                        's' => WsKey::StartSave,
+                        'd' => WsKey::Delete,
+                        'p' | 'k' => WsKey::Move(-1),
+                        'n' | 'j' => WsKey::Move(1),
+                        'u' => WsKey::ClearFilter,
+                        _ => return,
+                    }
+                } else if alt_not_altgr || ch.is_control() {
+                    return;
+                } else {
+                    WsKey::Char(ch)
+                }
+            }
+            _ => return,
+        };
+
+        enum PendingWsAction {
+            None,
+            Switch(String),
+            Delete(String),
+        }
+
+        let action = self
+            .with_window(window_id, |ui| {
+                let Overlay::Workspaces(ws) = &mut ui.overlay else {
+                    return PendingWsAction::None;
+                };
+                let mut pending = PendingWsAction::None;
+                match key {
+                    WsKey::Close => ui.overlay = Overlay::None,
+                    WsKey::Switch => {
+                        if let Some(selected) = ws.selected_workspace() {
+                            pending = PendingWsAction::Switch(selected.name.clone());
+                            ui.overlay = Overlay::None;
+                        }
+                    }
+                    WsKey::StartSave => ws.start_save_prompt(),
+                    WsKey::Delete => {
+                        if let Some(selected) = ws.selected_workspace() {
+                            pending = PendingWsAction::Delete(selected.name.clone());
+                        }
+                    }
+                    WsKey::Move(delta) => ws.move_selection(delta),
+                    WsKey::ClearFilter => ws.clear_filter(),
+                    WsKey::Backspace => ws.pop_filter(),
+                    WsKey::Char(ch) => ws.push_filter(ch),
+                }
+                ui.window.request_redraw();
+                pending
+            })
+            .unwrap_or(PendingWsAction::None);
+
+        match action {
+            PendingWsAction::None => {}
+            PendingWsAction::Switch(name) => {
+                if let Err(error) = self.switch_workspace(event_loop, &name) {
+                    self.with_window(window_id, |ui| ui.set_status(error));
+                }
+            }
+            PendingWsAction::Delete(name) => {
+                let result = self.delete_workspace_by_name(&name);
+                let dir = self.state_paths.workspaces_dir();
+                let active = self.active_workspace.clone();
+                let items = workspaces::list_workspaces(&dir, active.as_deref());
+                self.with_window(window_id, |ui| {
+                    if let Overlay::Workspaces(ws) = &mut ui.overlay {
+                        ws.refresh(active, items);
+                        match result {
+                            Ok(deleted) => {
+                                ws.notice = Some((format!("deleted workspace `{deleted}`"), false));
+                            }
+                            Err(err) => ws.notice = Some((err, true)),
+                        }
+                    }
+                    ui.window.request_redraw();
+                });
+            }
+        }
+    }
+
+    fn open_keyboard_shortcuts(&mut self, window_id: WinitWindowId) {
+        let keys_map = self.config.config().keys.clone();
+        self.with_window(window_id, |ui| {
+            let mut overlay = ShortcutsOverlay::new(&keys_map);
+            let rows = crate::ui::shortcuts_visible_rows(ui.size, ui.metrics);
+            overlay.set_visible_rows(rows);
+            ui.overlay = Overlay::Shortcuts(overlay);
+            ui.window.request_redraw();
+        });
+    }
+
+    fn handle_shortcuts_key(&mut self, window_id: WinitWindowId, event: &winit::event::KeyEvent) {
+        use winit::keyboard::{Key, NamedKey as WK};
+
+        let is_recording = self.windows.get(&window_id).is_some_and(|ui| {
+            matches!(
+                ui.overlay,
+                Overlay::Shortcuts(ShortcutsOverlay {
+                    mode: ShortcutsMode::Recording { .. },
+                    ..
+                })
+            )
+        });
+
+        if is_recording {
+            let no_mods = !self.mods.control_key()
+                && !self.mods.alt_key()
+                && !self.mods.shift_key()
+                && !self.mods.super_key();
+            if no_mods && matches!(event.logical_key, Key::Named(WK::Escape)) {
+                self.with_window(window_id, |ui| {
+                    if let Overlay::Shortcuts(shortcuts) = &mut ui.overlay {
+                        shortcuts.cancel_recording();
+                    }
+                    ui.window.request_redraw();
+                });
+                return;
+            }
+            if no_mods && matches!(event.logical_key, Key::Named(WK::Backspace)) {
+                let mutation = self
+                    .with_window(window_id, |ui| {
+                        let Overlay::Shortcuts(shortcuts) = &mut ui.overlay else {
+                            return None;
+                        };
+                        let action = match shortcuts.mode {
+                            ShortcutsMode::Recording { action, .. } => Some(action),
+                            ShortcutsMode::Browse => None,
+                        };
+                        shortcuts.cancel_recording();
+                        ui.window.request_redraw();
+                        action.map(|action| ShortcutsMutation::Unbind { action })
+                    })
+                    .flatten();
+                if let Some(mutation) = mutation {
+                    self.apply_shortcuts_mutation(window_id, mutation);
+                }
+                return;
+            }
+            let Some(chord) = keys::chord_of(event, self.mods) else {
+                return;
+            };
+            let mutation = self
+                .with_window(window_id, |ui| {
+                    let Overlay::Shortcuts(shortcuts) = &mut ui.overlay else {
+                        return None;
+                    };
+                    let mutation = shortcuts.record_chord(chord);
+                    ui.window.request_redraw();
+                    mutation
+                })
+                .flatten();
+            if let Some(mutation) = mutation {
+                self.apply_shortcuts_mutation(window_id, mutation);
+            }
+            return;
+        }
+
+        enum BrowseKey {
+            CloseOrClear,
+            Record,
+            Unbind,
+            ResetAction,
+            ResetAll,
+            Move(i32),
+            JumpTop,
+            JumpBottom,
+            ClearFilter,
+            Backspace,
+            Char(char),
+        }
+
+        let alt_not_altgr = self.mods.alt_key()
+            && !self.mods.control_key()
+            && !keys::altgr_composition_of(event, self.mods);
+        let key = match &event.logical_key {
+            Key::Named(WK::Escape) => BrowseKey::CloseOrClear,
+            Key::Named(WK::Enter) => BrowseKey::Record,
+            Key::Named(WK::Delete) => BrowseKey::Unbind,
+            Key::Named(WK::ArrowUp) => BrowseKey::Move(-1),
+            Key::Named(WK::ArrowDown) => BrowseKey::Move(1),
+            Key::Named(WK::PageUp) => BrowseKey::Move(-8),
+            Key::Named(WK::PageDown) => BrowseKey::Move(8),
+            Key::Named(WK::Home) => BrowseKey::JumpTop,
+            Key::Named(WK::End) => BrowseKey::JumpBottom,
+            Key::Named(WK::Backspace) => BrowseKey::Backspace,
+            Key::Named(WK::Space) if !self.mods.control_key() && !alt_not_altgr => {
+                BrowseKey::Char(' ')
+            }
+            Key::Character(text) => {
+                let Some(ch) = text.chars().next() else {
+                    return;
+                };
+                if self.mods.control_key() {
+                    match ch.to_ascii_lowercase() {
+                        'r' if self.mods.shift_key() => BrowseKey::ResetAll,
+                        'r' => BrowseKey::ResetAction,
+                        'x' => BrowseKey::Unbind,
+                        'u' => BrowseKey::ClearFilter,
+                        'p' | 'k' => BrowseKey::Move(-1),
+                        'n' | 'j' => BrowseKey::Move(1),
+                        _ => return,
+                    }
+                } else if alt_not_altgr {
+                    return;
+                } else {
+                    BrowseKey::Char(ch)
+                }
+            }
+            _ => return,
+        };
+
+        let mutation = self
+            .with_window(window_id, |ui| {
+                let Overlay::Shortcuts(shortcuts) = &mut ui.overlay else {
+                    return None;
+                };
+                let visible = shortcuts.visible_rows;
+                let mut result = None;
+                match key {
+                    BrowseKey::CloseOrClear => {
+                        if !shortcuts.query.is_empty() {
+                            shortcuts.clear_filter();
+                        } else {
+                            ui.overlay = Overlay::None;
+                        }
+                    }
+                    BrowseKey::Record => {
+                        shortcuts.start_recording();
+                    }
+                    BrowseKey::Unbind => {
+                        if let Some(row) = shortcuts.selected_row() {
+                            result = Some(ShortcutsMutation::Unbind { action: row.action });
+                        }
+                    }
+                    BrowseKey::ResetAction => {
+                        if let Some(row) = shortcuts.selected_row() {
+                            result = Some(ShortcutsMutation::ResetAction { action: row.action });
+                        }
+                    }
+                    BrowseKey::ResetAll => {
+                        result = Some(ShortcutsMutation::ResetAll);
+                    }
+                    BrowseKey::Move(delta) => shortcuts.move_selection(delta, visible),
+                    BrowseKey::JumpTop => shortcuts.jump_top(),
+                    BrowseKey::JumpBottom => shortcuts.jump_bottom(),
+                    BrowseKey::ClearFilter => shortcuts.clear_filter(),
+                    BrowseKey::Backspace => shortcuts.pop_filter(),
+                    BrowseKey::Char(ch) => shortcuts.push_filter(ch),
+                }
+                ui.window.request_redraw();
+                result
+            })
+            .flatten();
+
+        if let Some(mutation) = mutation {
+            self.apply_shortcuts_mutation(window_id, mutation);
+        }
+    }
+
+    fn apply_shortcuts_mutation(&mut self, window_id: WinitWindowId, mutation: ShortcutsMutation) {
+        let notice = match &mutation {
+            ShortcutsMutation::SetBinding {
+                action,
+                chord,
+                unbind_conflict,
+            } => match unbind_conflict {
+                Some(conflict) => format!(
+                    "Saved `{}` -> {chord} (unbound `{}`)",
+                    action.label(),
+                    conflict.label()
+                ),
+                None => format!("Saved `{}` -> {chord}", action.label()),
+            },
+            ShortcutsMutation::Unbind { action } => {
+                format!("Unbound `{}`", action.label())
+            }
+            ShortcutsMutation::ResetAction { action } => {
+                format!("Reset `{}` to default", action.label())
+            }
+            ShortcutsMutation::ResetAll => "Reset all shortcuts to defaults".to_owned(),
+        };
+
+        let result = self.config.update(|config| match mutation {
+            ShortcutsMutation::SetBinding {
+                action,
+                chord,
+                unbind_conflict,
+            } => {
+                config.keys.insert(action.as_str().to_owned(), chord);
+                if let Some(other) = unbind_conflict {
+                    config.keys.remove(other.as_str());
+                }
+            }
+            ShortcutsMutation::Unbind { action } => {
+                config.keys.remove(action.as_str());
+            }
+            ShortcutsMutation::ResetAction { action } => {
+                let defaults = astraterm_config::keys::default_keybindings();
+                if let Some(chord) = defaults.get(action.as_str()) {
+                    config
+                        .keys
+                        .insert(action.as_str().to_owned(), chord.clone());
+                } else {
+                    config.keys.remove(action.as_str());
+                }
+            }
+            ShortcutsMutation::ResetAll => {
+                config.keys = astraterm_config::keys::default_keybindings();
+            }
+        });
+
+        match result {
+            Ok(_) => {
+                self.apply_config();
+                let updated_keys = self.config.config().keys.clone();
+                self.with_window(window_id, |ui| {
+                    if let Overlay::Shortcuts(shortcuts) = &mut ui.overlay {
+                        shortcuts.sync_keys(&updated_keys);
+                        shortcuts.notice = Some((notice.clone(), false));
+                    }
+                    ui.window.request_redraw();
+                });
+                self.announce_feedback(Some(window_id), "AstraTerm", notice);
+            }
+            Err(error) => {
+                let message = format!("Could not save shortcut: {error}");
+                self.with_window(window_id, |ui| {
+                    if let Overlay::Shortcuts(shortcuts) = &mut ui.overlay {
+                        shortcuts.notice = Some((message, true));
+                    }
+                    ui.window.request_redraw();
+                });
+            }
+        }
     }
 
     fn handle_settings_key(&mut self, window_id: WinitWindowId, event: &winit::event::KeyEvent) {
@@ -2741,13 +4554,18 @@ impl Application {
             })
             .flatten();
         if let Some((tab, title)) = committed {
-            self.with_window(window_id, |ui| {
-                if let Some(tab) = ui.workspace.tab_mut(tab) {
-                    tab.title = title;
-                }
-                ui.window.request_redraw();
-            });
-            self.persist_workspace();
+            let is_mosaic = self
+                .with_window(window_id, |ui| {
+                    if let Some(target) = ui.tab_mut(tab) {
+                        target.title = title;
+                    }
+                    ui.window.request_redraw();
+                    ui.workspace.tab(tab).is_some()
+                })
+                .unwrap_or(false);
+            if is_mosaic {
+                self.persist_workspace();
+            }
         }
     }
 
@@ -2758,18 +4576,48 @@ impl Application {
             Backspace,
             Next,
             Previous,
+            ToggleCase,
+            ToggleRegex,
             Close,
         }
+        let alt_not_altgr = self.mods.alt_key()
+            && !self.mods.control_key()
+            && !keys::altgr_composition_of(event, self.mods);
         let key = match &event.logical_key {
             Key::Named(WK::Escape) => SearchKey::Close,
-            Key::Named(WK::Enter) => SearchKey::Next,
+            Key::Named(WK::Enter) => {
+                if self.mods.shift_key() {
+                    SearchKey::Previous
+                } else {
+                    SearchKey::Next
+                }
+            }
             Key::Named(WK::Backspace) => SearchKey::Backspace,
             Key::Named(WK::ArrowDown) => SearchKey::Next,
             Key::Named(WK::ArrowUp) => SearchKey::Previous,
-            Key::Character(text) => match text.chars().next() {
-                Some(ch) => SearchKey::Char(ch),
-                None => return,
-            },
+            Key::Named(WK::Space) if !self.mods.control_key() && !alt_not_altgr => {
+                SearchKey::Char(' ')
+            }
+            Key::Character(text) => {
+                let Some(ch) = text.chars().next() else {
+                    return;
+                };
+                if self.mods.control_key() && ch.eq_ignore_ascii_case(&'g') {
+                    if self.mods.shift_key() {
+                        SearchKey::Previous
+                    } else {
+                        SearchKey::Next
+                    }
+                } else if alt_not_altgr && ch.eq_ignore_ascii_case(&'c') {
+                    SearchKey::ToggleCase
+                } else if alt_not_altgr && ch.eq_ignore_ascii_case(&'r') {
+                    SearchKey::ToggleRegex
+                } else if self.mods.control_key() || alt_not_altgr {
+                    return;
+                } else {
+                    SearchKey::Char(ch)
+                }
+            }
             _ => return,
         };
 
@@ -2782,6 +4630,25 @@ impl Application {
             }
             SearchKey::Next => self.step_search(window_id, true),
             SearchKey::Previous => self.step_search(window_id, false),
+            SearchKey::ToggleCase | SearchKey::ToggleRegex => {
+                let query = self
+                    .with_window(window_id, |ui| {
+                        let Overlay::Search(search) = &mut ui.overlay else {
+                            return None;
+                        };
+                        match key {
+                            SearchKey::ToggleCase => search.case_sensitive = !search.case_sensitive,
+                            SearchKey::ToggleRegex => search.regex = !search.regex,
+                            _ => {}
+                        }
+                        search.current = 0;
+                        Some(search.query.clone())
+                    })
+                    .flatten();
+                if let Some(query) = query {
+                    self.refresh_highlights(window_id, &query);
+                }
+            }
             SearchKey::Backspace | SearchKey::Char(_) => {
                 let query = self
                     .with_window(window_id, |ui| {
@@ -2806,14 +4673,14 @@ impl Application {
     }
 
     fn refresh_highlights(&mut self, window_id: WinitWindowId, query: &str) {
-        let case_sensitive = self
+        let (case_sensitive, regex) = self
             .windows
             .get(&window_id)
             .and_then(|ui| match &ui.overlay {
-                Overlay::Search(search) => Some(search.case_sensitive),
+                Overlay::Search(search) => Some((search.case_sensitive, search.regex)),
                 _ => None,
             })
-            .unwrap_or(false);
+            .unwrap_or((false, false));
         let Some(pane) = self
             .windows
             .get(&window_id)
@@ -2821,20 +4688,52 @@ impl Application {
         else {
             return;
         };
-        let highlights = self
+        let result = self
             .sessions
             .for_pane_mut(pane)
             .map(|session| {
-                let snapshot = session.snapshot();
-                crate::ui::find_in_snapshot(&snapshot, query, case_sensitive)
+                let result = astraterm_terminal::search::find_all(
+                    &session.engine,
+                    query,
+                    case_sensitive,
+                    regex,
+                );
+                let mut current = 0usize;
+                if let Ok(ref hits) = result
+                    && !hits.is_empty()
+                {
+                    let rows = session.engine.size().1 as i32;
+                    let offset = session.engine.display_offset() as i32;
+                    let visible_bottom = rows - 1 - offset;
+                    current = hits
+                        .iter()
+                        .rposition(|hit| hit.line <= visible_bottom)
+                        .unwrap_or(hits.len() - 1);
+                    let (top, _) = session.engine.line_range();
+                    let max_offset = (-top).max(0);
+                    let desired = (rows / 2 - hits[current].line).clamp(0, max_offset);
+                    let delta = desired - offset;
+                    if delta != 0 {
+                        session.engine.scroll_display(delta);
+                    }
+                }
+                (result, current)
             })
-            .unwrap_or_default();
+            .unwrap_or((Ok(Vec::new()), 0));
+        let (hits, regex_error, current) = match result {
+            (Ok(hits), current) => (hits, None, current),
+            (Err(error), _) => (Vec::new(), Some(error), 0),
+        };
         self.with_window(window_id, |ui| {
             if let Overlay::Search(search) = &mut ui.overlay {
-                search.highlights = highlights;
-                if search.current >= search.highlights.len() {
-                    search.current = 0;
-                }
+                search.hits = hits;
+                search.regex_error = regex_error;
+                search.current = if search.hits.is_empty() {
+                    0
+                } else {
+                    current.min(search.hits.len() - 1)
+                };
+                ui.searches.insert(pane, search.clone());
             }
             ui.window.request_redraw();
         });
@@ -2858,29 +4757,36 @@ impl Application {
         }
         self.literal_next = false;
 
-        let Some((pane, modes)) = self.focused_pane_modes(window_id) else {
+        let targets = self.target_panes_with_modes(window_id);
+        if targets.is_empty() {
             return;
-        };
+        }
         let Some(press) = keys::key_press(event, self.mods) else {
             return;
         };
-        // A held key is a repeat only for the Kitty protocol. Everywhere else a
-        // repeat is just another press, exactly as xterm always behaved.
-        let press = if event.repeat && keys::forwards_release(modes) {
-            press.with_event(KeyEventType::Repeat)
-        } else {
-            press
-        };
-        let bytes = encode_key(press, modes);
-        if bytes.is_empty() {
-            return;
-        }
-        if let Some(session) = self.sessions.for_pane_mut(pane) {
-            session.write(&bytes);
+        let is_char_press = matches!(press.key, TermKey::Char(_));
+        let mut wrote_any = false;
+        for (pane, modes) in targets {
+            // A held key is a repeat only for the Kitty protocol. Everywhere else a
+            // repeat is just another press, exactly as xterm always behaved.
+            let pane_press = if event.repeat && keys::forwards_release(modes) {
+                press.with_event(KeyEventType::Repeat)
+            } else {
+                press
+            };
+            let bytes = encode_key(pane_press, modes);
+            if bytes.is_empty() {
+                continue;
+            }
+            if let Some(session) = self.sessions.for_pane_mut(pane) {
+                session.write(&bytes);
+                wrote_any = true;
+            }
         }
         // Remembered so a platform that also commits this character through the
         // input method does not make the PTY insert it twice.
-        if let TermKey::Char(_) = press.key
+        if wrote_any
+            && is_char_press
             && let Some(text) = event.text.as_ref()
         {
             let text = text.to_string();
@@ -2934,9 +4840,10 @@ impl Application {
         if !matches!(ui.overlay, Overlay::None) {
             return;
         }
-        let Some(pane) = ui.focused_pane() else {
+        let targets = ui.input_target_panes();
+        if targets.is_empty() {
             return;
-        };
+        }
         let last = ui
             .last_key_text
             .as_ref()
@@ -2945,8 +4852,10 @@ impl Application {
             return;
         }
         let bytes = text.as_bytes();
-        if let Some(session) = self.sessions.for_pane_mut(pane) {
-            session.write(bytes);
+        for pane in targets {
+            if let Some(session) = self.sessions.for_pane_mut(pane) {
+                session.write(bytes);
+            }
         }
     }
 
@@ -2962,29 +4871,39 @@ impl Application {
         if !matches!(ui.overlay, Overlay::None) {
             return;
         }
-        let Some((pane, modes)) = self.focused_pane_modes(window_id) else {
-            return;
-        };
-        if !keys::forwards_release(modes) {
+        let targets = self.target_panes_with_modes(window_id);
+        if targets.is_empty() {
             return;
         }
         let Some(press) = keys::key_press(event, self.mods) else {
             return;
         };
-        let bytes = encode_key(press.with_event(KeyEventType::Release), modes);
-        if bytes.is_empty() {
-            return;
-        }
-        if let Some(session) = self.sessions.for_pane_mut(pane) {
-            session.write(&bytes);
+        for (pane, modes) in targets {
+            if !keys::forwards_release(modes) {
+                continue;
+            }
+            let bytes = encode_key(press.with_event(KeyEventType::Release), modes);
+            if bytes.is_empty() {
+                continue;
+            }
+            if let Some(session) = self.sessions.for_pane_mut(pane) {
+                session.write(&bytes);
+            }
         }
     }
 
-    /// Focused pane of `window_id` plus the modes of its session.
-    fn focused_pane_modes(&self, window_id: WinitWindowId) -> Option<(PaneId, ModeFlags)> {
-        let pane = self.windows.get(&window_id)?.focused_pane()?;
-        let modes = self.sessions.for_pane(pane)?.engine.modes();
-        Some((pane, modes))
+    fn target_panes_with_modes(&self, window_id: WinitWindowId) -> Vec<(PaneId, ModeFlags)> {
+        let Some(ui) = self.windows.get(&window_id) else {
+            return Vec::new();
+        };
+        ui.input_target_panes()
+            .into_iter()
+            .filter_map(|pane| {
+                self.sessions
+                    .for_pane(pane)
+                    .map(|session| (pane, session.engine.modes()))
+            })
+            .collect()
     }
 
     /// Replaces placeholder identifiers in a mapped command with the focused pane or
@@ -2999,7 +4918,7 @@ impl Application {
             return command;
         };
         let pane = ui.focused_pane().unwrap_or(keys::PaneIdPlaceholder::VALUE);
-        let tab = ui.workspace.active_tab;
+        let tab = ui.driven_tab_id();
         match command {
             AppCommand::SplitPane { axis, .. } => AppCommand::SplitPane { pane, axis },
             AppCommand::ClosePane { .. } => AppCommand::ClosePane { pane },
@@ -3037,16 +4956,33 @@ impl Application {
         let Some(ui) = self.windows.get(&window_id) else {
             return;
         };
-        if matches!(ui.overlay, Overlay::Confirm(_) | Overlay::Settings(_)) {
+        if matches!(
+            ui.overlay,
+            Overlay::Confirm(_)
+                | Overlay::Settings(_)
+                | Overlay::Palette(_)
+                | Overlay::CopyMode(_)
+                | Overlay::Hints(_)
+                | Overlay::Shortcuts(_)
+                | Overlay::Workspaces(_)
+        ) {
             return;
         }
-        if state == ElementState::Pressed
-            && button == MouseButton::Left
-            && let Some(index) = ui.tab_at(x, y)
-        {
-            self.with_window(window_id, |ui| ui.workspace.select_index(index));
-            self.after_tab_change(window_id);
-            return;
+        if state == ElementState::Pressed && button == MouseButton::Left {
+            if let Some(index) = ui.floating_tab_at(x, y) {
+                self.with_window(window_id, |ui| {
+                    if let Some(floating) = ui.floating.as_mut() {
+                        floating.select_index(index);
+                    }
+                });
+                self.after_tab_change(window_id);
+                return;
+            }
+            if let Some(index) = ui.tab_at(x, y) {
+                self.with_window(window_id, |ui| ui.workspace.select_index(index));
+                self.after_tab_change(window_id);
+                return;
+            }
         }
 
         // The pointer resolves the pane under the cursor through `click_pane`, so a
@@ -3063,6 +4999,7 @@ impl Application {
         // A click can move the focus to another pane, mosaic or floating, and the
         // candidate window follows the cursor of the pane that owns the keyboard.
         self.sync_ime_area(window_id);
+        self.sync_search_to_focus(window_id);
         let Some(modes) = self
             .sessions
             .for_pane(pane)
@@ -3521,6 +5458,12 @@ pub(crate) fn window_icon() -> Option<winit::window::Icon> {
     winit::window::Icon::from_rgba(data, info.width, info.height).ok()
 }
 
+/// Saved physical window dimensions when valid, else `None` to fall back to config.
+fn restored_window_size(snapshot: Option<&WindowSnapshot>, _config: &Config) -> Option<(u32, u32)> {
+    let ws = snapshot?;
+    (ws.width >= 200 && ws.height >= 200).then_some((ws.width, ws.height))
+}
+
 /// Builds the persisted workspace, or `None` when there is nothing to persist.
 ///
 /// Writing an empty snapshot would replace a saved layout with nothing, which is
@@ -3544,6 +5487,240 @@ fn workspace_snapshot(windows: &BTreeMap<WinitWindowId, WindowUi>) -> Option<Wor
     })
 }
 
+impl Application {
+    fn handle_ipc_request(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        request: IpcRequest,
+    ) -> IpcResponse {
+        match request {
+            IpcRequest::NewTab {
+                cwd,
+                profile,
+                title,
+                command,
+            } => {
+                let Some(window_id) = self.focused.or_else(|| self.windows.keys().next().copied())
+                else {
+                    return IpcResponse::err("no active window");
+                };
+                let profile_id = if let Some(name) = &profile {
+                    let found = self
+                        .config
+                        .config()
+                        .profiles
+                        .iter()
+                        .position(|p| p.name == *name)
+                        .map(|index| ProfileId::from_raw(index as u64 + 1));
+                    if found.is_none() {
+                        return IpcResponse::err(format!("unknown profile `{name}`"));
+                    }
+                    found
+                } else {
+                    None
+                };
+                match self.open_tab_with_options(window_id, profile_id, cwd, title, command) {
+                    Ok(()) => IpcResponse::ok("opened tab"),
+                    Err(error) => IpcResponse::err(format!("could not open tab: {error}")),
+                }
+            }
+            IpcRequest::Split {
+                vertical,
+                cwd,
+                command,
+            } => {
+                let Some(window_id) = self.focused.or_else(|| self.windows.keys().next().copied())
+                else {
+                    return IpcResponse::err("no active window");
+                };
+                let Some(pane) = self
+                    .windows
+                    .get(&window_id)
+                    .and_then(|ui| ui.mosaic_pane().or_else(|| ui.focused_pane()))
+                else {
+                    return IpcResponse::err("no focused pane to split");
+                };
+                let axis = if vertical {
+                    SplitAxis::Vertical
+                } else {
+                    SplitAxis::Horizontal
+                };
+                match self.split_pane_with_options(window_id, pane, axis, cwd, command) {
+                    Ok(()) => IpcResponse::ok("split pane"),
+                    Err(error) => IpcResponse::err(format!("could not split pane: {error}")),
+                }
+            }
+            IpcRequest::NewWindow { profile } => {
+                let profile_id = if let Some(name) = &profile {
+                    let found = self
+                        .config
+                        .config()
+                        .profiles
+                        .iter()
+                        .position(|p| p.name == *name)
+                        .map(|index| ProfileId::from_raw(index as u64 + 1));
+                    if found.is_none() {
+                        return IpcResponse::err(format!("unknown profile `{name}`"));
+                    }
+                    found
+                } else {
+                    None
+                };
+                match self.create_window_with_profile(event_loop, None, profile_id) {
+                    Ok(()) => IpcResponse::ok("opened window"),
+                    Err(error) => IpcResponse::err(format!("could not open window: {error}")),
+                }
+            }
+            IpcRequest::SendText { text, enter } => {
+                let Some(window_id) = self.focused.or_else(|| self.windows.keys().next().copied())
+                else {
+                    return IpcResponse::err("no active window");
+                };
+                let targets: Vec<PaneId> = self
+                    .windows
+                    .get(&window_id)
+                    .map(WindowUi::input_target_panes)
+                    .unwrap_or_default();
+                if targets.is_empty() {
+                    return IpcResponse::err("no focused pane");
+                }
+                let mut sent = 0usize;
+                for target in targets {
+                    let Some(modes) = self
+                        .sessions
+                        .for_pane(target)
+                        .map(|session| session.engine.modes())
+                    else {
+                        continue;
+                    };
+                    let mut bytes = match paste::encode_pasted_text(&text, modes) {
+                        Ok(bytes) => bytes,
+                        Err(error) => return IpcResponse::err(error.message()),
+                    };
+                    if enter {
+                        bytes.push(b'\r');
+                    }
+                    if let Some(session) = self.sessions.for_pane_mut(target) {
+                        session.write(&bytes);
+                        sent += 1;
+                    }
+                }
+                if sent == 0 {
+                    IpcResponse::err("no live session for focused pane")
+                } else {
+                    IpcResponse::ok(format!("sent to {sent} pane(s)"))
+                }
+            }
+            IpcRequest::SetTheme { name } => {
+                let (themes, _) = available_themes(self.config.themes_dir());
+                let Some(matched) = themes
+                    .into_iter()
+                    .find(|theme| theme.name.eq_ignore_ascii_case(&name))
+                else {
+                    return IpcResponse::err(format!("unknown theme `{name}`"));
+                };
+                if let Err(error) = self
+                    .config
+                    .update(|config| config.appearance.theme = matched.name.clone())
+                {
+                    return IpcResponse::err(format!("could not save theme: {error}"));
+                }
+                self.apply_config();
+                if let Some(window_id) = self.focused {
+                    self.with_window(window_id, |ui| {
+                        ui.set_status(format!("theme: {}", matched.name));
+                    });
+                }
+                IpcResponse::ok(format!("theme: {}", matched.name))
+            }
+            IpcRequest::ToggleFloating => {
+                let Some(window_id) = self.focused.or_else(|| self.windows.keys().next().copied())
+                else {
+                    return IpcResponse::err("no active window");
+                };
+                self.toggle_floating(window_id);
+                IpcResponse::ok("toggled floating terminal")
+            }
+            IpcRequest::RenameTab { title } => {
+                let Some(window_id) = self.focused.or_else(|| self.windows.keys().next().copied())
+                else {
+                    return IpcResponse::err("no active window");
+                };
+                let tab = self.windows.get(&window_id).map(WindowUi::driven_tab_id);
+                let Some(tab) = tab else {
+                    return IpcResponse::err("no active tab");
+                };
+                let is_mosaic = self
+                    .with_window(window_id, |ui| {
+                        if let Some(target) = ui.tab_mut(tab) {
+                            target.title = title.clone();
+                        }
+                        ui.window.request_redraw();
+                        ui.workspace.tab(tab).is_some()
+                    })
+                    .unwrap_or(false);
+                if is_mosaic {
+                    self.persist_workspace();
+                }
+                self.refresh_titles();
+                IpcResponse::ok("renamed tab")
+            }
+            IpcRequest::ReloadConfig => {
+                self.reload_config();
+                IpcResponse::ok("reloaded configuration")
+            }
+            IpcRequest::WorkspaceSave { name } => match self.save_workspace_by_name(&name) {
+                Ok(saved) => IpcResponse::ok(format!("saved workspace `{saved}`")),
+                Err(error) => IpcResponse::err(error),
+            },
+            IpcRequest::WorkspaceSwitch { name } => {
+                match self.switch_workspace(event_loop, &name) {
+                    Ok(switched) => IpcResponse::ok(format!("switched to workspace `{switched}`")),
+                    Err(error) => IpcResponse::err(error),
+                }
+            }
+            IpcRequest::WorkspaceList => {
+                let items = workspaces::list_workspaces(
+                    &self.state_paths.workspaces_dir(),
+                    self.active_workspace.as_deref(),
+                );
+                if items.is_empty() {
+                    return IpcResponse::ok("no saved workspaces");
+                }
+                let lines: Vec<String> = items
+                    .into_iter()
+                    .map(|ws| {
+                        let mark = if ws.active { "* " } else { "  " };
+                        format!(
+                            "{mark}{} ({}w, {}t, {}p)",
+                            ws.name, ws.windows, ws.tabs, ws.panes
+                        )
+                    })
+                    .collect();
+                IpcResponse::ok(lines.join("\n"))
+            }
+            IpcRequest::WorkspaceDelete { name } => match self.delete_workspace_by_name(&name) {
+                Ok(deleted) => IpcResponse::ok(format!("deleted workspace `{deleted}`")),
+                Err(error) => IpcResponse::err(error),
+            },
+            IpcRequest::Status => {
+                let windows = self.windows.len();
+                let tabs: usize = self
+                    .windows
+                    .values()
+                    .map(|ui| ui.workspace.tabs.len())
+                    .sum();
+                let panes: usize = self.windows.values().map(|ui| ui.panes.len()).sum();
+                let active_ws = self.active_workspace.as_deref().unwrap_or("default");
+                let theme = &self.config.config().appearance.theme;
+                IpcResponse::ok(format!(
+                    "windows={windows} tabs={tabs} panes={panes} workspace={active_ws} theme={theme}"
+                ))
+            }
+        }
+    }
+}
+
 impl ApplicationHandler<UserEvent> for Application {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.started {
@@ -3558,13 +5735,34 @@ impl ApplicationHandler<UserEvent> for Application {
         }));
 
         let restore = !self.cli.new_window;
-        if let Err(error) = self.create_window(event_loop, restore) {
+        let config = self.effective_config();
+        let snapshot = if restore {
+            self.load_workspace_snapshot(&config)
+        } else {
+            None
+        };
+        if let Some(snapshot) = snapshot {
+            let mut opened = 0usize;
+            for ws in &snapshot.windows {
+                match self.create_window_from_snapshot(event_loop, Some(ws)) {
+                    Ok(()) => opened += 1,
+                    Err(error) => {
+                        tracing::error!(error = %error, "could not restore a window");
+                    }
+                }
+            }
+            if opened == 0 {
+                event_loop.exit();
+            }
+            return;
+        }
+        if let Err(error) = self.create_window_from_snapshot(event_loop, None) {
             tracing::error!(error = %error, "could not create the window; the GPU backend may be unavailable");
             event_loop.exit();
         }
     }
 
-    fn user_event(&mut self, _event_loop: &ActiveEventLoop, event: UserEvent) {
+    fn user_event(&mut self, event_loop: &ActiveEventLoop, event: UserEvent) {
         match event {
             UserEvent::Wake => self.pump(),
             // Debounce: editors write in bursts, so the reload waits for quiet.
@@ -3578,6 +5776,10 @@ impl ApplicationHandler<UserEvent> for Application {
             } => self.finish_paste(window, pane, result),
             UserEvent::ClipboardWriteFailed { window, message } => {
                 self.with_window(window, |ui| ui.set_status(message));
+            }
+            UserEvent::Ipc { request, reply } => {
+                let response = self.handle_ipc_request(event_loop, request);
+                let _ = reply.send(response);
             }
         }
     }
@@ -3788,6 +5990,24 @@ impl ApplicationHandler<UserEvent> for Application {
 
         if self.watcher_deadline.is_some() {
             waits.push(Duration::from_millis(100));
+        }
+
+        // Flush any deferred `/proc/<pid>/cwd` check that fell inside the throttle
+        // window during a rapid typing/output burst so tab titles catch up while idle.
+        let mut cwd_updates: Vec<(PaneId, Option<PathBuf>)> = Vec::new();
+        for session in self.sessions.iter_mut() {
+            if let Some(wait) = session.cwd_refresh_wait(now) {
+                if wait.is_zero() {
+                    if session.refresh_cwd_now() {
+                        cwd_updates.push((session.pane, session.cwd.clone()));
+                    }
+                } else {
+                    waits.push(wait);
+                }
+            }
+        }
+        for (pane, cwd) in cwd_updates {
+            self.sync_pane_cwd(pane, cwd);
         }
 
         event_loop.set_control_flow(match waits.into_iter().min() {
@@ -4034,7 +6254,9 @@ mod new_tab_parent_tests {
 mod persistence_tests {
     use std::collections::BTreeMap;
 
-    use super::workspace_snapshot;
+    use super::{restored_window_size, workspace_snapshot};
+    use astraterm_config::schema::Config;
+    use astraterm_workspace::snapshot::WindowSnapshot;
 
     #[test]
     fn an_empty_window_list_is_never_persisted() {
@@ -4043,6 +6265,31 @@ mod persistence_tests {
             workspace_snapshot(&windows).is_none(),
             "a failed startup must not overwrite the saved layout"
         );
+    }
+
+    #[test]
+    fn restored_window_size_uses_valid_saved_dimensions_and_rejects_tiny_ones() {
+        let config = Config::default();
+        let valid = WindowSnapshot {
+            width: 1440,
+            height: 900,
+            ..Default::default()
+        };
+        assert_eq!(
+            restored_window_size(Some(&valid), &config),
+            Some((1440, 900))
+        );
+
+        let zero = WindowSnapshot::default();
+        assert_eq!(restored_window_size(Some(&zero), &config), None);
+
+        let tiny = WindowSnapshot {
+            width: 100,
+            height: 100,
+            ..Default::default()
+        };
+        assert_eq!(restored_window_size(Some(&tiny), &config), None);
+        assert_eq!(restored_window_size(None, &config), None);
     }
 }
 
@@ -4232,5 +6479,80 @@ mod motion_report_tests {
             cell.changed((PaneId::from_raw(2), 3, 4)),
             "a press forgets the cell, so the first motion of the gesture is always sent"
         );
+    }
+}
+
+#[cfg(test)]
+mod image_probe_reply_order_tests {
+    use astraterm_core::{CellMetrics, SessionId};
+    use astraterm_terminal::{EngineOptions, TerminalEngine, TerminalEvent};
+
+    use crate::ui::SessionImages;
+
+    /// Simulates the exact reply ordering `App::pump` produces for a capability-probe
+    /// read: `intake_images` (kitty `a=q` replies) runs before `report.replies` (VT
+    /// parser `DA1`/`DSR`/`CPR` replies).
+    fn collect_pump_replies(probe: &[u8], images_enabled: bool) -> Vec<Vec<u8>> {
+        let mut engine = TerminalEngine::new(EngineOptions::default());
+        let mut images = SessionImages::new(SessionId::from_raw(1), engine.line_range().0);
+        engine.process(probe);
+
+        let vt_replies: Vec<Vec<u8>> = engine
+            .drain_events()
+            .into_iter()
+            .filter_map(|event| match event {
+                TerminalEvent::PtyReply(bytes) => Some(bytes),
+                _ => None,
+            })
+            .collect();
+
+        images.intake(&mut engine, CellMetrics::default(), images_enabled);
+        let mut out = images.take_replies();
+        out.extend(vt_replies);
+        out
+    }
+
+    #[test]
+    fn kitty_query_reply_precedes_trailing_da1_and_cpr_sentinel() {
+        // Exact capability probe sequence sent by `ratatui-image` (`fist`).
+        let probe = b"\x1b_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\\x1b[c\x1b[16t\x1b[5n\x1b[6n";
+        let replies = collect_pump_replies(probe, true);
+        let stream: Vec<u8> = replies.concat();
+
+        let ok_pos = stream
+            .windows(b"\x1b_Gi=31;OK\x1b\\".len())
+            .position(|w| w == b"\x1b_Gi=31;OK\x1b\\")
+            .expect("kitty OK reply must be emitted");
+        let da1_pos = stream
+            .windows(b"\x1b[?6c".len())
+            .position(|w| w == b"\x1b[?6c")
+            .expect("DA1 reply must be emitted");
+        let dsr_pos = stream
+            .windows(b"\x1b[0n".len())
+            .position(|w| w == b"\x1b[0n")
+            .expect("DSR reply must be emitted");
+        let cpr_pos = stream
+            .windows(b"\x1b[1;1R".len())
+            .position(|w| w == b"\x1b[1;1R")
+            .expect("CPR reply must be emitted");
+
+        assert!(
+            ok_pos < da1_pos && ok_pos < dsr_pos && ok_pos < cpr_pos,
+            "kitty OK reply must precede DA1/DSR/CPR sentinel replies; stream={:?}",
+            String::from_utf8_lossy(&stream)
+        );
+    }
+
+    #[test]
+    fn probe_with_images_disabled_emits_only_vt_replies() {
+        let probe = b"\x1b_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\\x1b[c\x1b[16t\x1b[5n\x1b[6n";
+        let stream: Vec<u8> = collect_pump_replies(probe, false).concat();
+        assert!(
+            !stream.windows(4).any(|w| w == b"\x1b_Gi"),
+            "disabled images must not answer kitty queries"
+        );
+        assert!(stream.windows(5).any(|w| w == b"\x1b[?6c"));
+        assert!(stream.windows(4).any(|w| w == b"\x1b[0n"));
+        assert!(stream.windows(6).any(|w| w == b"\x1b[1;1R"));
     }
 }

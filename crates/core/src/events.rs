@@ -118,6 +118,19 @@ pub enum AppCommand {
     /// Shows, hides or creates the window's floating terminal.
     ToggleFloating,
     SendLiteralNext,
+    OpenCommandPalette,
+    EnterCopyMode,
+    OpenQuickHints,
+    SwapPane {
+        forward: bool,
+    },
+    MovePaneToNewTab,
+    TogglePaneFloating,
+    ToggleBroadcast,
+    OpenKeyboardShortcuts,
+    CopyLastOutput,
+    EditScrollback,
+    OpenWorkspaces,
     Quit,
 }
 
