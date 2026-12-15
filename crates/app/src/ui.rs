@@ -21,7 +21,6 @@ use astraterm_renderer::Renderer;
 use astraterm_renderer::paint::{self, ImageItem, ImagePixels, PaintOptions, Scene, TextItem};
 use astraterm_session::SessionManager;
 use astraterm_settings_ui::panel::{PanelStyle, SettingsPanel};
-use astraterm_terminal::TerminalEngine;
 use astraterm_terminal::image::{
     ImagePlacement, ImageProtocol, ImageStore, SourceRect, VirtualPlacement,
 };
@@ -30,6 +29,7 @@ use astraterm_terminal::image_decode::{
 };
 use astraterm_terminal::kitty_diacritics;
 use astraterm_terminal::snapshot::{CellSnapshot, RowSnapshot, Snapshot, SnapshotColor};
+use astraterm_terminal::{SearchHit, TerminalEngine};
 use astraterm_workspace::tree::SplitId;
 use astraterm_workspace::{LayoutConfig, Pane, Tab, WindowState};
 
@@ -257,9 +257,11 @@ impl std::fmt::Debug for Overlay {
 pub struct SearchOverlay {
     pub query: String,
     pub case_sensitive: bool,
-    /// Matches found on the visible screen, as `(row, start column, length)`.
-    pub highlights: Vec<(usize, usize, usize)>,
-    /// Index of the current highlight.
+    pub regex: bool,
+    pub regex_error: Option<String>,
+    /// Matches across the entire buffer (scrollback + visible screen).
+    pub hits: Vec<SearchHit>,
+    /// Index of the current hit.
     pub current: usize,
 }
 
@@ -705,6 +707,8 @@ pub struct WindowUi {
     pub last_key_text: Option<(String, Instant)>,
     /// Session ids bound to panes, so the window can be torn down cleanly.
     pub session_bindings: BTreeMap<PaneId, astraterm_core::SessionId>,
+    /// Independent scrollback search state remembered per pane.
+    pub searches: BTreeMap<PaneId, SearchOverlay>,
     /// The floating terminal, if one was opened in this window.
     pub floating: Option<Floating>,
     /// Last rectangle handed to the platform for the input method's candidate window.
@@ -756,6 +760,7 @@ impl WindowUi {
             status: None,
             last_key_text: None,
             session_bindings: BTreeMap::new(),
+            searches: BTreeMap::new(),
             floating: None,
             last_ime_area: None,
             preedit: None,
@@ -1254,8 +1259,8 @@ impl WindowUi {
                 self.compose_images(&mut scene, *rect, show_border, &snapshot, anchored);
             }
 
-            if let Overlay::Search(search) = &self.overlay {
-                self.paint_search_highlights(&mut scene, *rect, &snapshot, search);
+            if let Some(search) = search_for_pane(focused, *pane, &self.overlay) {
+                self.paint_search_highlights(&mut scene, *rect, show_border, &snapshot, search);
             }
 
             // Both are drawn over the pane's own cells and both belong to the pane that
@@ -1359,8 +1364,8 @@ impl WindowUi {
             if let Some(anchored) = images.get(&session_id) {
                 self.compose_images(scene, rect, show_border, &snapshot, anchored);
             }
-            if let Overlay::Search(search) = &self.overlay {
-                self.paint_search_highlights(scene, rect, &snapshot, search);
+            if let Some(search) = search_for_pane(Some(focused), pane, &self.overlay) {
+                self.paint_search_highlights(scene, rect, show_border, &snapshot, search);
             }
             if focused == pane {
                 self.compose_bell_flash(scene, rect, show_border);
@@ -1709,16 +1714,24 @@ impl WindowUi {
         &self,
         scene: &mut Scene,
         rect: Rect,
+        show_border: bool,
         snapshot: &Snapshot,
         search: &SearchOverlay,
     ) {
         let padding = self.padding();
-        let origin_x = rect.x + padding.x as i32;
-        let origin_y = rect.y + padding.y as i32;
-        for (index, (row, start, length)) in search.highlights.iter().enumerate() {
-            let y = origin_y + *row as i32 * self.metrics.height as i32;
-            let x = origin_x + (*start as f32 * self.metrics.width) as i32;
-            let width = ((*length as f32) * self.metrics.width).ceil().max(1.0) as u32;
+        let inner = if show_border { rect.shrunk(1) } else { rect };
+        let origin_x = inner.x + padding.x as i32;
+        let origin_y = inner.y + padding.y as i32;
+        let offset = snapshot.display_offset as i32;
+        let visible_rows = snapshot.rows as i32;
+        for (index, hit) in search.hits.iter().enumerate() {
+            let screen_row = hit.line + offset;
+            if !(0..visible_rows).contains(&screen_row) {
+                continue;
+            }
+            let y = origin_y + screen_row * self.metrics.height as i32;
+            let x = origin_x + (hit.column as f32 * self.metrics.width) as i32;
+            let width = ((hit.length as f32) * self.metrics.width).ceil().max(1.0) as u32;
             let color = if index == search.current {
                 self.theme.palette.accent
             } else {
@@ -1726,7 +1739,6 @@ impl WindowUi {
             };
             scene.push_quad(Rect::new(x, y, width, self.metrics.height), color, 0.65);
         }
-        let _ = snapshot;
     }
 
     fn compose_overlay(&self, scene: &mut Scene, sessions: &SessionManager) {
@@ -1744,7 +1756,7 @@ impl WindowUi {
                     height,
                 );
                 scene.push_quad(rect, self.theme.palette.tab_bar_background, 0.95);
-                let text = format!("/{}", search.query);
+                let text = format!("/{}▏", search.query);
                 scene.push_text(TextItem::plain(
                     1_200_000,
                     (
@@ -1755,25 +1767,45 @@ impl WindowUi {
                     paint::rgba(self.theme.palette.tab_active_foreground, 1.0),
                     rect,
                 ));
-                if !search.query.is_empty() {
-                    let indicator = if search.highlights.is_empty() {
-                        "no match".to_owned()
-                    } else {
-                        format!("{}/{}", search.current + 1, search.highlights.len())
-                    };
-                    scene.push_text(TextItem::plain(
-                        1_200_001,
-                        (
-                            rect.right() as f32
-                                - (indicator.chars().count() as f32 * self.metrics.width)
-                                - 8.0,
-                            (rect.y + CHROME_PADDING as i32 / 2) as f32,
-                        ),
-                        indicator,
-                        paint::rgba(self.theme.palette.tab_inactive_foreground, 1.0),
-                        rect,
-                    ));
+                let mut right_parts = Vec::new();
+                if search.case_sensitive {
+                    right_parts.push("[Aa]".to_owned());
                 }
+                if search.regex {
+                    right_parts.push("[.*]".to_owned());
+                }
+                let status = if search.regex_error.is_some() {
+                    "regex error".to_owned()
+                } else if search.query.is_empty() {
+                    String::new()
+                } else if search.hits.is_empty() {
+                    "no match".to_owned()
+                } else {
+                    format!("{}/{}", search.current + 1, search.hits.len())
+                };
+                if !status.is_empty() {
+                    right_parts.push(status);
+                }
+                right_parts.push("Alt+C case · Alt+R regex".to_owned());
+                let indicator = right_parts.join("  ·  ");
+                let color = if search.regex_error.is_some() {
+                    astraterm_config::Rgb::new(0xe0, 0x6c, 0x75)
+                } else {
+                    self.theme.palette.tab_inactive_foreground
+                };
+                scene.push_text(TextItem::plain(
+                    1_200_001,
+                    (
+                        (rect.right() as f32
+                            - (indicator.chars().count() as f32 * self.metrics.width)
+                            - 8.0)
+                            .max((rect.x + 8) as f32),
+                        (rect.y + CHROME_PADDING as i32 / 2) as f32,
+                    ),
+                    indicator,
+                    paint::rgba(color, 1.0),
+                    rect,
+                ));
             }
             Overlay::Rename(rename) => {
                 let height = self.metrics.height + CHROME_PADDING;
@@ -2026,6 +2058,7 @@ pub fn push_preedit(
 ///
 /// Matching is plain substring matching with optional case folding, mirroring the
 /// scrollback search semantics.
+#[cfg(test)]
 pub fn find_in_snapshot(
     snapshot: &Snapshot,
     query: &str,
@@ -2066,6 +2099,23 @@ pub fn layout_config(config: &Config) -> LayoutConfig {
         gap: config.appearance.pane_gap,
         min_pane_width: 80,
         min_pane_height: 40,
+    }
+}
+
+/// Returns the active search overlay only for the pane that owns keyboard focus,
+/// so highlights computed against the focused pane never bleed onto sibling splits
+/// or onto mosaic panes behind a visible floating terminal.
+fn search_for_pane(
+    focused: Option<PaneId>,
+    pane: PaneId,
+    overlay: &Overlay,
+) -> Option<&SearchOverlay> {
+    if focused != Some(pane) {
+        return None;
+    }
+    match overlay {
+        Overlay::Search(search) => Some(search),
+        _ => None,
     }
 }
 
@@ -3506,9 +3556,9 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use astraterm_terminal::TerminalEngine;
     use astraterm_terminal::engine::EngineOptions;
     use astraterm_terminal::image::{ImageProtocol, MAX_VIRTUAL_PLACEMENTS};
+    use astraterm_terminal::{SearchHit, TerminalEngine};
 
     fn snapshot(text: &str) -> Snapshot {
         let mut engine = TerminalEngine::new(EngineOptions {
@@ -3817,6 +3867,102 @@ mod tests {
         let layout = layout_config(&config);
         assert_eq!(layout.divider, 3);
         assert_eq!(layout.gap, 4);
+    }
+
+    #[test]
+    fn search_highlights_apply_only_to_the_focused_pane() {
+        let left = PaneId::from_raw(1);
+        let right = PaneId::from_raw(2);
+        let float_pane = PaneId::from_raw(3);
+        let search = Overlay::Search(SearchOverlay {
+            query: "bun".to_owned(),
+            hits: vec![SearchHit {
+                line: 0,
+                column: 2,
+                length: 3,
+            }],
+            current: 0,
+            case_sensitive: false,
+            ..SearchOverlay::default()
+        });
+
+        assert!(
+            search_for_pane(Some(left), left, &search).is_some(),
+            "focused split receives search highlights"
+        );
+        assert!(
+            search_for_pane(Some(left), right, &search).is_none(),
+            "unfocused sibling split must not paint highlights from the focused pane"
+        );
+        assert!(
+            search_for_pane(Some(float_pane), left, &search).is_none(),
+            "mosaic panes behind a visible float must not paint the float's highlights"
+        );
+        assert!(
+            search_for_pane(Some(left), left, &Overlay::None).is_none(),
+            "no search overlay means no highlights"
+        );
+    }
+
+    #[test]
+    fn per_pane_search_states_stay_independent_across_splits() {
+        let left = PaneId::from_raw(1);
+        let right = PaneId::from_raw(2);
+        let mut searches: BTreeMap<PaneId, SearchOverlay> = BTreeMap::new();
+        searches.insert(
+            left,
+            SearchOverlay {
+                query: "bun".to_owned(),
+                hits: vec![SearchHit {
+                    line: 0,
+                    column: 2,
+                    length: 3,
+                }],
+                current: 0,
+                case_sensitive: false,
+                ..SearchOverlay::default()
+            },
+        );
+        searches.insert(
+            right,
+            SearchOverlay {
+                query: "cargo".to_owned(),
+                hits: vec![SearchHit {
+                    line: 1,
+                    column: 0,
+                    length: 5,
+                }],
+                current: 0,
+                case_sensitive: false,
+                ..SearchOverlay::default()
+            },
+        );
+
+        let left_overlay = Overlay::Search(searches.get(&left).cloned().unwrap());
+        let right_overlay = Overlay::Search(searches.get(&right).cloned().unwrap());
+        assert_eq!(
+            search_for_pane(Some(left), left, &left_overlay).map(|s| s.query.as_str()),
+            Some("bun")
+        );
+        assert!(search_for_pane(Some(left), right, &left_overlay).is_none());
+        assert_eq!(
+            search_for_pane(Some(right), right, &right_overlay).map(|s| s.query.as_str()),
+            Some("cargo")
+        );
+    }
+
+    #[test]
+    fn scrollback_search_hit_projects_into_viewport_only_when_scrolled_into_view() {
+        let hit = SearchHit {
+            line: -3,
+            column: 2,
+            length: 4,
+        };
+        let rows = 10i32;
+        assert!(!(0..rows).contains(&hit.line));
+        assert!((0..rows).contains(&(hit.line + 5)));
+        assert_eq!(hit.line + 5, 2);
+        assert!(!(0..rows).contains(&(hit.line + 20)));
     }
 
     // --- Terminal images ---------------------------------------------------

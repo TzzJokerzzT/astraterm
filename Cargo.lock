@@ -339,6 +339,7 @@ dependencies = [
  "libc",
  "png",
  "proptest",
+ "regex-automata",
  "tracing",
 ]
 

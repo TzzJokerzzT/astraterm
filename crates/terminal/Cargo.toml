@@ -9,6 +9,7 @@ astraterm-core = { workspace = true }
 alacritty_terminal = { workspace = true }
 libc = { workspace = true }
 png = { workspace = true }
+regex-automata = { workspace = true }
 tracing = { workspace = true }
 
 [dev-dependencies]

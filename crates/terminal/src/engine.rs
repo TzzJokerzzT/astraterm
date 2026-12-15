@@ -811,6 +811,11 @@ impl TerminalEngine {
         text
     }
 
+    /// Text of one buffer line by numeric index (negative lines live in scrollback).
+    pub fn buffer_line_text(&self, line: i32) -> String {
+        self.line_text(Line(line))
+    }
+
     /// Range of buffer lines currently held, oldest first.
     pub fn line_range(&self) -> (i32, i32) {
         (self.term.topmost_line().0, self.term.bottommost_line().0)
@@ -1639,3 +1644,4 @@ mod image_anchor_tests {
         assert_eq!(captured[1].cursor, Point::new(Line(2), Column(3)));
     }
 }
+

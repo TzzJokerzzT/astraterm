@@ -44,9 +44,8 @@ use crate::paste;
 use crate::prefs::{FONT_SIZE_STEP, Preferences, next_font_size};
 use crate::ui::{
     ClickInfo, ConfirmDialog, DragState, ExitCleanup, Floating, FloatingPress, Overlay,
-    PendingAction, RenameOverlay, SearchOverlay, SessionImages, WindowUi, closes_floating,
-    divider_drag_at, open_clicked_url, plan_exit_cleanup, plan_floating_press,
-    split_lands_in_floating,
+    PendingAction, RenameOverlay, SessionImages, WindowUi, closes_floating, divider_drag_at,
+    open_clicked_url, plan_exit_cleanup, plan_floating_press, split_lands_in_floating,
 };
 
 /// Selection the explicit copy and the keyboard paste always use.
@@ -1036,6 +1035,7 @@ impl Application {
                                 if closed {
                                     ui.panes.remove(&pane);
                                     ui.session_bindings.remove(&pane);
+                                    ui.searches.remove(&pane);
                                     ui.window.request_redraw();
                                 }
                                 closed
@@ -1059,6 +1059,7 @@ impl Application {
                                     for pane in panes {
                                         ui.panes.remove(&pane);
                                         ui.session_bindings.remove(&pane);
+                                        ui.searches.remove(&pane);
                                     }
                                     ui.window.request_redraw();
                                 }
@@ -1302,6 +1303,7 @@ impl Application {
                     .with_window(window_id, |ui| ui.focus_pane(pane))
                     .unwrap_or(false);
                 if focused {
+                    self.sync_search_to_focus(window_id);
                     self.with_window(window_id, |ui| ui.window.request_redraw());
                 }
             }
@@ -1407,10 +1409,22 @@ impl Application {
             AppCommand::CopySelection => self.copy_selection(window_id),
             AppCommand::Paste => self.paste(window_id, EXPLICIT_CLIPBOARD),
             AppCommand::Search { .. } => {
+                let saved = self
+                    .windows
+                    .get(&window_id)
+                    .and_then(|ui| {
+                        let pane = ui.focused_pane()?;
+                        Some(ui.searches.get(&pane).cloned().unwrap_or_default())
+                    })
+                    .unwrap_or_default();
+                let query = saved.query.clone();
                 self.with_window(window_id, |ui| {
-                    ui.overlay = Overlay::Search(SearchOverlay::default());
+                    ui.overlay = Overlay::Search(saved);
                     ui.window.request_redraw();
                 });
+                if !query.is_empty() {
+                    self.refresh_highlights(window_id, &query);
+                }
             }
             AppCommand::SearchNext => self.step_search(window_id, true),
             AppCommand::SearchPrevious => self.step_search(window_id, false),
@@ -1556,50 +1570,100 @@ impl Application {
 
     fn after_tab_change(&mut self, window_id: WinitWindowId) {
         self.sync_sizes(window_id);
+        self.sync_search_to_focus(window_id);
         self.with_window(window_id, |ui| ui.window.request_redraw());
+        self.sync_ime_area(window_id);
         self.refresh_titles();
     }
 
+    /// Loads the newly focused pane's saved search state when the search bar is open.
+    fn sync_search_to_focus(&mut self, window_id: WinitWindowId) {
+        let next = self.windows.get(&window_id).and_then(|ui| {
+            if !matches!(ui.overlay, Overlay::Search(_)) {
+                return None;
+            }
+            let pane = ui.focused_pane()?;
+            Some(ui.searches.get(&pane).cloned().unwrap_or_default())
+        });
+        let Some(saved) = next else { return };
+        let query = saved.query.clone();
+        self.with_window(window_id, |ui| {
+            ui.overlay = Overlay::Search(saved);
+            ui.window.request_redraw();
+        });
+        if !query.is_empty() {
+            self.refresh_highlights(window_id, &query);
+        }
+    }
+
     fn step_search(&mut self, window_id: WinitWindowId, forward: bool) {
-        // The borrow of `ui` must not outlive the call into the session manager, so
-        // the search state is copied out and back.
-        let Some(mut overlay) = self
+        let Some(pane) = self
             .windows
             .get(&window_id)
-            .and_then(|ui| match &ui.overlay {
-                Overlay::Search(search) => Some(search.clone()),
-                _ => None,
-            })
+            .and_then(WindowUi::focused_pane)
         else {
             return;
         };
-        if overlay.highlights.is_empty() {
+        let (is_overlay_open, mut overlay) = match self.windows.get(&window_id) {
+            Some(ui) => match &ui.overlay {
+                Overlay::Search(search) => (true, search.clone()),
+                Overlay::None => {
+                    let Some(saved) = ui.searches.get(&pane).cloned() else {
+                        return;
+                    };
+                    if saved.query.is_empty() {
+                        return;
+                    }
+                    (false, saved)
+                }
+                _ => return,
+            },
+            None => return,
+        };
+        if overlay.hits.is_empty()
+            && !overlay.query.is_empty()
+            && overlay.regex_error.is_none()
+            && let Some(session) = self.sessions.for_pane(pane)
+        {
+            match astraterm_terminal::search::find_all(
+                &session.engine,
+                &overlay.query,
+                overlay.case_sensitive,
+                overlay.regex,
+            ) {
+                Ok(hits) => overlay.hits = hits,
+                Err(error) => {
+                    overlay.regex_error = Some(error);
+                    return;
+                }
+            }
+        }
+        if overlay.hits.is_empty() {
             return;
         }
-        let count = overlay.highlights.len();
+        let count = overlay.hits.len();
         overlay.current = if forward {
             (overlay.current + 1) % count
         } else {
             (overlay.current + count - 1) % count
         };
-        let row = overlay.highlights[overlay.current].0;
-        if let Some(pane) = self
-            .windows
-            .get(&window_id)
-            .and_then(WindowUi::focused_pane)
-            && let Some(session) = self.sessions.for_pane_mut(pane)
-        {
+        let line = overlay.hits[overlay.current].line;
+        if let Some(session) = self.sessions.for_pane_mut(pane) {
             let rows = session.engine.size().1 as i32;
             let offset = session.engine.display_offset() as i32;
-            let buffer_line = row as i32 - offset;
-            let desired = (rows / 2 - buffer_line).max(0);
+            let (top, _) = session.engine.line_range();
+            let max_offset = (-top).max(0);
+            let desired = (rows / 2 - line).clamp(0, max_offset);
             let delta = desired - offset;
             if delta != 0 {
                 session.engine.scroll_display(delta);
             }
         }
         self.with_window(window_id, |ui| {
-            ui.overlay = Overlay::Search(overlay);
+            ui.searches.insert(pane, overlay.clone());
+            if is_overlay_open {
+                ui.overlay = Overlay::Search(overlay);
+            }
             ui.window.request_redraw();
         });
     }
@@ -1978,6 +2042,7 @@ impl Application {
                 if closed {
                     ui.panes.remove(&pane);
                     ui.session_bindings.remove(&pane);
+                    ui.searches.remove(&pane);
                     ui.window.request_redraw();
                 }
                 closed
@@ -2009,6 +2074,7 @@ impl Application {
             for pane in panes {
                 ui.panes.remove(&pane);
                 ui.session_bindings.remove(&pane);
+                ui.searches.remove(&pane);
             }
             ui.window.request_redraw();
         });
@@ -2076,6 +2142,7 @@ impl Application {
             for pane in &panes {
                 ui.panes.remove(pane);
                 ui.session_bindings.remove(pane);
+                ui.searches.remove(pane);
             }
             ui.window.request_redraw();
         });
@@ -2137,6 +2204,7 @@ impl Application {
                 if closed {
                     ui.panes.remove(&pane);
                     ui.session_bindings.remove(&pane);
+                    ui.searches.remove(&pane);
                     ui.window.request_redraw();
                 }
                 closed
@@ -2776,18 +2844,48 @@ impl Application {
             Backspace,
             Next,
             Previous,
+            ToggleCase,
+            ToggleRegex,
             Close,
         }
+        let alt_not_altgr = self.mods.alt_key()
+            && !self.mods.control_key()
+            && !keys::altgr_composition_of(event, self.mods);
         let key = match &event.logical_key {
             Key::Named(WK::Escape) => SearchKey::Close,
-            Key::Named(WK::Enter) => SearchKey::Next,
+            Key::Named(WK::Enter) => {
+                if self.mods.shift_key() {
+                    SearchKey::Previous
+                } else {
+                    SearchKey::Next
+                }
+            }
             Key::Named(WK::Backspace) => SearchKey::Backspace,
             Key::Named(WK::ArrowDown) => SearchKey::Next,
             Key::Named(WK::ArrowUp) => SearchKey::Previous,
-            Key::Character(text) => match text.chars().next() {
-                Some(ch) => SearchKey::Char(ch),
-                None => return,
-            },
+            Key::Named(WK::Space) if !self.mods.control_key() && !alt_not_altgr => {
+                SearchKey::Char(' ')
+            }
+            Key::Character(text) => {
+                let Some(ch) = text.chars().next() else {
+                    return;
+                };
+                if self.mods.control_key() && ch.eq_ignore_ascii_case(&'g') {
+                    if self.mods.shift_key() {
+                        SearchKey::Previous
+                    } else {
+                        SearchKey::Next
+                    }
+                } else if alt_not_altgr && ch.eq_ignore_ascii_case(&'c') {
+                    SearchKey::ToggleCase
+                } else if alt_not_altgr && ch.eq_ignore_ascii_case(&'r') {
+                    SearchKey::ToggleRegex
+                } else if self.mods.control_key() || alt_not_altgr {
+                    return;
+                } else {
+                    SearchKey::Char(ch)
+                }
+            }
             _ => return,
         };
 
@@ -2800,6 +2898,25 @@ impl Application {
             }
             SearchKey::Next => self.step_search(window_id, true),
             SearchKey::Previous => self.step_search(window_id, false),
+            SearchKey::ToggleCase | SearchKey::ToggleRegex => {
+                let query = self
+                    .with_window(window_id, |ui| {
+                        let Overlay::Search(search) = &mut ui.overlay else {
+                            return None;
+                        };
+                        match key {
+                            SearchKey::ToggleCase => search.case_sensitive = !search.case_sensitive,
+                            SearchKey::ToggleRegex => search.regex = !search.regex,
+                            _ => {}
+                        }
+                        search.current = 0;
+                        Some(search.query.clone())
+                    })
+                    .flatten();
+                if let Some(query) = query {
+                    self.refresh_highlights(window_id, &query);
+                }
+            }
             SearchKey::Backspace | SearchKey::Char(_) => {
                 let query = self
                     .with_window(window_id, |ui| {
@@ -2824,14 +2941,14 @@ impl Application {
     }
 
     fn refresh_highlights(&mut self, window_id: WinitWindowId, query: &str) {
-        let case_sensitive = self
+        let (case_sensitive, regex) = self
             .windows
             .get(&window_id)
             .and_then(|ui| match &ui.overlay {
-                Overlay::Search(search) => Some(search.case_sensitive),
+                Overlay::Search(search) => Some((search.case_sensitive, search.regex)),
                 _ => None,
             })
-            .unwrap_or(false);
+            .unwrap_or((false, false));
         let Some(pane) = self
             .windows
             .get(&window_id)
@@ -2839,20 +2956,52 @@ impl Application {
         else {
             return;
         };
-        let highlights = self
+        let result = self
             .sessions
             .for_pane_mut(pane)
             .map(|session| {
-                let snapshot = session.snapshot();
-                crate::ui::find_in_snapshot(&snapshot, query, case_sensitive)
+                let result = astraterm_terminal::search::find_all(
+                    &session.engine,
+                    query,
+                    case_sensitive,
+                    regex,
+                );
+                let mut current = 0usize;
+                if let Ok(ref hits) = result
+                    && !hits.is_empty()
+                {
+                    let rows = session.engine.size().1 as i32;
+                    let offset = session.engine.display_offset() as i32;
+                    let visible_bottom = rows - 1 - offset;
+                    current = hits
+                        .iter()
+                        .rposition(|hit| hit.line <= visible_bottom)
+                        .unwrap_or(hits.len() - 1);
+                    let (top, _) = session.engine.line_range();
+                    let max_offset = (-top).max(0);
+                    let desired = (rows / 2 - hits[current].line).clamp(0, max_offset);
+                    let delta = desired - offset;
+                    if delta != 0 {
+                        session.engine.scroll_display(delta);
+                    }
+                }
+                (result, current)
             })
-            .unwrap_or_default();
+            .unwrap_or((Ok(Vec::new()), 0));
+        let (hits, regex_error, current) = match result {
+            (Ok(hits), current) => (hits, None, current),
+            (Err(error), _) => (Vec::new(), Some(error), 0),
+        };
         self.with_window(window_id, |ui| {
             if let Overlay::Search(search) = &mut ui.overlay {
-                search.highlights = highlights;
-                if search.current >= search.highlights.len() {
-                    search.current = 0;
-                }
+                search.hits = hits;
+                search.regex_error = regex_error;
+                search.current = if search.hits.is_empty() {
+                    0
+                } else {
+                    current.min(search.hits.len() - 1)
+                };
+                ui.searches.insert(pane, search.clone());
             }
             ui.window.request_redraw();
         });
@@ -3081,6 +3230,7 @@ impl Application {
         // A click can move the focus to another pane, mosaic or floating, and the
         // candidate window follows the cursor of the pane that owns the keyboard.
         self.sync_ime_area(window_id);
+        self.sync_search_to_focus(window_id);
         let Some(modes) = self
             .sessions
             .for_pane(pane)
