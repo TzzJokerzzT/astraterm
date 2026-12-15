@@ -10,6 +10,7 @@ mod cli;
 mod copy_on_select;
 mod idle;
 mod ime;
+mod ipc;
 mod keys;
 mod paste;
 mod prefs;
@@ -19,11 +20,12 @@ mod word;
 mod workspaces;
 
 use anyhow::Context;
+use astraterm_platform::paths::StatePaths;
 use clap::Parser;
 use winit::event_loop::EventLoop;
 
 use app::{Application, UserEvent};
-use cli::Cli;
+use cli::{Cli, CliCommand};
 
 /// Exit code of a usage error, so a caller can tell it from a cancelled prompt.
 const USAGE: i32 = 2;
@@ -53,6 +55,27 @@ fn main() -> anyhow::Result<()> {
     // before.
     if let Some(prompt) = cli.askpass.as_deref() {
         return askpass::run(prompt);
+    }
+
+    if let Some(CliCommand::Msg { socket, action }) = cli.subcommand {
+        let socket_path = socket.unwrap_or_else(|| StatePaths::resolve().ipc_socket_path());
+        let request = action.into_request();
+        match ipc::send_request(&socket_path, &request) {
+            Ok(response) if response.ok => {
+                if !response.message.is_empty() {
+                    println!("{}", response.message);
+                }
+                return Ok(());
+            }
+            Ok(response) => {
+                eprintln!("{}", response.message);
+                std::process::exit(1);
+            }
+            Err(error) => {
+                eprintln!("{error}");
+                std::process::exit(1);
+            }
+        }
     }
 
     init_tracing(cli.debug);

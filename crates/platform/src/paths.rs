@@ -49,6 +49,26 @@ impl StatePaths {
         self.workspaces_dir().join(format!("{name}.toml"))
     }
 
+    /// Unix domain socket path for remote control (`astraterm msg`).
+    ///
+    /// Honours `ASTRATERM_SOCKET` when set and non-empty, then `$XDG_RUNTIME_DIR/astraterm/ipc.sock`,
+    /// falling back to `ipc.sock` inside the state directory.
+    pub fn ipc_socket_path(&self) -> PathBuf {
+        if let Some(explicit) = std::env::var_os("ASTRATERM_SOCKET")
+            && !explicit.is_empty()
+        {
+            return PathBuf::from(explicit);
+        }
+        if let Some(runtime_dir) = std::env::var_os("XDG_RUNTIME_DIR")
+            && !runtime_dir.is_empty()
+        {
+            return PathBuf::from(runtime_dir)
+                .join("astraterm")
+                .join("ipc.sock");
+        }
+        self.root.join("ipc.sock")
+    }
+
     /// Creates the state directory.
     pub fn ensure(&self) -> std::io::Result<()> {
         std::fs::create_dir_all(&self.root)
@@ -71,6 +91,13 @@ mod tests {
                 .named_workspace_file("backend")
                 .ends_with("workspaces/backend.toml")
         );
+    }
+
+    #[test]
+    fn ipc_socket_falls_back_under_state_root_when_no_runtime_dir_exists() {
+        let paths = StatePaths::with_root(PathBuf::from("/tmp/astraterm-state"));
+        let path = paths.ipc_socket_path();
+        assert!(path.ends_with("ipc.sock"));
     }
 
     #[test]

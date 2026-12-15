@@ -41,6 +41,7 @@ use winit::window::{ImePurpose, UserAttentionType, Window, WindowId as WinitWind
 
 use crate::cli::Cli;
 use crate::copy_on_select::{CopyOnSelect, gesture_target};
+use crate::ipc::{IpcRequest, IpcResponse, IpcServer};
 use crate::keys;
 use crate::paste;
 use crate::prefs::{FONT_SIZE_STEP, Preferences, next_font_size};
@@ -241,6 +242,11 @@ pub enum UserEvent {
         window: WinitWindowId,
         message: String,
     },
+    /// Remote-control command arriving from the Unix domain socket IPC thread.
+    Ipc {
+        request: IpcRequest,
+        reply: crossbeam_channel::Sender<IpcResponse>,
+    },
 }
 
 /// Application state shared by all windows.
@@ -309,6 +315,8 @@ pub struct Application {
     idle_pending: bool,
     /// Name of the currently active saved workspace, if any.
     active_workspace: Option<String>,
+    /// Unix domain socket listener for `astraterm msg` remote control.
+    _ipc_server: Option<IpcServer>,
 }
 
 impl Application {
@@ -367,6 +375,24 @@ impl Application {
         }
         let preferences = Preferences::load(&state_paths.preferences_file());
 
+        let ipc_proxy = proxy.clone();
+        let ipc_server = match IpcServer::start(state_paths.ipc_socket_path(), move |request| {
+            let (tx, rx) = crossbeam_channel::bounded(1);
+            if ipc_proxy
+                .send_event(UserEvent::Ipc { request, reply: tx })
+                .is_err()
+            {
+                return IpcResponse::err("application event loop is closed");
+            }
+            rx.recv_timeout(Duration::from_secs(5))
+                .unwrap_or_else(|_| IpcResponse::err("timed out waiting for event loop"))
+        }) {
+            Ok(server) => server,
+            Err(error) => {
+                tracing::warn!(error = %error, "IPC socket listener could not start");
+                None
+            }
+        };
 
         // One worker for every clipboard write, started before the first frame so a
         // selection never has to wait for it.
@@ -407,6 +433,7 @@ impl Application {
             last_draw: None,
             idle_pending: false,
             active_workspace: None,
+            _ipc_server: ipc_server,
         })
     }
 
@@ -4579,7 +4606,237 @@ fn workspace_snapshot(windows: &BTreeMap<WinitWindowId, WindowUi>) -> Option<Wor
 }
 
 impl Application {
-
+    fn handle_ipc_request(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        request: IpcRequest,
+    ) -> IpcResponse {
+        match request {
+            IpcRequest::NewTab {
+                cwd,
+                profile,
+                title,
+                command,
+            } => {
+                let Some(window_id) = self.focused.or_else(|| self.windows.keys().next().copied())
+                else {
+                    return IpcResponse::err("no active window");
+                };
+                let profile_id = if let Some(name) = &profile {
+                    let found = self
+                        .config
+                        .config()
+                        .profiles
+                        .iter()
+                        .position(|p| p.name == *name)
+                        .map(|index| ProfileId::from_raw(index as u64 + 1));
+                    if found.is_none() {
+                        return IpcResponse::err(format!("unknown profile `{name}`"));
+                    }
+                    found
+                } else {
+                    None
+                };
+                match self.open_tab_with_options(window_id, profile_id, cwd, title, command) {
+                    Ok(()) => IpcResponse::ok("opened tab"),
+                    Err(error) => IpcResponse::err(format!("could not open tab: {error}")),
+                }
+            }
+            IpcRequest::Split {
+                vertical,
+                cwd,
+                command,
+            } => {
+                let Some(window_id) = self.focused.or_else(|| self.windows.keys().next().copied())
+                else {
+                    return IpcResponse::err("no active window");
+                };
+                let Some(pane) = self
+                    .windows
+                    .get(&window_id)
+                    .and_then(|ui| ui.mosaic_pane().or_else(|| ui.focused_pane()))
+                else {
+                    return IpcResponse::err("no focused pane to split");
+                };
+                let axis = if vertical {
+                    SplitAxis::Vertical
+                } else {
+                    SplitAxis::Horizontal
+                };
+                match self.split_pane_with_options(window_id, pane, axis, cwd, command) {
+                    Ok(()) => IpcResponse::ok("split pane"),
+                    Err(error) => IpcResponse::err(format!("could not split pane: {error}")),
+                }
+            }
+            IpcRequest::NewWindow { profile } => {
+                let profile_id = if let Some(name) = &profile {
+                    let found = self
+                        .config
+                        .config()
+                        .profiles
+                        .iter()
+                        .position(|p| p.name == *name)
+                        .map(|index| ProfileId::from_raw(index as u64 + 1));
+                    if found.is_none() {
+                        return IpcResponse::err(format!("unknown profile `{name}`"));
+                    }
+                    found
+                } else {
+                    None
+                };
+                match self.create_window_with_profile(event_loop, None, profile_id) {
+                    Ok(()) => IpcResponse::ok("opened window"),
+                    Err(error) => IpcResponse::err(format!("could not open window: {error}")),
+                }
+            }
+            IpcRequest::SendText { text, enter } => {
+                let Some(window_id) = self.focused.or_else(|| self.windows.keys().next().copied())
+                else {
+                    return IpcResponse::err("no active window");
+                };
+                let targets: Vec<PaneId> = self
+                    .windows
+                    .get(&window_id)
+                    .map(WindowUi::input_target_panes)
+                    .unwrap_or_default();
+                if targets.is_empty() {
+                    return IpcResponse::err("no focused pane");
+                }
+                let mut sent = 0usize;
+                for target in targets {
+                    let Some(modes) = self
+                        .sessions
+                        .for_pane(target)
+                        .map(|session| session.engine.modes())
+                    else {
+                        continue;
+                    };
+                    let mut bytes = match paste::encode_pasted_text(&text, modes) {
+                        Ok(bytes) => bytes,
+                        Err(error) => return IpcResponse::err(error.message()),
+                    };
+                    if enter {
+                        bytes.push(b'\r');
+                    }
+                    if let Some(session) = self.sessions.for_pane_mut(target) {
+                        session.write(&bytes);
+                        sent += 1;
+                    }
+                }
+                if sent == 0 {
+                    IpcResponse::err("no live session for focused pane")
+                } else {
+                    IpcResponse::ok(format!("sent to {sent} pane(s)"))
+                }
+            }
+            IpcRequest::SetTheme { name } => {
+                let (themes, _) = available_themes(self.config.themes_dir());
+                let Some(matched) = themes
+                    .into_iter()
+                    .find(|theme| theme.name.eq_ignore_ascii_case(&name))
+                else {
+                    return IpcResponse::err(format!("unknown theme `{name}`"));
+                };
+                if let Err(error) = self
+                    .config
+                    .update(|config| config.appearance.theme = matched.name.clone())
+                {
+                    return IpcResponse::err(format!("could not save theme: {error}"));
+                }
+                self.apply_config();
+                if let Some(window_id) = self.focused {
+                    self.with_window(window_id, |ui| {
+                        ui.set_status(format!("theme: {}", matched.name));
+                    });
+                }
+                IpcResponse::ok(format!("theme: {}", matched.name))
+            }
+            IpcRequest::ToggleFloating => {
+                let Some(window_id) = self.focused.or_else(|| self.windows.keys().next().copied())
+                else {
+                    return IpcResponse::err("no active window");
+                };
+                self.toggle_floating(window_id);
+                IpcResponse::ok("toggled floating terminal")
+            }
+            IpcRequest::RenameTab { title } => {
+                let Some(window_id) = self.focused.or_else(|| self.windows.keys().next().copied())
+                else {
+                    return IpcResponse::err("no active window");
+                };
+                let tab = self.windows.get(&window_id).map(WindowUi::driven_tab_id);
+                let Some(tab) = tab else {
+                    return IpcResponse::err("no active tab");
+                };
+                let is_mosaic = self
+                    .with_window(window_id, |ui| {
+                        if let Some(target) = ui.tab_mut(tab) {
+                            target.title = title.clone();
+                        }
+                        ui.window.request_redraw();
+                        ui.workspace.tab(tab).is_some()
+                    })
+                    .unwrap_or(false);
+                if is_mosaic {
+                    self.persist_workspace();
+                }
+                self.refresh_titles();
+                IpcResponse::ok("renamed tab")
+            }
+            IpcRequest::ReloadConfig => {
+                self.reload_config();
+                IpcResponse::ok("reloaded configuration")
+            }
+            IpcRequest::WorkspaceSave { name } => match self.save_workspace_by_name(&name) {
+                Ok(saved) => IpcResponse::ok(format!("saved workspace `{saved}`")),
+                Err(error) => IpcResponse::err(error),
+            },
+            IpcRequest::WorkspaceSwitch { name } => {
+                match self.switch_workspace(event_loop, &name) {
+                    Ok(switched) => IpcResponse::ok(format!("switched to workspace `{switched}`")),
+                    Err(error) => IpcResponse::err(error),
+                }
+            }
+            IpcRequest::WorkspaceList => {
+                let items = workspaces::list_workspaces(
+                    &self.state_paths.workspaces_dir(),
+                    self.active_workspace.as_deref(),
+                );
+                if items.is_empty() {
+                    return IpcResponse::ok("no saved workspaces");
+                }
+                let lines: Vec<String> = items
+                    .into_iter()
+                    .map(|ws| {
+                        let mark = if ws.active { "* " } else { "  " };
+                        format!(
+                            "{mark}{} ({}w, {}t, {}p)",
+                            ws.name, ws.windows, ws.tabs, ws.panes
+                        )
+                    })
+                    .collect();
+                IpcResponse::ok(lines.join("\n"))
+            }
+            IpcRequest::WorkspaceDelete { name } => match self.delete_workspace_by_name(&name) {
+                Ok(deleted) => IpcResponse::ok(format!("deleted workspace `{deleted}`")),
+                Err(error) => IpcResponse::err(error),
+            },
+            IpcRequest::Status => {
+                let windows = self.windows.len();
+                let tabs: usize = self
+                    .windows
+                    .values()
+                    .map(|ui| ui.workspace.tabs.len())
+                    .sum();
+                let panes: usize = self.windows.values().map(|ui| ui.panes.len()).sum();
+                let active_ws = self.active_workspace.as_deref().unwrap_or("default");
+                let theme = &self.config.config().appearance.theme;
+                IpcResponse::ok(format!(
+                    "windows={windows} tabs={tabs} panes={panes} workspace={active_ws} theme={theme}"
+                ))
+            }
+        }
+    }
 }
 
 impl ApplicationHandler<UserEvent> for Application {
@@ -4623,7 +4880,7 @@ impl ApplicationHandler<UserEvent> for Application {
         }
     }
 
-    fn user_event(&mut self, _event_loop: &ActiveEventLoop, event: UserEvent) {
+    fn user_event(&mut self, event_loop: &ActiveEventLoop, event: UserEvent) {
         match event {
             UserEvent::Wake => self.pump(),
             // Debounce: editors write in bursts, so the reload waits for quiet.
@@ -4637,6 +4894,10 @@ impl ApplicationHandler<UserEvent> for Application {
             } => self.finish_paste(window, pane, result),
             UserEvent::ClipboardWriteFailed { window, message } => {
                 self.with_window(window, |ui| ui.set_status(message));
+            }
+            UserEvent::Ipc { request, reply } => {
+                let response = self.handle_ipc_request(event_loop, request);
+                let _ = reply.send(response);
             }
         }
     }
