@@ -405,12 +405,13 @@ pub enum ActionId {
     MovePaneToNewTab,
     TogglePaneFloating,
     ToggleBroadcast,
+    KeyboardShortcuts,
     Workspaces,
     Quit,
 }
 
 impl ActionId {
-    pub const ALL: [ActionId; 59] = [
+    pub const ALL: [ActionId; 60] = [
         ActionId::NewTab,
         ActionId::CloseTab,
         ActionId::RenameTab,
@@ -468,6 +469,7 @@ impl ActionId {
         ActionId::MovePaneToNewTab,
         ActionId::TogglePaneFloating,
         ActionId::ToggleBroadcast,
+        ActionId::KeyboardShortcuts,
         ActionId::Workspaces,
         ActionId::Quit,
     ];
@@ -532,6 +534,7 @@ impl ActionId {
             ActionId::MovePaneToNewTab => "move-pane-to-new-tab",
             ActionId::TogglePaneFloating => "toggle-pane-floating",
             ActionId::ToggleBroadcast => "toggle-broadcast",
+            ActionId::KeyboardShortcuts => "keyboard-shortcuts",
             ActionId::Workspaces => "workspaces",
             ActionId::Quit => "quit",
         }
@@ -597,11 +600,192 @@ impl ActionId {
             ActionId::MovePaneToNewTab => "Move pane to new tab",
             ActionId::TogglePaneFloating => "Move pane between mosaic and floating",
             ActionId::ToggleBroadcast => "Toggle input broadcast to all panes in tab",
+            ActionId::KeyboardShortcuts => "Show and edit keyboard shortcuts",
             ActionId::Workspaces => "Manage named workspaces",
             ActionId::Quit => "Quit",
         }
     }
 
+    /// Logical group used to organize actions in the shortcuts overlay.
+    pub const fn category(self) -> &'static str {
+        match self {
+            ActionId::NewTab
+            | ActionId::CloseTab
+            | ActionId::RenameTab
+            | ActionId::NextTab
+            | ActionId::PreviousTab
+            | ActionId::MoveTabLeft
+            | ActionId::MoveTabRight
+            | ActionId::Tab1
+            | ActionId::Tab2
+            | ActionId::Tab3
+            | ActionId::Tab4
+            | ActionId::Tab5
+            | ActionId::Tab6
+            | ActionId::Tab7
+            | ActionId::Tab8
+            | ActionId::Tab9 => "Tabs",
+
+            ActionId::NewSplitHorizontal
+            | ActionId::NewSplitVertical
+            | ActionId::ClosePane
+            | ActionId::FocusLeft
+            | ActionId::FocusRight
+            | ActionId::FocusUp
+            | ActionId::FocusDown
+            | ActionId::ResizeLeft
+            | ActionId::ResizeRight
+            | ActionId::ResizeUp
+            | ActionId::ResizeDown
+            | ActionId::EqualizeSplits
+            | ActionId::ToggleZoom
+            | ActionId::SwapPaneNext
+            | ActionId::SwapPanePrevious
+            | ActionId::MovePaneToNewTab
+            | ActionId::TogglePaneFloating
+            | ActionId::ToggleBroadcast => "Panes & Splits",
+
+            ActionId::Search
+            | ActionId::SearchNext
+            | ActionId::SearchPrevious
+            | ActionId::Copy
+            | ActionId::Paste
+            | ActionId::CopyMode
+            | ActionId::QuickHints
+            | ActionId::ScrollPageUp
+            | ActionId::ScrollPageDown
+            | ActionId::ScrollToTop
+            | ActionId::ScrollToBottom
+            | ActionId::JumpToPreviousPrompt
+            | ActionId::JumpToNextPrompt => "Search & Copy",
+
+            ActionId::IncreaseFontSize
+            | ActionId::DecreaseFontSize
+            | ActionId::ResetFontSize
+            | ActionId::OpenSettings
+            | ActionId::ReloadConfig
+            | ActionId::ToggleStatusBar
+            | ActionId::NewWindow
+            | ActionId::ToggleFloating
+            | ActionId::SendLiteralNext
+            | ActionId::CommandPalette
+            | ActionId::KeyboardShortcuts
+            | ActionId::Workspaces
+            | ActionId::Quit => "Window & Tools",
+        }
+    }
+
+    /// Plain-language explanation of what this action does.
+    pub const fn description(self) -> &'static str {
+        match self {
+            ActionId::NewTab => {
+                "Open a new tab inheriting the active pane's current working directory."
+            }
+            ActionId::CloseTab => {
+                "Close the active tab and its panes (prompts first when a process is running)."
+            }
+            ActionId::RenameTab => {
+                "Set a custom label on the active tab; submit an empty name to revert to live folder title."
+            }
+            ActionId::NextTab => "Switch to the next tab in the current workspace or float.",
+            ActionId::PreviousTab => {
+                "Switch to the previous tab in the current workspace or float."
+            }
+            ActionId::MoveTabLeft => "Move the active tab one slot to the left.",
+            ActionId::MoveTabRight => "Move the active tab one slot to the right.",
+            ActionId::Tab1 => "Jump directly to tab 1.",
+            ActionId::Tab2 => "Jump directly to tab 2.",
+            ActionId::Tab3 => "Jump directly to tab 3.",
+            ActionId::Tab4 => "Jump directly to tab 4.",
+            ActionId::Tab5 => "Jump directly to tab 5.",
+            ActionId::Tab6 => "Jump directly to tab 6.",
+            ActionId::Tab7 => "Jump directly to tab 7.",
+            ActionId::Tab8 => "Jump directly to tab 8.",
+            ActionId::Tab9 => "Jump directly to tab 9.",
+            ActionId::NewSplitHorizontal => {
+                "Split the focused pane horizontally (top and bottom) in the same directory."
+            }
+            ActionId::NewSplitVertical => {
+                "Split the focused pane vertically (side by side) in the same directory."
+            }
+            ActionId::ClosePane => {
+                "Close the focused pane, or close the tab if it is the last remaining pane."
+            }
+            ActionId::FocusLeft => "Move keyboard focus to the pane on the left.",
+            ActionId::FocusRight => "Move keyboard focus to the pane on the right.",
+            ActionId::FocusUp => "Move keyboard focus to the pane above.",
+            ActionId::FocusDown => "Move keyboard focus to the pane below.",
+            ActionId::ResizeLeft => "Nudge the split divider left by 2%.",
+            ActionId::ResizeRight => "Nudge the split divider right by 2%.",
+            ActionId::ResizeUp => "Nudge the split divider up by 2%.",
+            ActionId::ResizeDown => "Nudge the split divider down by 2%.",
+            ActionId::EqualizeSplits => "Reset all split dividers in the active tab to 50%.",
+            ActionId::ToggleZoom => {
+                "Temporarily expand the focused pane to fill the tab, or restore the layout."
+            }
+            ActionId::IncreaseFontSize => "Increase terminal font size by 0.5 px live.",
+            ActionId::DecreaseFontSize => "Decrease terminal font size by 0.5 px live.",
+            ActionId::ResetFontSize => "Reset terminal font size back to the configured value.",
+            ActionId::Search => {
+                "Search the full scrollback buffer (Alt+C toggles case, Alt+R toggles regex)."
+            }
+            ActionId::SearchNext => "Jump to the next search match and center it in view.",
+            ActionId::SearchPrevious => "Jump to the previous search match and center it in view.",
+            ActionId::Copy => "Copy the current text selection to the system clipboard.",
+            ActionId::Paste => {
+                "Paste clipboard text (or save clipboard image to a temp file and insert its path)."
+            }
+            ActionId::ScrollPageUp => "Scroll the viewport up one screen page into scrollback.",
+            ActionId::ScrollPageDown => {
+                "Scroll the viewport down one screen page toward the prompt."
+            }
+            ActionId::ScrollToTop => "Jump to the oldest line kept in scrollback history.",
+            ActionId::ScrollToBottom => "Jump back to the bottom at the live prompt.",
+            ActionId::JumpToPreviousPrompt => {
+                "Jump up to the previous shell prompt using OSC 133 marks."
+            }
+            ActionId::JumpToNextPrompt => "Jump down to the next shell prompt using OSC 133 marks.",
+            ActionId::OpenSettings => "Open the graphical settings panel and theme color editor.",
+            ActionId::ReloadConfig => "Reload config.toml and custom themes from disk immediately.",
+            ActionId::ToggleStatusBar => {
+                "Show or hide the bottom status bar and save the preference."
+            }
+            ActionId::NewWindow => "Open another AstraTerm OS window in the same process.",
+            ActionId::ToggleFloating => {
+                "Create, show or hide the floating terminal overlay while keeping its shell alive."
+            }
+            ActionId::SendLiteralNext => {
+                "Bypass application shortcuts for the next keypress and send it straight to the PTY."
+            }
+            ActionId::CommandPalette => {
+                "Open the fuzzy palette to run actions, switch tabs, launch profiles or switch themes."
+            }
+            ActionId::CopyMode => {
+                "Enter vi-style keyboard copy mode (hjkl, w/b/e, gg/G, v/V/Ctrl+V, /, y) over scrollback."
+            }
+            ActionId::QuickHints => {
+                "Show keyboard hint badges on visible URLs, OSC 8 links, paths and git hashes."
+            }
+            ActionId::SwapPaneNext => "Swap the focused pane with the next pane in layout order.",
+            ActionId::SwapPanePrevious => {
+                "Swap the focused pane with the previous pane in layout order."
+            }
+            ActionId::MovePaneToNewTab => {
+                "Detach the focused pane from its split (or float) and promote it to its own tab."
+            }
+            ActionId::TogglePaneFloating => {
+                "Move the focused pane between the main workspace and the floating terminal."
+            }
+            ActionId::ToggleBroadcast => {
+                "Mirror all typed keys and pastes to every pane in the active tab."
+            }
+            ActionId::KeyboardShortcuts => {
+                "Open this floating shortcuts reference where you can inspect and rebind every chord."
+            }
+            ActionId::Workspaces => "Save, switch, list or delete named multi-window workspaces.",
+            ActionId::Quit => "Close all windows and quit AstraTerm cleanly.",
+        }
+    }
 }
 
 impl fmt::Display for ActionId {
@@ -683,6 +867,7 @@ pub fn default_keybindings() -> BTreeMap<String, String> {
         (MovePaneToNewTab, "ctrl+shift+m"),
         (TogglePaneFloating, "ctrl+shift+alt+f"),
         (ToggleBroadcast, "ctrl+shift+b"),
+        (KeyboardShortcuts, "ctrl+alt+k"),
         (Workspaces, "ctrl+alt+w"),
         (Quit, "ctrl+shift+q"),
     ];
@@ -722,6 +907,10 @@ impl Keymap {
                 ));
                 continue;
             };
+            let trimmed = value.trim();
+            if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("none") {
+                continue;
+            }
             match parse_chord_list(value) {
                 Ok(chords) => {
                     for chord in chords {
@@ -950,6 +1139,22 @@ mod tests {
     }
 
     #[test]
+    fn default_keybindings_have_no_conflicts_or_invalid_chords() {
+        let defaults = default_keybindings();
+        let keymap = Keymap::build(&defaults);
+        assert!(
+            keymap.invalid().is_empty(),
+            "invalid defaults: {:?}",
+            keymap.invalid()
+        );
+        assert!(
+            keymap.conflicts().is_empty(),
+            "conflicting defaults: {:?}",
+            keymap.conflicts()
+        );
+    }
+
+    #[test]
     fn new_high_priority_actions_bind_and_round_trip() {
         let keymap = Keymap::build(&default_keybindings());
         let cases = [
@@ -977,6 +1182,11 @@ mod tests {
                 ActionId::ToggleBroadcast,
                 "toggle-broadcast",
             ),
+            (
+                "ctrl+alt+k",
+                ActionId::KeyboardShortcuts,
+                "keyboard-shortcuts",
+            ),
             ("ctrl+alt+w", ActionId::Workspaces, "workspaces"),
         ];
         for (chord, action, name) in cases {
@@ -988,5 +1198,24 @@ mod tests {
             assert_eq!(action.as_str(), name);
             assert_eq!(name.parse::<ActionId>().unwrap(), action);
         }
+    }
+
+    #[test]
+    fn every_action_has_category_and_description_and_none_unbinds_cleanly() {
+        for action in ActionId::ALL {
+            assert!(!action.category().is_empty(), "{action} missing category");
+            assert!(
+                !action.description().is_empty(),
+                "{action} missing description"
+            );
+        }
+
+        let mut raw = default_keybindings();
+        raw.insert("rename-tab".to_owned(), "none".to_owned());
+        raw.insert("quit".to_owned(), String::new());
+        let keymap = Keymap::build(&raw);
+        assert!(keymap.invalid().is_empty(), "{:?}", keymap.invalid());
+        assert_eq!(keymap.action_for(&"ctrl+shift+r".parse().unwrap()), None);
+        assert_eq!(keymap.action_for(&"ctrl+shift+q".parse().unwrap()), None);
     }
 }

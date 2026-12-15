@@ -37,9 +37,19 @@ const HEADER: &str = "\
 ";
 
 /// Serializes a configuration to canonical TOML text.
+///
+/// Any action missing from `config.keys` is serialized explicitly as `"none"`
+/// so unbinding a shortcut survives a save/reload cycle cleanly.
 pub fn to_toml_string(config: &Config) -> Result<String, WriteError> {
-    let body =
-        toml::to_string_pretty(config).map_err(|error| WriteError::Serialize(error.to_string()))?;
+    let mut normalized = config.clone();
+    for action in crate::keys::ActionId::ALL {
+        normalized
+            .keys
+            .entry(action.as_str().to_owned())
+            .or_insert_with(|| "none".to_owned());
+    }
+    let body = toml::to_string_pretty(&normalized)
+        .map_err(|error| WriteError::Serialize(error.to_string()))?;
     Ok(format!("{HEADER}\n{body}"))
 }
 
@@ -143,5 +153,19 @@ mod tests {
         let loaded = crate::loader::load_file(&path).unwrap();
         assert_eq!(loaded.config.font.size, 15.5);
         assert_eq!(loaded.config.terminal.scrollback_lines, 5000);
+    }
+
+    #[test]
+    fn unbound_actions_serialize_as_none_and_stay_unbound_on_reload() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let mut config = Config::default();
+        config.keys.remove("rename-tab");
+        save(&config, &path).unwrap();
+        let raw = std::fs::read_to_string(&path).unwrap();
+        assert!(raw.contains("rename-tab = \"none\""));
+        let loaded = crate::loader::load_file(&path).unwrap();
+        assert!(!loaded.config.keys.contains_key("rename-tab"));
+        assert_eq!(loaded.config, config);
     }
 }

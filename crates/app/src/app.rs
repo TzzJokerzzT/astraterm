@@ -50,6 +50,7 @@ use crate::palette::{
 };
 use crate::paste;
 use crate::prefs::{FONT_SIZE_STEP, Preferences, next_font_size};
+use crate::shortcuts::{ShortcutsMode, ShortcutsMutation, ShortcutsOverlay};
 use crate::ui::{
     ClickInfo, ConfirmDialog, DragState, ExitCleanup, Floating, FloatingPress, Overlay,
     PendingAction, RenameOverlay, SessionImages, WindowUi, closes_floating, divider_drag_at,
@@ -1629,6 +1630,7 @@ impl Application {
             AppCommand::OpenCommandPalette => self.open_command_palette(window_id),
             AppCommand::EnterCopyMode => self.enter_copy_mode(window_id),
             AppCommand::OpenQuickHints => self.open_quick_hints(window_id),
+            AppCommand::OpenKeyboardShortcuts => self.open_keyboard_shortcuts(window_id),
             AppCommand::OpenWorkspaces => self.open_workspaces_overlay(window_id),
         }
 
@@ -3183,6 +3185,7 @@ impl Application {
             Overlay::Palette(_) => 5,
             Overlay::CopyMode(_) => 6,
             Overlay::Hints(_) => 7,
+            Overlay::Shortcuts(_) => 8,
             Overlay::Workspaces(_) => 9,
         });
         match overlay {
@@ -3193,6 +3196,7 @@ impl Application {
             Some(5) => self.handle_palette_key(event_loop, window_id, event),
             Some(6) => self.handle_copy_mode_key(window_id, event),
             Some(7) => self.handle_hints_key(window_id, event),
+            Some(8) => self.handle_shortcuts_key(window_id, event),
             Some(9) => self.handle_workspaces_key(event_loop, window_id, event),
             _ => self.handle_terminal_key(event_loop, window_id, event),
         }
@@ -3941,6 +3945,262 @@ impl Application {
         }
     }
 
+    fn open_keyboard_shortcuts(&mut self, window_id: WinitWindowId) {
+        let keys_map = self.config.config().keys.clone();
+        self.with_window(window_id, |ui| {
+            let mut overlay = ShortcutsOverlay::new(&keys_map);
+            let rows = crate::ui::shortcuts_visible_rows(ui.size, ui.metrics);
+            overlay.set_visible_rows(rows);
+            ui.overlay = Overlay::Shortcuts(overlay);
+            ui.window.request_redraw();
+        });
+    }
+
+    fn handle_shortcuts_key(&mut self, window_id: WinitWindowId, event: &winit::event::KeyEvent) {
+        use winit::keyboard::{Key, NamedKey as WK};
+
+        let is_recording = self.windows.get(&window_id).is_some_and(|ui| {
+            matches!(
+                ui.overlay,
+                Overlay::Shortcuts(ShortcutsOverlay {
+                    mode: ShortcutsMode::Recording { .. },
+                    ..
+                })
+            )
+        });
+
+        if is_recording {
+            let no_mods = !self.mods.control_key()
+                && !self.mods.alt_key()
+                && !self.mods.shift_key()
+                && !self.mods.super_key();
+            if no_mods && matches!(event.logical_key, Key::Named(WK::Escape)) {
+                self.with_window(window_id, |ui| {
+                    if let Overlay::Shortcuts(shortcuts) = &mut ui.overlay {
+                        shortcuts.cancel_recording();
+                    }
+                    ui.window.request_redraw();
+                });
+                return;
+            }
+            if no_mods && matches!(event.logical_key, Key::Named(WK::Backspace)) {
+                let mutation = self
+                    .with_window(window_id, |ui| {
+                        let Overlay::Shortcuts(shortcuts) = &mut ui.overlay else {
+                            return None;
+                        };
+                        let action = match shortcuts.mode {
+                            ShortcutsMode::Recording { action, .. } => Some(action),
+                            ShortcutsMode::Browse => None,
+                        };
+                        shortcuts.cancel_recording();
+                        ui.window.request_redraw();
+                        action.map(|action| ShortcutsMutation::Unbind { action })
+                    })
+                    .flatten();
+                if let Some(mutation) = mutation {
+                    self.apply_shortcuts_mutation(window_id, mutation);
+                }
+                return;
+            }
+            let Some(chord) = keys::chord_of(event, self.mods) else {
+                return;
+            };
+            let mutation = self
+                .with_window(window_id, |ui| {
+                    let Overlay::Shortcuts(shortcuts) = &mut ui.overlay else {
+                        return None;
+                    };
+                    let mutation = shortcuts.record_chord(chord);
+                    ui.window.request_redraw();
+                    mutation
+                })
+                .flatten();
+            if let Some(mutation) = mutation {
+                self.apply_shortcuts_mutation(window_id, mutation);
+            }
+            return;
+        }
+
+        enum BrowseKey {
+            CloseOrClear,
+            Record,
+            Unbind,
+            ResetAction,
+            ResetAll,
+            Move(i32),
+            JumpTop,
+            JumpBottom,
+            ClearFilter,
+            Backspace,
+            Char(char),
+        }
+
+        let alt_not_altgr = self.mods.alt_key()
+            && !self.mods.control_key()
+            && !keys::altgr_composition_of(event, self.mods);
+        let key = match &event.logical_key {
+            Key::Named(WK::Escape) => BrowseKey::CloseOrClear,
+            Key::Named(WK::Enter) => BrowseKey::Record,
+            Key::Named(WK::Delete) => BrowseKey::Unbind,
+            Key::Named(WK::ArrowUp) => BrowseKey::Move(-1),
+            Key::Named(WK::ArrowDown) => BrowseKey::Move(1),
+            Key::Named(WK::PageUp) => BrowseKey::Move(-8),
+            Key::Named(WK::PageDown) => BrowseKey::Move(8),
+            Key::Named(WK::Home) => BrowseKey::JumpTop,
+            Key::Named(WK::End) => BrowseKey::JumpBottom,
+            Key::Named(WK::Backspace) => BrowseKey::Backspace,
+            Key::Named(WK::Space) if !self.mods.control_key() && !alt_not_altgr => {
+                BrowseKey::Char(' ')
+            }
+            Key::Character(text) => {
+                let Some(ch) = text.chars().next() else {
+                    return;
+                };
+                if self.mods.control_key() {
+                    match ch.to_ascii_lowercase() {
+                        'r' if self.mods.shift_key() => BrowseKey::ResetAll,
+                        'r' => BrowseKey::ResetAction,
+                        'x' => BrowseKey::Unbind,
+                        'u' => BrowseKey::ClearFilter,
+                        'p' | 'k' => BrowseKey::Move(-1),
+                        'n' | 'j' => BrowseKey::Move(1),
+                        _ => return,
+                    }
+                } else if alt_not_altgr {
+                    return;
+                } else {
+                    BrowseKey::Char(ch)
+                }
+            }
+            _ => return,
+        };
+
+        let mutation = self
+            .with_window(window_id, |ui| {
+                let Overlay::Shortcuts(shortcuts) = &mut ui.overlay else {
+                    return None;
+                };
+                let visible = shortcuts.visible_rows;
+                let mut result = None;
+                match key {
+                    BrowseKey::CloseOrClear => {
+                        if !shortcuts.query.is_empty() {
+                            shortcuts.clear_filter();
+                        } else {
+                            ui.overlay = Overlay::None;
+                        }
+                    }
+                    BrowseKey::Record => {
+                        shortcuts.start_recording();
+                    }
+                    BrowseKey::Unbind => {
+                        if let Some(row) = shortcuts.selected_row() {
+                            result = Some(ShortcutsMutation::Unbind { action: row.action });
+                        }
+                    }
+                    BrowseKey::ResetAction => {
+                        if let Some(row) = shortcuts.selected_row() {
+                            result = Some(ShortcutsMutation::ResetAction { action: row.action });
+                        }
+                    }
+                    BrowseKey::ResetAll => {
+                        result = Some(ShortcutsMutation::ResetAll);
+                    }
+                    BrowseKey::Move(delta) => shortcuts.move_selection(delta, visible),
+                    BrowseKey::JumpTop => shortcuts.jump_top(),
+                    BrowseKey::JumpBottom => shortcuts.jump_bottom(),
+                    BrowseKey::ClearFilter => shortcuts.clear_filter(),
+                    BrowseKey::Backspace => shortcuts.pop_filter(),
+                    BrowseKey::Char(ch) => shortcuts.push_filter(ch),
+                }
+                ui.window.request_redraw();
+                result
+            })
+            .flatten();
+
+        if let Some(mutation) = mutation {
+            self.apply_shortcuts_mutation(window_id, mutation);
+        }
+    }
+
+    fn apply_shortcuts_mutation(&mut self, window_id: WinitWindowId, mutation: ShortcutsMutation) {
+        let notice = match &mutation {
+            ShortcutsMutation::SetBinding {
+                action,
+                chord,
+                unbind_conflict,
+            } => match unbind_conflict {
+                Some(conflict) => format!(
+                    "Saved `{}` -> {chord} (unbound `{}`)",
+                    action.label(),
+                    conflict.label()
+                ),
+                None => format!("Saved `{}` -> {chord}", action.label()),
+            },
+            ShortcutsMutation::Unbind { action } => {
+                format!("Unbound `{}`", action.label())
+            }
+            ShortcutsMutation::ResetAction { action } => {
+                format!("Reset `{}` to default", action.label())
+            }
+            ShortcutsMutation::ResetAll => "Reset all shortcuts to defaults".to_owned(),
+        };
+
+        let result = self.config.update(|config| match mutation {
+            ShortcutsMutation::SetBinding {
+                action,
+                chord,
+                unbind_conflict,
+            } => {
+                config.keys.insert(action.as_str().to_owned(), chord);
+                if let Some(other) = unbind_conflict {
+                    config.keys.remove(other.as_str());
+                }
+            }
+            ShortcutsMutation::Unbind { action } => {
+                config.keys.remove(action.as_str());
+            }
+            ShortcutsMutation::ResetAction { action } => {
+                let defaults = astraterm_config::keys::default_keybindings();
+                if let Some(chord) = defaults.get(action.as_str()) {
+                    config
+                        .keys
+                        .insert(action.as_str().to_owned(), chord.clone());
+                } else {
+                    config.keys.remove(action.as_str());
+                }
+            }
+            ShortcutsMutation::ResetAll => {
+                config.keys = astraterm_config::keys::default_keybindings();
+            }
+        });
+
+        match result {
+            Ok(_) => {
+                self.apply_config();
+                let updated_keys = self.config.config().keys.clone();
+                self.with_window(window_id, |ui| {
+                    if let Overlay::Shortcuts(shortcuts) = &mut ui.overlay {
+                        shortcuts.sync_keys(&updated_keys);
+                        shortcuts.notice = Some((notice.clone(), false));
+                    }
+                    ui.window.request_redraw();
+                });
+                self.announce_feedback(Some(window_id), "AstraTerm", notice);
+            }
+            Err(error) => {
+                let message = format!("Could not save shortcut: {error}");
+                self.with_window(window_id, |ui| {
+                    if let Overlay::Shortcuts(shortcuts) = &mut ui.overlay {
+                        shortcuts.notice = Some((message, true));
+                    }
+                    ui.window.request_redraw();
+                });
+            }
+        }
+    }
+
     fn handle_settings_key(&mut self, window_id: WinitWindowId, event: &winit::event::KeyEvent) {
         use winit::keyboard::{Key, NamedKey as WK};
         let key = match &event.logical_key {
@@ -4603,6 +4863,7 @@ impl Application {
                 | Overlay::Palette(_)
                 | Overlay::CopyMode(_)
                 | Overlay::Hints(_)
+                | Overlay::Shortcuts(_)
                 | Overlay::Workspaces(_)
         ) {
             return;

@@ -127,6 +127,7 @@ pub enum AppCommand {
     MovePaneToNewTab,
     TogglePaneFloating,
     ToggleBroadcast,
+    OpenKeyboardShortcuts,
     OpenWorkspaces,
     Quit,
 }

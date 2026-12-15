@@ -38,6 +38,7 @@ use crate::copy_mode::CopyModeState;
 use crate::hints::HintsOverlay;
 use crate::ime::{self, CursorCell};
 use crate::palette::{PaletteOverlay, VISIBLE_ROWS as PALETTE_VISIBLE_ROWS};
+use crate::shortcuts::{ShortcutsMode, ShortcutsOverlay};
 use crate::workspaces::{
     VISIBLE_ROWS as WORKSPACES_VISIBLE_ROWS, WorkspacesMode, WorkspacesOverlay,
 };
@@ -218,6 +219,7 @@ pub enum Overlay {
     Palette(PaletteOverlay),
     CopyMode(CopyModeState),
     Hints(HintsOverlay),
+    Shortcuts(ShortcutsOverlay),
     Workspaces(WorkspacesOverlay),
 }
 
@@ -263,6 +265,9 @@ impl std::fmt::Debug for Overlay {
             Overlay::Palette(palette) => write!(f, "Overlay::Palette({:?})", palette.query),
             Overlay::CopyMode(cm) => write!(f, "Overlay::CopyMode({:?})", cm.mode),
             Overlay::Hints(hints) => write!(f, "Overlay::Hints({})", hints.hints.len()),
+            Overlay::Shortcuts(shortcuts) => {
+                write!(f, "Overlay::Shortcuts({:?})", shortcuts.query)
+            }
             Overlay::Workspaces(ws) => write!(f, "Overlay::Workspaces({:?})", ws.query),
         }
     }
@@ -951,7 +956,9 @@ impl WindowUi {
         self.renderer.resize(size);
         self.size = Size::new(size.width.max(1), size.height.max(1));
         self.metrics = self.renderer.cell_metrics();
-        if let Overlay::Workspaces(ws) = &mut self.overlay {
+        if let Overlay::Shortcuts(shortcuts) = &mut self.overlay {
+            shortcuts.set_visible_rows(shortcuts_visible_rows(self.size, self.metrics));
+        } else if let Overlay::Workspaces(ws) = &mut self.overlay {
             ws.set_visible_rows(WORKSPACES_VISIBLE_ROWS);
         }
         self.window.request_redraw();
@@ -2297,6 +2304,9 @@ impl WindowUi {
             Overlay::Hints(hints) => {
                 self.compose_hints_bar(scene, hints);
             }
+            Overlay::Shortcuts(shortcuts) => {
+                self.compose_shortcuts(scene, shortcuts);
+            }
             Overlay::Workspaces(ws) => {
                 self.compose_workspaces(scene, ws);
             }
@@ -2537,6 +2547,263 @@ impl WindowUi {
             "enter run  ·  ↑/↓ or ctrl+j/k select  ·  esc cancel".to_owned(),
             paint::rgba(self.theme.palette.tab_inactive_foreground, 1.0),
             rect,
+        ));
+    }
+
+    fn compose_shortcuts(&self, scene: &mut Scene, shortcuts: &ShortcutsOverlay) {
+        scene.push_quad(
+            Rect::new(0, 0, self.size.width, self.size.height),
+            self.theme.palette.background,
+            0.78,
+        );
+
+        let rect = shortcuts_card_rect(self.size);
+        let line_height = (self.metrics.height as f32 * 1.35).max(1.0) as u32;
+
+        scene.push_quad(rect, self.theme.palette.tab_bar_background, 0.99);
+        scene.push_quad(
+            Rect::new(rect.x, rect.y, rect.width, 2),
+            self.theme.palette.accent,
+            1.0,
+        );
+
+        let pad_x = rect.x + 16;
+        let inner_width = rect.width.saturating_sub(32);
+        let header_y = rect.y + 10;
+        let header_rect = Rect::new(pad_x, header_y, inner_width, line_height);
+
+        scene.push_text(TextItem::plain(
+            1_900_000,
+            (pad_x as f32, header_y as f32),
+            "Keyboard Shortcuts".to_owned(),
+            paint::rgba(self.theme.palette.accent, 1.0),
+            header_rect,
+        ));
+        let count_text = format!("{}/{}", shortcuts.filtered.len(), shortcuts.rows.len());
+        let count_width = count_text.chars().count() as f32 * self.metrics.width;
+        scene.push_text(TextItem::plain(
+            1_900_001,
+            (
+                (rect.right() as f32 - 16.0 - count_width).max(pad_x as f32),
+                header_y as f32,
+            ),
+            count_text,
+            paint::rgba(self.theme.palette.tab_inactive_foreground, 1.0),
+            header_rect,
+        ));
+
+        let filter_y = header_y + line_height as i32 + 2;
+        let filter_rect = Rect::new(pad_x, filter_y, inner_width, line_height);
+        let filter_text = if shortcuts.query.is_empty() {
+            "filter: type to search actions, descriptions or chords…".to_owned()
+        } else {
+            format!("filter: {}▏", shortcuts.query)
+        };
+        let filter_color = if shortcuts.query.is_empty() {
+            self.theme.palette.tab_inactive_foreground
+        } else {
+            self.theme.palette.tab_active_foreground
+        };
+        scene.push_text(TextItem::plain(
+            1_900_002,
+            (pad_x as f32, filter_y as f32),
+            self.fit_label(&filter_text, inner_width),
+            paint::rgba(filter_color, 1.0),
+            filter_rect,
+        ));
+
+        let banner_y = filter_y + line_height as i32;
+        let banner_rect = Rect::new(pad_x, banner_y, inner_width, line_height);
+        let (banner_text, banner_color) = match &shortcuts.mode {
+            ShortcutsMode::Recording { action, .. } => {
+                if let Some((msg, is_warn)) = &shortcuts.notice {
+                    let color = if *is_warn {
+                        BROADCAST_ACCENT
+                    } else {
+                        self.theme.palette.accent
+                    };
+                    (msg.clone(), color)
+                } else {
+                    (
+                        format!(
+                            "Press new key combination for `{}` (Backspace unbinds · Esc cancels)",
+                            action.label()
+                        ),
+                        self.theme.palette.accent,
+                    )
+                }
+            }
+            ShortcutsMode::Browse => match &shortcuts.notice {
+                Some((msg, true)) => (msg.clone(), astraterm_config::Rgb::new(0xe0, 0x6c, 0x75)),
+                Some((msg, false)) => (msg.clone(), self.theme.palette.accent),
+                None => (
+                    "Enter records a new key chord · Type anything to filter".to_owned(),
+                    self.theme.palette.tab_inactive_foreground,
+                ),
+            },
+        };
+        scene.push_text(TextItem::plain(
+            1_900_003,
+            (pad_x as f32, banner_y as f32),
+            self.fit_label(&banner_text, inner_width),
+            paint::rgba(banner_color, 1.0),
+            banner_rect,
+        ));
+
+        let sep_top_y = banner_y + line_height as i32 + 2;
+        scene.push_quad(
+            Rect::new(rect.x + 8, sep_top_y, rect.width.saturating_sub(16), 1),
+            self.theme.palette.pane_border,
+            1.0,
+        );
+
+        let bottom_reserved = line_height as i32 * 3 + 22;
+        let list_top = sep_top_y + 6;
+        let list_bottom = rect.bottom() - bottom_reserved;
+        let visible = shortcuts_visible_rows_for(rect.height, line_height).clamp(1, 32);
+
+        let recording_action = match &shortcuts.mode {
+            ShortcutsMode::Recording { action, .. } => Some(*action),
+            ShortcutsMode::Browse => None,
+        };
+
+        if shortcuts.filtered.is_empty() {
+            scene.push_text(TextItem::plain(
+                1_900_007,
+                (pad_x as f32, list_top as f32),
+                "No shortcuts match the current filter".to_owned(),
+                paint::rgba(self.theme.palette.tab_inactive_foreground, 1.0),
+                rect,
+            ));
+        } else {
+            for (slot, &row_idx) in shortcuts
+                .filtered
+                .iter()
+                .enumerate()
+                .skip(shortcuts.scroll)
+                .take(visible)
+            {
+                let display_row = slot - shortcuts.scroll;
+                let y = list_top + display_row as i32 * line_height as i32;
+                if y + line_height as i32 > list_bottom {
+                    break;
+                }
+                let row = &shortcuts.rows[row_idx];
+                let is_selected = slot == shortcuts.selected;
+                let row_rect = Rect::new(rect.x + 8, y, rect.width.saturating_sub(16), line_height);
+
+                if is_selected {
+                    scene.push_quad(row_rect, self.theme.palette.tab_active_background, 1.0);
+                    scene.push_quad(
+                        Rect::new(row_rect.x, row_rect.y, TAB_INDICATOR_WIDTH, row_rect.height),
+                        self.theme.palette.accent,
+                        1.0,
+                    );
+                }
+
+                let chord_label = if recording_action == Some(row.action) {
+                    "[press keys…]".to_owned()
+                } else if row.current_chord.is_empty() {
+                    "(unbound)".to_owned()
+                } else {
+                    row.current_chord.clone()
+                };
+                let chord_width = chord_label.chars().count() as f32 * self.metrics.width;
+                let left_budget = (row_rect.width as f32 - chord_width - 36.0).max(0.0) as u32;
+                let custom_mark = if row.is_custom { " *" } else { "" };
+                let left_label = format!("[{}] {}{}", row.category, row.label, custom_mark);
+                let text_color = if is_selected {
+                    self.theme.palette.tab_active_foreground
+                } else {
+                    self.theme.palette.foreground
+                };
+                let text_y =
+                    y as f32 + (line_height.saturating_sub(self.metrics.height) / 2) as f32;
+                scene.push_text(TextItem::plain(
+                    1_900_100 + display_row as u64,
+                    ((row_rect.x + 10) as f32, text_y),
+                    self.fit_label(&left_label, left_budget),
+                    paint::rgba(text_color, 1.0),
+                    row_rect,
+                ));
+
+                let chord_color = if recording_action == Some(row.action) {
+                    BROADCAST_ACCENT
+                } else if row.is_custom || is_selected {
+                    self.theme.palette.accent
+                } else {
+                    self.theme.palette.tab_inactive_foreground
+                };
+                scene.push_text(TextItem::plain(
+                    1_901_000 + display_row as u64,
+                    (
+                        (row_rect.right() as f32 - chord_width - 10.0)
+                            .max((row_rect.x + 10) as f32),
+                        text_y,
+                    ),
+                    chord_label,
+                    paint::rgba(chord_color, 1.0),
+                    row_rect,
+                ));
+            }
+        }
+
+        let sep_bot_y = rect.bottom() - bottom_reserved + 2;
+        scene.push_quad(
+            Rect::new(rect.x + 8, sep_bot_y, rect.width.saturating_sub(16), 1),
+            self.theme.palette.pane_border,
+            1.0,
+        );
+
+        let desc_y = sep_bot_y + 6;
+        let meta_y = desc_y + line_height as i32;
+        let footer_y = meta_y + line_height as i32 + 2;
+        let detail_rect = Rect::new(pad_x, desc_y, inner_width, line_height * 3);
+
+        if let Some(row) = shortcuts.selected_row() {
+            scene.push_text(TextItem::plain(
+                1_900_004,
+                (pad_x as f32, desc_y as f32),
+                self.fit_label(row.description, inner_width),
+                paint::rgba(self.theme.palette.foreground, 1.0),
+                detail_rect,
+            ));
+            let default_label = if row.default_chord.is_empty() {
+                "none"
+            } else {
+                &row.default_chord
+            };
+            let meta = if row.is_custom {
+                format!(
+                    "[keys] {}  ·  default: {}  ·  customized",
+                    row.action.as_str(),
+                    default_label
+                )
+            } else {
+                format!(
+                    "[keys] {}  ·  default: {}",
+                    row.action.as_str(),
+                    default_label
+                )
+            };
+            scene.push_text(TextItem::plain(
+                1_900_005,
+                (pad_x as f32, meta_y as f32),
+                self.fit_label(&meta, inner_width),
+                paint::rgba(self.theme.palette.tab_inactive_foreground, 1.0),
+                detail_rect,
+            ));
+        }
+
+        scene.push_text(TextItem::plain(
+            1_900_006,
+            (pad_x as f32, footer_y as f32),
+            self.fit_label(
+                "Enter record · Del unbind · Ctrl+R reset · Ctrl+Shift+R reset all · ↑/↓ move · Esc close",
+                inner_width,
+            ),
+            paint::rgba(self.theme.palette.tab_inactive_foreground, 1.0),
+            detail_rect,
         ));
     }
 
@@ -2880,6 +3147,29 @@ impl WindowUi {
         self.cursor_phase = !self.cursor_phase;
         self.window.request_redraw();
     }
+}
+
+fn shortcuts_card_rect(size: Size) -> Rect {
+    let width = (size.width as f32 * 0.78).clamp(580.0, 1100.0) as u32;
+    let height = (size.height as f32 * 0.84).clamp(400.0, 920.0) as u32;
+    Rect::new(
+        (size.width.saturating_sub(width) / 2) as i32,
+        (size.height.saturating_sub(height) / 2) as i32,
+        width,
+        height,
+    )
+}
+
+fn shortcuts_visible_rows_for(card_height: u32, line_height: u32) -> usize {
+    let reserved = 10 + line_height * 6 + 32;
+    (card_height.saturating_sub(reserved) / line_height.max(1)) as usize
+}
+
+/// Number of shortcut rows that fit comfortably inside the floating shortcuts card.
+pub fn shortcuts_visible_rows(size: Size, metrics: CellMetrics) -> usize {
+    let card = shortcuts_card_rect(size);
+    let line_height = (metrics.height as f32 * 1.35).max(1.0) as u32;
+    shortcuts_visible_rows_for(card.height, line_height).clamp(4, 32)
 }
 
 /// Pushes the instructions that paint one composition at the cursor (S4).

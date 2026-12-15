@@ -18,6 +18,7 @@ mod palette;
 mod paste;
 mod prefs;
 mod prompt;
+mod shortcuts;
 mod ui;
 mod word;
 mod workspaces;

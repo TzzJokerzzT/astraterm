@@ -698,7 +698,7 @@ impl SettingsPanel {
         if rows.is_empty() {
             let note = match self.section {
                 Section::Keyboard => {
-                    "  Shortcuts are edited in [keys] of the TOML file; see docs/CONFIGURATION.md."
+                    "  Press Ctrl+Alt+K for the floating shortcuts editor, or edit [keys] in config.toml."
                 }
                 Section::Profiles => "  Profiles are edited in [[profiles]] of the TOML file.",
                 _ => "  No settings match the filter.",
@@ -1005,7 +1005,10 @@ mod tests {
         );
 
         panel.handle_key(PanelKey::Right);
-        assert_eq!(panel.draft().terminal.bell, astraterm_config::BellMode::Audible);
+        assert_eq!(
+            panel.draft().terminal.bell,
+            astraterm_config::BellMode::Audible
+        );
         assert!(
             !panel.needs_restart(),
             "the bell is read when a BEL arrives, so no new session is needed"
