@@ -6,6 +6,7 @@
 //! that several windows can share one manager.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -20,7 +21,8 @@ use astraterm_platform::system::SystemSnapshot;
 use astraterm_renderer::Renderer;
 use astraterm_renderer::paint::{self, ImageItem, ImagePixels, PaintOptions, Scene, TextItem};
 use astraterm_session::SessionManager;
-use astraterm_settings_ui::panel::{PanelStyle, SettingsPanel};
+use astraterm_settings_ui::panel::{ColorModel, PanelStyle, Section, SettingsPanel};
+use astraterm_settings_ui::{PaletteEntry, PaletteGroup};
 use astraterm_terminal::image::{
     ImagePlacement, ImageProtocol, ImageStore, SourceRect, VirtualPlacement,
 };
@@ -658,6 +660,14 @@ pub fn pane_shows_border(floating: bool, panes: usize) -> bool {
     floating || panes > 1
 }
 
+/// Active drag target inside the Colours & themes visual colour picker.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ColorDragTarget {
+    SvSquare,
+    HueBar,
+    Channel(usize),
+}
+
 /// Pointer drag in progress.
 #[derive(Clone, Debug)]
 pub enum DragState {
@@ -674,6 +684,8 @@ pub enum DragState {
         extent: f64,
         applied: f32,
     },
+    /// Interactive colour picker drag (2D SV square, Hue bar, or channel slider).
+    ColorPicker(ColorDragTarget),
 }
 
 /// Reference to a split node (the workspace crate keeps the real identifier).
@@ -961,6 +973,8 @@ impl WindowUi {
             shortcuts.set_visible_rows(shortcuts_visible_rows(self.size, self.metrics));
         } else if let Overlay::Workspaces(ws) = &mut self.overlay {
             ws.set_visible_rows(WORKSPACES_VISIBLE_ROWS);
+        } else if let Overlay::Settings(panel) = &mut self.overlay {
+            panel.set_color_list_visible_rows(colors_visible_rows(self.size, self.metrics));
         }
         self.window.request_redraw();
     }
@@ -3026,6 +3040,11 @@ impl WindowUi {
         panel: &SettingsPanel,
         _sessions: &SessionManager,
     ) {
+        if panel.section == Section::Colors {
+            self.compose_colors_section(scene, panel);
+            return;
+        }
+
         // Dim the workspace behind the panel but keep it visible for context.
         scene.push_quad(
             Rect::new(0, 0, self.size.width, self.size.height),
@@ -3033,14 +3052,7 @@ impl WindowUi {
             0.86,
         );
 
-        let width = (self.size.width as f32 * 0.80).clamp(560.0, 1240.0) as u32;
-        let height = (self.size.height as f32 * 0.86).clamp(380.0, 1000.0) as u32;
-        let rect = Rect::new(
-            (self.size.width.saturating_sub(width) / 2) as i32,
-            (self.size.height.saturating_sub(height) / 2) as i32,
-            width,
-            height,
-        );
+        let rect = settings_card_rect(self.size);
         scene.push_quad(rect, self.theme.palette.tab_bar_background, 0.99);
         scene.push_quad(
             Rect::new(rect.x, rect.y, rect.width, 2),
@@ -3107,6 +3119,646 @@ impl WindowUi {
                 ));
             }
         }
+
+        self.compose_settings_feedback(scene);
+    }
+
+    fn compose_colors_section(&self, scene: &mut Scene, panel: &SettingsPanel) {
+        scene.push_quad(
+            Rect::new(0, 0, self.size.width, self.size.height),
+            self.theme.palette.background,
+            0.86,
+        );
+
+        let layout = ColorsLayout::build(self.size, self.metrics, panel);
+        let card = layout.card;
+        let palette = &self.theme.palette;
+        let edited = panel.palette();
+        let original = panel.original_palette();
+        let entry = panel.palette_entry();
+        let current_rgb = entry.get(edited);
+        let original_rgb = entry.get(original);
+
+        scene.push_quad(card, palette.tab_bar_background, 0.99);
+        draw_quad_outline(scene, card, palette.pane_border, 1.0);
+        scene.push_quad(
+            Rect::new(card.x, card.y, card.width, 2),
+            palette.accent,
+            1.0,
+        );
+
+        let mut next_id: u64 = 2_000_000;
+        macro_rules! push_text {
+            ($pos:expr, $text:expr, $color:expr, $clip:expr $(,)?) => {
+                scene.push_text(TextItem::plain(
+                    next_id,
+                    $pos,
+                    $text,
+                    paint::rgba($color, 1.0),
+                    $clip,
+                ));
+                next_id += 1;
+            };
+        }
+
+        // 1. Clickable section tabs strip.
+        for &(section, tab_rect) in &layout.tabs {
+            let active = section == Section::Colors;
+            if active {
+                scene.push_quad(
+                    Rect::new(tab_rect.x, tab_rect.bottom() - 2, tab_rect.width, 2),
+                    palette.accent,
+                    1.0,
+                );
+            }
+            let text_color = if active {
+                palette.accent
+            } else {
+                palette.tab_inactive_foreground
+            };
+            push_text!(
+                ((tab_rect.x + 6) as f32, (tab_rect.y + 2) as f32),
+                section.title().to_owned(),
+                text_color,
+                tab_rect,
+            );
+        }
+
+        scene.push_quad(
+            Rect::new(
+                card.x + 12,
+                layout.theme_bar.y - 6,
+                card.width.saturating_sub(24),
+                1,
+            ),
+            palette.pane_border,
+            1.0,
+        );
+
+        // 2. Theme switcher and Save / Reset actions.
+        if panel.is_editing_theme_name() {
+            let prompt_rect = layout.theme_bar;
+            scene.push_quad(prompt_rect, palette.tab_active_background, 1.0);
+            draw_quad_outline(scene, prompt_rect, palette.accent, 1.0);
+            let buf = panel.edit_buffer().unwrap_or("");
+            let msg = format!("Save custom theme as: {buf}▏   (Enter save · Esc cancel)");
+            push_text!(
+                (
+                    (prompt_rect.x + 10) as f32,
+                    centered_text_y(prompt_rect, self.metrics),
+                ),
+                self.fit_label(&msg, prompt_rect.width.saturating_sub(20)),
+                palette.accent,
+                prompt_rect,
+            );
+        } else {
+            let theme_y = centered_text_y(layout.theme_bar, self.metrics);
+            push_text!(
+                (layout.theme_bar.x as f32, theme_y),
+                "Theme:".to_owned(),
+                palette.tab_inactive_foreground,
+                layout.theme_bar,
+            );
+            draw_chip_button(
+                scene,
+                layout.theme_prev,
+                palette.tab_active_background,
+                palette.pane_border,
+            );
+            push_text!(
+                (
+                    (layout.theme_prev.x + 7) as f32,
+                    centered_text_y(layout.theme_prev, self.metrics),
+                ),
+                "<".to_owned(),
+                palette.foreground,
+                layout.theme_prev,
+            );
+            push_text!(
+                (
+                    (layout.theme_prev.right() + 8) as f32,
+                    centered_text_y(layout.theme_bar, self.metrics),
+                ),
+                self.fit_label(
+                    panel.active_theme_name(),
+                    (layout.theme_next.x - layout.theme_prev.right() - 16).max(20) as u32,
+                ),
+                palette.tab_active_foreground,
+                layout.theme_bar,
+            );
+            draw_chip_button(
+                scene,
+                layout.theme_next,
+                palette.tab_active_background,
+                palette.pane_border,
+            );
+            push_text!(
+                (
+                    (layout.theme_next.x + 7) as f32,
+                    centered_text_y(layout.theme_next, self.metrics),
+                ),
+                ">".to_owned(),
+                palette.foreground,
+                layout.theme_next,
+            );
+
+            draw_chip_button(
+                scene,
+                layout.save_theme_btn,
+                palette.tab_active_background,
+                palette.accent,
+            );
+            push_text!(
+                (
+                    (layout.save_theme_btn.x + 10) as f32,
+                    centered_text_y(layout.save_theme_btn, self.metrics),
+                ),
+                "Save custom theme".to_owned(),
+                palette.tab_active_foreground,
+                layout.save_theme_btn,
+            );
+            draw_chip_button(
+                scene,
+                layout.reset_theme_btn,
+                palette.tab_active_background,
+                palette.pane_border,
+            );
+            push_text!(
+                (
+                    (layout.reset_theme_btn.x + 10) as f32,
+                    centered_text_y(layout.reset_theme_btn, self.metrics),
+                ),
+                "Reset theme".to_owned(),
+                palette.foreground,
+                layout.reset_theme_btn,
+            );
+        }
+
+        scene.push_quad(
+            Rect::new(
+                card.x + 12,
+                layout.body_rect.y - 6,
+                card.width.saturating_sub(24),
+                1,
+            ),
+            palette.pane_border,
+            1.0,
+        );
+
+        // 3. Left column: scrollable list of all 29 theme colour fields.
+        for item in &layout.list_rows {
+            match item.kind {
+                ColorsListRowKind::Header(title) => {
+                    push_text!(
+                        (
+                            (item.rect.x + 4) as f32,
+                            centered_text_y(item.rect, self.metrics),
+                        ),
+                        title.to_owned(),
+                        palette.tab_inactive_foreground,
+                        item.rect,
+                    );
+                }
+                ColorsListRowKind::Entry(item_entry) => {
+                    let selected = item_entry == entry;
+                    if selected {
+                        scene.push_quad(item.rect, palette.tab_active_background, 1.0);
+                        scene.push_quad(
+                            Rect::new(
+                                item.rect.x,
+                                item.rect.y,
+                                TAB_INDICATOR_WIDTH,
+                                item.rect.height,
+                            ),
+                            palette.accent,
+                            1.0,
+                        );
+                    }
+                    let swatch_size = item.rect.height.saturating_sub(6).clamp(10, 18);
+                    let swatch_y = item.rect.y + ((item.rect.height - swatch_size) / 2) as i32;
+                    let swatch_rect =
+                        Rect::new(item.rect.x + 8, swatch_y, swatch_size, swatch_size);
+                    let entry_rgb = item_entry.get(edited);
+                    scene.push_quad(swatch_rect, entry_rgb, 1.0);
+                    draw_quad_outline(scene, swatch_rect, palette.pane_border, 1.0);
+
+                    let hex = entry_rgb.to_hex();
+                    let hex_w = (hex.chars().count() as f32 * self.metrics.width) as u32;
+                    let text_y = centered_text_y(item.rect, self.metrics);
+                    let label_x = swatch_rect.right() + 8;
+                    let label_budget = item
+                        .rect
+                        .width
+                        .saturating_sub((label_x - item.rect.x) as u32 + hex_w + 18);
+                    let label_color = if selected {
+                        palette.tab_active_foreground
+                    } else {
+                        palette.foreground
+                    };
+                    push_text!(
+                        (label_x as f32, text_y),
+                        self.fit_label(item_entry.label(), label_budget),
+                        label_color,
+                        item.rect,
+                    );
+                    let hex_color = if selected {
+                        palette.accent
+                    } else {
+                        palette.tab_inactive_foreground
+                    };
+                    push_text!(
+                        (
+                            (item.rect.right() - 12 - hex_w as i32).max(label_x) as f32,
+                            text_y
+                        ),
+                        hex,
+                        hex_color,
+                        item.rect,
+                    );
+                }
+            }
+        }
+
+        // Left column scrollbar track & thumb.
+        if layout.scrollbar.height > 8 {
+            scene.push_quad(layout.scrollbar, palette.background, 0.7);
+            let total = PaletteEntry::ALL.len() as f32;
+            let visible = panel.color_list_visible_rows().min(PaletteEntry::ALL.len()) as f32;
+            let scroll = panel.color_list_scroll() as f32;
+            let thumb_h = ((visible / total) * layout.scrollbar.height as f32)
+                .round()
+                .clamp(16.0, layout.scrollbar.height as f32) as u32;
+            let max_travel = layout.scrollbar.height.saturating_sub(thumb_h) as f32;
+            let max_scroll = (total - visible).max(1.0);
+            let thumb_y = layout.scrollbar.y + ((scroll / max_scroll) * max_travel).round() as i32;
+            scene.push_quad(
+                Rect::new(layout.scrollbar.x, thumb_y, layout.scrollbar.width, thumb_h),
+                palette.pane_border_focused,
+                0.85,
+            );
+        }
+
+        // Vertical column divider.
+        scene.push_quad(layout.divider, palette.pane_border, 1.0);
+
+        // 4. Right column: 2D SV square + Current vs Original comparison.
+        let (hue, sat, val) = panel.color_hsv();
+        const SV_STEPS: u32 = 20;
+        let sq = layout.sv_square;
+        for gy in 0..SV_STEPS {
+            let y0 = sq.y + (gy * sq.height / SV_STEPS) as i32;
+            let y1 = sq.y + ((gy + 1) * sq.height / SV_STEPS) as i32;
+            let v_cell = 1.0 - (gy as f32 + 0.5) / SV_STEPS as f32;
+            for gx in 0..SV_STEPS {
+                let x0 = sq.x + (gx * sq.width / SV_STEPS) as i32;
+                let x1 = sq.x + ((gx + 1) * sq.width / SV_STEPS) as i32;
+                let s_cell = (gx as f32 + 0.5) / SV_STEPS as f32;
+                let cell_rgb = Rgb::from_hsv(hue, s_cell, v_cell);
+                scene.push_quad(
+                    Rect::new(x0, y0, (x1 - x0).max(1) as u32, (y1 - y0).max(1) as u32),
+                    cell_rgb,
+                    1.0,
+                );
+            }
+        }
+        draw_quad_outline(scene, sq, palette.pane_border, 1.0);
+        let cx = sq.x + (sat.clamp(0.0, 1.0) * sq.width.saturating_sub(1) as f32).round() as i32;
+        let cy = sq.y
+            + ((1.0 - val.clamp(0.0, 1.0)) * sq.height.saturating_sub(1) as f32).round() as i32;
+        let ch_color = current_rgb.contrast_text();
+        scene.push_quad(
+            Rect::new(cx.clamp(sq.x, sq.right() - 1), sq.y, 1, sq.height),
+            ch_color,
+            0.85,
+        );
+        scene.push_quad(
+            Rect::new(sq.x, cy.clamp(sq.y, sq.bottom() - 1), sq.width, 1),
+            ch_color,
+            0.85,
+        );
+        scene.push_quad(
+            Rect::new(
+                (cx - 3).clamp(sq.x, sq.right() - 7),
+                (cy - 3).clamp(sq.y, sq.bottom() - 7),
+                7,
+                7,
+            ),
+            Rgb::new(0xe0, 0x4b, 0x4b),
+            1.0,
+        );
+        scene.push_quad(
+            Rect::new(
+                (cx - 2).clamp(sq.x, sq.right() - 5),
+                (cy - 2).clamp(sq.y, sq.bottom() - 5),
+                5,
+                5,
+            ),
+            current_rgb,
+            1.0,
+        );
+
+        let info_title = format!("Editing: {} ({})", entry.label(), entry.toml_key());
+        push_text!(
+            (layout.info_rect.x as f32, layout.info_rect.y as f32),
+            self.fit_label(&info_title, layout.info_rect.width),
+            palette.tab_active_foreground,
+            layout.info_rect,
+        );
+        let half_w = layout.compare_rect.width / 2;
+        let cur_box = Rect::new(
+            layout.compare_rect.x,
+            layout.compare_rect.y,
+            half_w.max(1),
+            layout.compare_rect.height,
+        );
+        let orig_box = Rect::new(
+            cur_box.right(),
+            layout.compare_rect.y,
+            layout.compare_rect.width.saturating_sub(half_w).max(1),
+            layout.compare_rect.height,
+        );
+        scene.push_quad(cur_box, current_rgb, 1.0);
+        scene.push_quad(orig_box, original_rgb, 1.0);
+        draw_quad_outline(scene, layout.compare_rect, palette.pane_border, 1.0);
+        let cur_fg = current_rgb.contrast_text();
+        let orig_fg = original_rgb.contrast_text();
+        let box_mid = layout.compare_rect.y + (layout.compare_rect.height as i32 / 2);
+        push_text!(
+            (
+                (cur_box.x + 10) as f32,
+                (box_mid - self.metrics.height as i32) as f32
+            ),
+            "Current".to_owned(),
+            cur_fg,
+            cur_box,
+        );
+        push_text!(
+            ((cur_box.x + 10) as f32, (box_mid + 2) as f32),
+            current_rgb.to_hex().to_ascii_uppercase(),
+            cur_fg,
+            cur_box,
+        );
+        push_text!(
+            (
+                (orig_box.x + 10) as f32,
+                (box_mid - self.metrics.height as i32) as f32
+            ),
+            "Original".to_owned(),
+            orig_fg,
+            orig_box,
+        );
+        push_text!(
+            ((orig_box.x + 10) as f32, (box_mid + 2) as f32),
+            original_rgb.to_hex().to_ascii_uppercase(),
+            orig_fg,
+            orig_box,
+        );
+
+        // 5. HEX toolbar row.
+        draw_chip_button(
+            scene,
+            layout.hex_tag,
+            palette.background,
+            palette.pane_border,
+        );
+        push_text!(
+            (
+                (layout.hex_tag.x + 8) as f32,
+                centered_text_y(layout.hex_tag, self.metrics),
+            ),
+            "HEX".to_owned(),
+            palette.tab_inactive_foreground,
+            layout.hex_tag,
+        );
+
+        let hex_border = if panel.is_editing_hex() {
+            palette.accent
+        } else {
+            palette.pane_border
+        };
+        draw_chip_button(scene, layout.hex_box, palette.background, hex_border);
+        let hex_display = if panel.is_editing_hex() {
+            format!("{}▏", panel.edit_buffer().unwrap_or(""))
+        } else {
+            current_rgb.to_hex().to_ascii_uppercase()
+        };
+        push_text!(
+            (
+                (layout.hex_box.x + 10) as f32,
+                centered_text_y(layout.hex_box, self.metrics),
+            ),
+            self.fit_label(&hex_display, layout.hex_box.width.saturating_sub(16)),
+            if panel.is_editing_hex() {
+                palette.accent
+            } else {
+                palette.foreground
+            },
+            layout.hex_box,
+        );
+
+        draw_chip_button(
+            scene,
+            layout.copy_btn,
+            palette.tab_active_background,
+            palette.pane_border,
+        );
+        push_text!(
+            (
+                (layout.copy_btn.x + 10) as f32,
+                centered_text_y(layout.copy_btn, self.metrics),
+            ),
+            "Copy".to_owned(),
+            palette.foreground,
+            layout.copy_btn,
+        );
+        draw_chip_button(
+            scene,
+            layout.revert_btn,
+            palette.tab_active_background,
+            palette.pane_border,
+        );
+        push_text!(
+            (
+                (layout.revert_btn.x + 10) as f32,
+                centered_text_y(layout.revert_btn, self.metrics),
+            ),
+            "Revert".to_owned(),
+            palette.foreground,
+            layout.revert_btn,
+        );
+
+        // 6. RGB / HSV / HSL model radio buttons.
+        for &(model, m_rect) in &layout.model_btns {
+            let active = panel.color_model() == model;
+            let dot = if active { "(●)" } else { "(○)" };
+            let label = format!("{dot} {}", model.label());
+            push_text!(
+                (m_rect.x as f32, centered_text_y(m_rect, self.metrics)),
+                label,
+                if active {
+                    palette.accent
+                } else {
+                    palette.tab_inactive_foreground
+                },
+                m_rect,
+            );
+        }
+
+        // 7. Three channel sliders with gradient tracks & `<` / `>` steppers.
+        let labels = panel.color_model().channel_labels();
+        let values = panel.channel_values();
+        let fracs = panel.channel_fractions();
+        for ch in 0..3 {
+            let row = layout.sliders[ch];
+            let active_ch = panel.active_slider() == ch;
+            let lbl = format!("{}: {:>3}", labels[ch], values[ch]);
+            push_text!(
+                (row.label.x as f32, centered_text_y(row.label, self.metrics)),
+                lbl,
+                if active_ch {
+                    palette.accent
+                } else {
+                    palette.foreground
+                },
+                row.label,
+            );
+
+            draw_chip_button(
+                scene,
+                row.dec,
+                palette.tab_active_background,
+                palette.pane_border,
+            );
+            push_text!(
+                (
+                    (row.dec.x + 6) as f32,
+                    centered_text_y(row.dec, self.metrics)
+                ),
+                "<".to_owned(),
+                palette.foreground,
+                row.dec,
+            );
+
+            const TRACK_STEPS: u32 = 24;
+            let tr = row.track;
+            for step in 0..TRACK_STEPS {
+                let x0 = tr.x + (step * tr.width / TRACK_STEPS) as i32;
+                let x1 = tr.x + ((step + 1) * tr.width / TRACK_STEPS) as i32;
+                let t = (step as f32 + 0.5) / TRACK_STEPS as f32;
+                let c = panel.channel_preview_rgb(ch, t);
+                scene.push_quad(
+                    Rect::new(x0, tr.y, (x1 - x0).max(1) as u32, tr.height),
+                    c,
+                    1.0,
+                );
+            }
+            draw_quad_outline(
+                scene,
+                tr,
+                if active_ch {
+                    palette.accent
+                } else {
+                    palette.pane_border
+                },
+                1.0,
+            );
+            let thumb_w = 8u32;
+            let tx = tr.x
+                + (fracs[ch].clamp(0.0, 1.0) * tr.width.saturating_sub(thumb_w) as f32).round()
+                    as i32;
+            let thumb = Rect::new(tx, tr.y - 2, thumb_w, tr.height + 4);
+            scene.push_quad(thumb, palette.tab_active_foreground, 1.0);
+            draw_quad_outline(scene, thumb, Rgb::BLACK, 1.0);
+
+            draw_chip_button(
+                scene,
+                row.inc,
+                palette.tab_active_background,
+                palette.pane_border,
+            );
+            push_text!(
+                (
+                    (row.inc.x + 6) as f32,
+                    centered_text_y(row.inc, self.metrics)
+                ),
+                ">".to_owned(),
+                palette.foreground,
+                row.inc,
+            );
+        }
+
+        // 8. Hue spectrum bar.
+        const HUE_STEPS: u32 = 48;
+        let hb = layout.hue_bar;
+        for step in 0..HUE_STEPS {
+            let x0 = hb.x + (step * hb.width / HUE_STEPS) as i32;
+            let x1 = hb.x + ((step + 1) * hb.width / HUE_STEPS) as i32;
+            let h_val = ((step as f32 + 0.5) / HUE_STEPS as f32) * 360.0;
+            scene.push_quad(
+                Rect::new(x0, hb.y, (x1 - x0).max(1) as u32, hb.height),
+                Rgb::from_hsv(h_val, 1.0, 1.0),
+                1.0,
+            );
+        }
+        draw_quad_outline(scene, hb, palette.pane_border, 1.0);
+        let h_thumb_x = hb.x
+            + ((hue / 360.0).clamp(0.0, 1.0) * hb.width.saturating_sub(6) as f32).round() as i32;
+        let h_thumb = Rect::new(h_thumb_x, hb.y - 2, 6, hb.height + 4);
+        scene.push_quad(h_thumb, palette.tab_active_foreground, 1.0);
+        draw_quad_outline(scene, h_thumb, Rgb::BLACK, 1.0);
+
+        // 9. Quick-swatch strip of all 16 ANSI colours.
+        for (slot, &sw_rect) in layout.swatches.iter().enumerate() {
+            let sw_color = edited.ansi[slot];
+            scene.push_quad(sw_rect, sw_color, 1.0);
+            let is_match = sw_color == current_rgb;
+            draw_quad_outline(
+                scene,
+                sw_rect,
+                if is_match {
+                    palette.accent
+                } else {
+                    palette.pane_border
+                },
+                1.0,
+            );
+            if is_match {
+                let marker_h = sw_rect.height.saturating_sub(10).max(6);
+                let marker_y = sw_rect.y + ((sw_rect.height - marker_h) / 2) as i32;
+                let marker_x = sw_rect.x + (sw_rect.width as i32 / 2) - 1;
+                scene.push_quad(
+                    Rect::new(marker_x, marker_y, 3, marker_h),
+                    sw_color.contrast_text(),
+                    1.0,
+                );
+            }
+        }
+
+        // 10. Optional status message + footer hints.
+        if let Some(msg) = panel.message() {
+            let msg_rect = Rect::new(
+                layout.footer_rect.x,
+                layout.footer_rect.y - self.metrics.height as i32 - 4,
+                layout.footer_rect.width,
+                self.metrics.height + 2,
+            );
+            push_text!(
+                (msg_rect.x as f32, msg_rect.y as f32),
+                self.fit_label(msg, msg_rect.width),
+                palette.accent,
+                msg_rect,
+            );
+        }
+        push_text!(
+            (layout.footer_rect.x as f32, layout.footer_rect.y as f32),
+            self.fit_label(
+                "↑/↓ field  ·  Click/drag picker & sliders  ·  M RGB/HSV/HSL  ·  Enter edit hex  ·  Ctrl+S save theme  ·  Esc close",
+                layout.footer_rect.width,
+            ),
+            palette.tab_inactive_foreground,
+            layout.footer_rect,
+        );
+        let _ = next_id;
 
         self.compose_settings_feedback(scene);
     }
@@ -4688,6 +5340,7 @@ pub fn url_at(text: &str, column: usize) -> Option<String> {
 }
 
 /// What a click resolved to, and what the platform opener answered.
+#[cfg_attr(not(test), allow(dead_code))]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ClickOpen {
     /// The destination the click resolved to.
@@ -4705,6 +5358,7 @@ pub struct ClickOpen {
 /// resolves to nothing rather than falling back to text the program only
 /// displayed. A cell with no hyperlink keeps the text-detection behaviour of
 /// [`url_at`].
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn link_target(
     cell: Option<&CellSnapshot>,
     line: &RowSnapshot,
@@ -4721,6 +5375,7 @@ pub fn link_target(
 /// `open` is the platform opener in the application and a recorder in the tests,
 /// so the click path needs no GUI to be exercised. It is called only for a URL
 /// [`link_target`] accepted, and never with an empty or refused destination.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn open_clicked_url<F>(
     cell: Option<&CellSnapshot>,
     line: &RowSnapshot,
@@ -4733,6 +5388,599 @@ where
     let url = link_target(cell, line, column)?;
     let result = open(&url);
     Some(ClickOpen { url, result })
+}
+
+/// Destination resolved from a `Ctrl`+click on a terminal cell.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ClickTarget {
+    Url(String),
+    Path(PathBuf),
+}
+
+/// Result of resolving and opening a click target (URL or local path).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ClickTargetOpen {
+    pub display: String,
+    pub result: Result<(), String>,
+}
+
+fn token_at(text: &str, column: usize) -> Option<String> {
+    let chars: Vec<char> = text.chars().collect();
+    if column >= chars.len() || chars[column].is_whitespace() {
+        return None;
+    }
+    let mut start = column;
+    while start > 0 && !chars[start - 1].is_whitespace() {
+        start -= 1;
+    }
+    let mut end = column;
+    while end + 1 < chars.len() && !chars[end + 1].is_whitespace() {
+        end += 1;
+    }
+    let word: String = chars[start..=end].iter().collect();
+    let trimmed = word
+        .trim_start_matches(['(', '<', '[', '{', '\'', '"', '`'])
+        .trim_end_matches([')', '>', ']', '}', '\'', '"', '`', '.', ',', ';']);
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+}
+
+/// Resolves what a `Ctrl`+click on `column` opens: a web URL, an `OSC 8` `file://`
+/// target, or an existing local file path (resolved against `cwd`).
+pub fn click_target(
+    cell: Option<&CellSnapshot>,
+    line: &RowSnapshot,
+    column: usize,
+    cwd: Option<&Path>,
+) -> Option<ClickTarget> {
+    if let Some(uri) = cell.and_then(CellSnapshot::hyperlink) {
+        if linux::is_safe_url(uri) {
+            return Some(ClickTarget::Url(uri.to_owned()));
+        }
+        if let Some(path) = linux::parse_file_uri(uri)
+            && path.exists()
+        {
+            return Some(ClickTarget::Path(path));
+        }
+        return None;
+    }
+
+    let text = line.text();
+    if let Some(url) = url_at(&text, column) {
+        return Some(ClickTarget::Url(url));
+    }
+    let token = token_at(&text, column)?;
+    linux::resolve_local_path(&token, cwd).map(ClickTarget::Path)
+}
+
+/// Resolves the click target and dispatches either `open_url` or `open_path`.
+pub fn open_clicked_target<FU, FP>(
+    cell: Option<&CellSnapshot>,
+    line: &RowSnapshot,
+    column: usize,
+    cwd: Option<&Path>,
+    open_url: FU,
+    open_path: FP,
+) -> Option<ClickTargetOpen>
+where
+    FU: FnOnce(&str) -> Result<(), String>,
+    FP: FnOnce(&Path) -> Result<(), String>,
+{
+    match click_target(cell, line, column, cwd)? {
+        ClickTarget::Url(url) => Some(ClickTargetOpen {
+            result: open_url(&url),
+            display: url,
+        }),
+        ClickTarget::Path(path) => {
+            let display = path.display().to_string();
+            let result = open_path(&path);
+            Some(ClickTargetOpen { display, result })
+        }
+    }
+}
+
+/// Interactive hit regions for one row inside the three channel sliders.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SliderRowRects {
+    pub label: Rect,
+    pub dec: Rect,
+    pub track: Rect,
+    pub inc: Rect,
+}
+
+/// Row kind rendered inside the left-hand 29-field colour list.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ColorsListRowKind {
+    Header(&'static str),
+    Entry(PaletteEntry),
+}
+
+/// Positioned row in the left-hand colour list.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ColorsListRow {
+    pub rect: Rect,
+    pub kind: ColorsListRowKind,
+}
+
+/// Concrete target hit by a pointer press inside the `Colours & themes` view.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ColorsHit {
+    SectionTab(Section),
+    ThemePrev,
+    ThemeNext,
+    SaveTheme,
+    ResetTheme,
+    Entry(PaletteEntry),
+    SvSquare,
+    HexBox,
+    CopyHex,
+    RevertColor,
+    Model(ColorModel),
+    SliderDec(usize),
+    SliderInc(usize),
+    SliderTrack(usize),
+    HueBar,
+    AnsiSwatch(usize),
+}
+
+/// Deterministic rectangle layout shared by rendering and mouse hit-testing
+/// for the interactive `Colours & themes` picker.
+#[derive(Clone, Debug)]
+pub struct ColorsLayout {
+    pub card: Rect,
+    pub tabs: Vec<(Section, Rect)>,
+    pub theme_bar: Rect,
+    pub theme_prev: Rect,
+    pub theme_next: Rect,
+    pub save_theme_btn: Rect,
+    pub reset_theme_btn: Rect,
+    pub body_rect: Rect,
+    pub scrollbar: Rect,
+    pub divider: Rect,
+    pub list_rows: Vec<ColorsListRow>,
+    pub sv_square: Rect,
+    pub info_rect: Rect,
+    pub compare_rect: Rect,
+    pub hex_tag: Rect,
+    pub hex_box: Rect,
+    pub copy_btn: Rect,
+    pub revert_btn: Rect,
+    pub model_btns: [(ColorModel, Rect); 3],
+    pub sliders: [SliderRowRects; 3],
+    pub hue_bar: Rect,
+    pub swatches: [Rect; 16],
+    pub footer_rect: Rect,
+}
+
+/// Modal card rectangle used by the Settings overlay.
+pub fn settings_card_rect(size: Size) -> Rect {
+    let max_w = size.width.saturating_sub(24).max(320) as f32;
+    let max_h = size.height.saturating_sub(24).max(240) as f32;
+    let width = (size.width as f32 * 0.84).clamp(720.0, 1240.0).min(max_w) as u32;
+    let height = (size.height as f32 * 0.86).clamp(480.0, 960.0).min(max_h) as u32;
+    Rect::new(
+        (size.width.saturating_sub(width) / 2) as i32,
+        (size.height.saturating_sub(height) / 2) as i32,
+        width,
+        height,
+    )
+}
+
+/// Number of colour field rows that comfortably fit in the left-hand list.
+pub fn colors_visible_rows(size: Size, metrics: CellMetrics) -> usize {
+    let card = settings_card_rect(size);
+    let line_h = (metrics.height as f32 * 1.30).max(16.0) as u32;
+    let row_h = (metrics.height + 6).max(20);
+    let reserved_v = line_h * 3 + 56;
+    let usable_h = card.height.saturating_sub(reserved_v);
+    let max_rows = (usable_h / row_h.max(1)) as usize;
+    max_rows.saturating_sub(2).clamp(6, 22)
+}
+
+fn colors_tab_rects(card: Rect, metrics: CellMetrics) -> Vec<(Section, Rect)> {
+    let tab_y = card.y + 8;
+    let tab_h = (metrics.height + 6).max(22);
+    let mut x = card.x + 12;
+    let mut out = Vec::with_capacity(Section::ALL.len());
+    for section in Section::ALL {
+        let label_w = (section.title().chars().count() as f32 * metrics.width).ceil() as u32;
+        let tab_w = label_w + 12;
+        if x + tab_w as i32 > card.right() - 12 {
+            break;
+        }
+        out.push((section, Rect::new(x, tab_y, tab_w, tab_h)));
+        x += tab_w as i32 + 4;
+    }
+    out
+}
+
+/// Resolves a click on the top section tab bar in any Settings section.
+pub fn hit_test_settings_tab(
+    size: Size,
+    metrics: CellMetrics,
+    active_section: Section,
+    x: f64,
+    y: f64,
+) -> Option<Section> {
+    let card = settings_card_rect(size);
+    if active_section == Section::Colors {
+        return colors_tab_rects(card, metrics)
+            .into_iter()
+            .find(|(_, rect)| rect.contains(x, y))
+            .map(|(section, _)| section);
+    }
+
+    let line_height = (metrics.height as f32 * 1.30).max(1.0) as u32;
+    let tab_y = card.y + 12;
+    if y < tab_y as f64 || y > (tab_y + line_height as i32 + 4) as f64 {
+        return None;
+    }
+    let left = card.x + 16;
+    let mut col = 1usize; // leading space in " [Appearance]   Fonts ..."
+    for section in Section::ALL {
+        let len = if section == active_section {
+            section.title().chars().count() + 2
+        } else {
+            section.title().chars().count()
+        };
+        let rx = left + (col as f32 * metrics.width).floor() as i32 - 4;
+        let rw = ((len as f32 * metrics.width).ceil() as u32) + 8;
+        if Rect::new(rx, tab_y, rw, line_height + 4).contains(x, y) {
+            return Some(section);
+        }
+        col += len + 3; // "   " separator
+    }
+    None
+}
+
+impl ColorsLayout {
+    pub fn build(size: Size, metrics: CellMetrics, panel: &SettingsPanel) -> Self {
+        let card = settings_card_rect(size);
+        let tabs = colors_tab_rects(card, metrics);
+        let cw = metrics.width.max(6.0);
+        let ch = metrics.height.max(12);
+        let btn_h = (ch + 8).clamp(22, 30);
+
+        let tabs_bottom = tabs.first().map_or(card.y + 30, |(_, r)| r.bottom());
+        let theme_bar = Rect::new(
+            card.x + 14,
+            tabs_bottom + 10,
+            card.width.saturating_sub(28),
+            btn_h,
+        );
+        let theme_label_w = (7.0 * cw).ceil() as i32;
+        let arrow_w = (cw * 2.5).ceil().max(22.0) as u32;
+        let theme_prev = Rect::new(theme_bar.x + theme_label_w, theme_bar.y, arrow_w, btn_h);
+        let reset_w = (11.0 * cw + 20.0).ceil() as u32;
+        let save_w = (17.0 * cw + 20.0).ceil() as u32;
+        let reset_theme_btn = Rect::new(
+            theme_bar.right() - reset_w as i32,
+            theme_bar.y,
+            reset_w,
+            btn_h,
+        );
+        let save_theme_btn = Rect::new(
+            reset_theme_btn.x - 8 - save_w as i32,
+            theme_bar.y,
+            save_w,
+            btn_h,
+        );
+        let name_budget =
+            ((save_theme_btn.x - theme_prev.right() - 28).max(80)).min((cw * 20.0).ceil() as i32);
+        let theme_next = Rect::new(
+            theme_prev.right() + name_budget,
+            theme_bar.y,
+            arrow_w,
+            btn_h,
+        );
+
+        let footer_h = ch + 4;
+        let footer_rect = Rect::new(
+            card.x + 14,
+            card.bottom() - footer_h as i32 - 8,
+            card.width.saturating_sub(28),
+            footer_h,
+        );
+
+        let body_top = theme_bar.bottom() + 10;
+        let body_bottom = footer_rect.y - ch as i32 - 10;
+        let body_h = (body_bottom - body_top).max(200) as u32;
+        let body_rect = Rect::new(card.x + 14, body_top, card.width.saturating_sub(28), body_h);
+
+        let left_w = ((body_rect.width as f32 * 0.41) as u32).clamp(240, 440);
+        let scroll_w = 6u32;
+        let list_rect = Rect::new(
+            body_rect.x,
+            body_rect.y,
+            left_w.saturating_sub(scroll_w + 6),
+            body_h,
+        );
+        let scrollbar = Rect::new(list_rect.right() + 4, list_rect.y, scroll_w, body_h);
+        let divider = Rect::new(scrollbar.right() + 8, body_rect.y, 1, body_h);
+
+        let row_h = (ch + 6).clamp(20, 26);
+        let mut list_rows = Vec::new();
+        let mut ry = list_rect.y;
+        let start = panel
+            .color_list_scroll()
+            .min(PaletteEntry::ALL.len().saturating_sub(1));
+        let mut prev_group: Option<PaletteGroup> = None;
+        for &entry in &PaletteEntry::ALL[start..] {
+            let group = entry.group();
+            if prev_group != Some(group) {
+                if ry + row_h as i32 > list_rect.bottom() {
+                    break;
+                }
+                list_rows.push(ColorsListRow {
+                    rect: Rect::new(list_rect.x, ry, list_rect.width, row_h),
+                    kind: ColorsListRowKind::Header(group.title()),
+                });
+                ry += row_h as i32;
+                prev_group = Some(group);
+            }
+            if ry + row_h as i32 > list_rect.bottom() {
+                break;
+            }
+            list_rows.push(ColorsListRow {
+                rect: Rect::new(list_rect.x, ry, list_rect.width, row_h),
+                kind: ColorsListRowKind::Entry(entry),
+            });
+            ry += row_h as i32;
+        }
+
+        let right_x = divider.right() + 12;
+        let right_w = (body_rect.right() - right_x).max(280) as u32;
+        let sq_size = (body_h as f32 * 0.40)
+            .clamp(120.0, 178.0)
+            .min((right_w as f32 * 0.42).max(110.0)) as u32;
+        let sv_square = Rect::new(right_x, body_rect.y, sq_size, sq_size);
+
+        let info_x = sv_square.right() + 14;
+        let info_w = (body_rect.right() - info_x).max(120) as u32;
+        let info_rect = Rect::new(info_x, sv_square.y, info_w, ch + 4);
+        let compare_rect = Rect::new(
+            info_x,
+            info_rect.bottom() + 6,
+            info_w,
+            sq_size.saturating_sub(ch + 10).max(56),
+        );
+
+        let toolbar_y = sv_square.bottom() + 10;
+        let hex_tag_w = (3.0 * cw + 16.0).ceil() as u32;
+        let hex_tag = Rect::new(right_x, toolbar_y, hex_tag_w, btn_h);
+        let revert_w = (6.0 * cw + 20.0).ceil() as u32;
+        let copy_w = (4.0 * cw + 20.0).ceil() as u32;
+        let revert_btn = Rect::new(
+            right_x + right_w as i32 - revert_w as i32,
+            toolbar_y,
+            revert_w,
+            btn_h,
+        );
+        let copy_btn = Rect::new(revert_btn.x - 6 - copy_w as i32, toolbar_y, copy_w, btn_h);
+        let hex_box_x = hex_tag.right() + 6;
+        let hex_box = Rect::new(
+            hex_box_x,
+            toolbar_y,
+            (copy_btn.x - hex_box_x - 8).max(80) as u32,
+            btn_h,
+        );
+
+        let radio_y = hex_box.bottom() + 8;
+        let radio_h = (ch + 4).max(20);
+        let radio_item_w = (right_w / 3).max(60);
+        let model_btns = [
+            (
+                ColorModel::Rgb,
+                Rect::new(right_x, radio_y, radio_item_w, radio_h),
+            ),
+            (
+                ColorModel::Hsv,
+                Rect::new(
+                    right_x + radio_item_w as i32,
+                    radio_y,
+                    radio_item_w,
+                    radio_h,
+                ),
+            ),
+            (
+                ColorModel::Hsl,
+                Rect::new(
+                    right_x + (radio_item_w * 2) as i32,
+                    radio_y,
+                    right_w.saturating_sub(radio_item_w * 2),
+                    radio_h,
+                ),
+            ),
+        ];
+
+        let sliders_top = radio_y + radio_h as i32 + 6;
+        let slider_h = (ch + 2).clamp(18, 24);
+        let slider_gap = 6i32;
+        let lbl_w = (7.5 * cw).ceil().max(58.0) as u32;
+        let step_w = (cw * 2.2).ceil().max(20.0) as u32;
+        let build_slider = |idx: usize| -> SliderRowRects {
+            let sy = sliders_top + idx as i32 * (slider_h as i32 + slider_gap);
+            let label = Rect::new(right_x, sy, lbl_w, slider_h);
+            let dec = Rect::new(label.right() + 4, sy, step_w, slider_h);
+            let inc = Rect::new(
+                right_x + right_w as i32 - step_w as i32,
+                sy,
+                step_w,
+                slider_h,
+            );
+            let track_x = dec.right() + 4;
+            let track = Rect::new(
+                track_x,
+                sy + 2,
+                (inc.x - track_x - 4).max(40) as u32,
+                slider_h.saturating_sub(4),
+            );
+            SliderRowRects {
+                label,
+                dec,
+                track,
+                inc,
+            }
+        };
+        let sliders = [build_slider(0), build_slider(1), build_slider(2)];
+
+        let hue_top = sliders[2].label.bottom() + 10;
+        let hue_h = ((body_rect.bottom() - hue_top) / 2).clamp(18, 26) as u32;
+        let hue_bar = Rect::new(right_x, hue_top, right_w, hue_h);
+
+        let sw_top = hue_bar.bottom() + 8;
+        let sw_h = (body_rect.bottom() - sw_top).clamp(20, 34) as u32;
+        let sw_gap = 2u32;
+        let total_gaps = sw_gap * 15;
+        let tile_w = (right_w.saturating_sub(total_gaps) / 16).max(8);
+        let swatches: [Rect; 16] = std::array::from_fn(|i| {
+            let sx = right_x + (i as u32 * (tile_w + sw_gap)) as i32;
+            let w = if i == 15 {
+                (right_x + right_w as i32 - sx).max(tile_w as i32) as u32
+            } else {
+                tile_w
+            };
+            Rect::new(sx, sw_top, w, sw_h)
+        });
+
+        Self {
+            card,
+            tabs,
+            theme_bar,
+            theme_prev,
+            theme_next,
+            save_theme_btn,
+            reset_theme_btn,
+            body_rect,
+            scrollbar,
+            divider,
+            list_rows,
+            sv_square,
+            info_rect,
+            compare_rect,
+            hex_tag,
+            hex_box,
+            copy_btn,
+            revert_btn,
+            model_btns,
+            sliders,
+            hue_bar,
+            swatches,
+            footer_rect,
+        }
+    }
+
+    pub fn sv_at(&self, x: f64, y: f64) -> (f32, f32) {
+        let r = self.sv_square;
+        let w = r.width.saturating_sub(1).max(1) as f64;
+        let h = r.height.saturating_sub(1).max(1) as f64;
+        let sat = ((x - r.x as f64) / w).clamp(0.0, 1.0) as f32;
+        let val = (1.0 - (y - r.y as f64) / h).clamp(0.0, 1.0) as f32;
+        (sat, val)
+    }
+
+    pub fn hue_at(&self, x: f64) -> f32 {
+        let r = self.hue_bar;
+        let w = r.width.saturating_sub(1).max(1) as f64;
+        let frac = ((x - r.x as f64) / w).clamp(0.0, 1.0) as f32;
+        (frac * 359.99).clamp(0.0, 359.99)
+    }
+
+    pub fn slider_fraction_at(&self, channel: usize, x: f64) -> f32 {
+        let r = self.sliders[channel.min(2)].track;
+        let w = r.width.saturating_sub(1).max(1) as f64;
+        ((x - r.x as f64) / w).clamp(0.0, 1.0) as f32
+    }
+
+    pub fn hit_test(&self, x: f64, y: f64) -> Option<ColorsHit> {
+        for &(section, rect) in &self.tabs {
+            if rect.contains(x, y) {
+                return Some(ColorsHit::SectionTab(section));
+            }
+        }
+        if self.theme_prev.contains(x, y) {
+            return Some(ColorsHit::ThemePrev);
+        }
+        if self.theme_next.contains(x, y) {
+            return Some(ColorsHit::ThemeNext);
+        }
+        if self.save_theme_btn.contains(x, y) {
+            return Some(ColorsHit::SaveTheme);
+        }
+        if self.reset_theme_btn.contains(x, y) {
+            return Some(ColorsHit::ResetTheme);
+        }
+        for row in &self.list_rows {
+            if let ColorsListRowKind::Entry(entry) = row.kind
+                && row.rect.contains(x, y)
+            {
+                return Some(ColorsHit::Entry(entry));
+            }
+        }
+        if self.sv_square.contains(x, y) {
+            return Some(ColorsHit::SvSquare);
+        }
+        if self.hex_box.contains(x, y) {
+            return Some(ColorsHit::HexBox);
+        }
+        if self.copy_btn.contains(x, y) {
+            return Some(ColorsHit::CopyHex);
+        }
+        if self.revert_btn.contains(x, y) {
+            return Some(ColorsHit::RevertColor);
+        }
+        for &(model, rect) in &self.model_btns {
+            if rect.contains(x, y) {
+                return Some(ColorsHit::Model(model));
+            }
+        }
+        for (idx, row) in self.sliders.iter().enumerate() {
+            if row.dec.contains(x, y) {
+                return Some(ColorsHit::SliderDec(idx));
+            }
+            if row.inc.contains(x, y) {
+                return Some(ColorsHit::SliderInc(idx));
+            }
+            if row.track.contains(x, y) {
+                return Some(ColorsHit::SliderTrack(idx));
+            }
+        }
+        if self.hue_bar.contains(x, y) {
+            return Some(ColorsHit::HueBar);
+        }
+        for (slot, rect) in self.swatches.iter().enumerate() {
+            if rect.contains(x, y) {
+                return Some(ColorsHit::AnsiSwatch(slot));
+            }
+        }
+        None
+    }
+}
+
+fn draw_quad_outline(scene: &mut Scene, rect: Rect, color: Rgb, alpha: f32) {
+    if rect.width == 0 || rect.height == 0 {
+        return;
+    }
+    scene.push_quad(Rect::new(rect.x, rect.y, rect.width, 1), color, alpha);
+    scene.push_quad(
+        Rect::new(rect.x, rect.bottom() - 1, rect.width, 1),
+        color,
+        alpha,
+    );
+    scene.push_quad(Rect::new(rect.x, rect.y, 1, rect.height), color, alpha);
+    scene.push_quad(
+        Rect::new(rect.right() - 1, rect.y, 1, rect.height),
+        color,
+        alpha,
+    );
+}
+
+fn draw_chip_button(scene: &mut Scene, rect: Rect, fill: Rgb, border: Rgb) {
+    scene.push_quad(rect, fill, 1.0);
+    draw_quad_outline(scene, rect, border, 1.0);
+}
+
+fn centered_text_y(rect: Rect, metrics: CellMetrics) -> f32 {
+    rect.y as f32 + (rect.height.saturating_sub(metrics.height) as f32 * 0.5).floor()
 }
 
 #[cfg(test)]
@@ -4863,6 +6111,59 @@ mod tests {
                 "{uri} must never reach the opener, not even as the text URL"
             );
         }
+    }
+
+    #[test]
+    fn click_target_resolves_existing_local_paths_and_file_uris() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "astraterm-click-path-{}-{stamp}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("notes.md");
+        std::fs::write(&file, "# hi\n").unwrap();
+
+        let snap = snapshot("open (notes.md:12) or missing.txt");
+        let mut opened_paths = Vec::new();
+        let outcome = super::open_clicked_target(
+            snap.cell(6, 0),
+            &snap.lines[0],
+            6,
+            Some(&dir),
+            |_| panic!("should not open URL"),
+            |p| {
+                opened_paths.push(p.to_path_buf());
+                Ok(())
+            },
+        );
+        assert!(outcome.is_some_and(|o| o.result.is_ok()));
+        assert_eq!(opened_paths, vec![file.clone()]);
+
+        // Missing path opens nothing.
+        assert!(
+            super::click_target(snap.cell(23, 0), &snap.lines[0], 23, Some(&dir)).is_none(),
+            "missing.txt should not resolve"
+        );
+
+        // OSC 8 file:// URI for an existing file resolves to Path, while javascript: is refused.
+        let osc8 = snapshot(&format!(
+            "\x1b]8;;file://{}\x1b\\notes\x1b]8;;\x1b\\",
+            file.display()
+        ));
+        assert_eq!(
+            super::click_target(osc8.cell(1, 0), &osc8.lines[0], 1, Some(&dir)),
+            Some(super::ClickTarget::Path(file))
+        );
+        let refused = snapshot("\x1b]8;;javascript:alert(1)\x1b\\notes.md\x1b]8;;\x1b\\");
+        assert!(
+            super::click_target(refused.cell(1, 0), &refused.lines[0], 1, Some(&dir)).is_none()
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -7506,6 +8807,71 @@ mod tests {
 
         assert!(images.take_replies().is_empty());
         assert_eq!(images.dropped_replies(), 0);
+    }
+
+    #[test]
+    fn colors_layout_fits_inside_card_and_hits_all_interactive_controls() {
+        let mut config = Config::default();
+        config.appearance.theme = "midnight".to_owned();
+        let mut panel = SettingsPanel::new(&config, astraterm_config::builtin_themes(), Vec::new());
+        panel.select_section(Section::Colors);
+        let size = Size::new(1280, 800);
+        let metrics = CellMetrics {
+            width: 9.0,
+            height: 18,
+            baseline: 14.0,
+        };
+        panel.set_color_list_visible_rows(colors_visible_rows(size, metrics));
+        let layout = ColorsLayout::build(size, metrics, &panel);
+
+        assert!(layout.card.width >= 720);
+        assert!(layout.sv_square.right() <= layout.card.right());
+        assert!(layout.hue_bar.right() <= layout.card.right());
+        assert!(layout.swatches[15].right() <= layout.card.right());
+
+        let hit_center = |r: Rect| {
+            layout.hit_test(
+                r.x as f64 + r.width as f64 * 0.5,
+                r.y as f64 + r.height as f64 * 0.5,
+            )
+        };
+        assert_eq!(hit_center(layout.sv_square), Some(ColorsHit::SvSquare));
+        assert_eq!(hit_center(layout.hue_bar), Some(ColorsHit::HueBar));
+        assert_eq!(hit_center(layout.hex_box), Some(ColorsHit::HexBox));
+        assert_eq!(hit_center(layout.copy_btn), Some(ColorsHit::CopyHex));
+        assert_eq!(hit_center(layout.revert_btn), Some(ColorsHit::RevertColor));
+        assert_eq!(
+            hit_center(layout.save_theme_btn),
+            Some(ColorsHit::SaveTheme)
+        );
+        assert_eq!(
+            hit_center(layout.reset_theme_btn),
+            Some(ColorsHit::ResetTheme)
+        );
+        for (slot, &rect) in layout.swatches.iter().enumerate() {
+            assert_eq!(hit_center(rect), Some(ColorsHit::AnsiSwatch(slot)));
+        }
+        assert_eq!(
+            hit_test_settings_tab(
+                size,
+                metrics,
+                Section::Colors,
+                layout.tabs[2].1.x as f64 + 16.0,
+                layout.tabs[2].1.y as f64 + 8.0,
+            ),
+            Some(Section::Colors)
+        );
+        // " [Appearance]   Fonts   Colours & themes" starts Colours at col 24.
+        assert_eq!(
+            hit_test_settings_tab(
+                size,
+                metrics,
+                Section::Appearance,
+                layout.card.x as f64 + 16.0 + 26.0 * metrics.width as f64,
+                layout.card.y as f64 + 16.0,
+            ),
+            Some(Section::Colors)
+        );
     }
 }
 

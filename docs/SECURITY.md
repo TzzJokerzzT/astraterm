@@ -281,23 +281,26 @@ Notifications are not logged: the body is untrusted terminal content and logging
 it would be logging what the program printed. A notification whose body is empty
 after sanitizing is dropped rather than sent.
 
-### URL opening is restricted and gesture-driven
+### URL and local path opening is restricted and gesture-driven
 
 `crates/platform/src/linux.rs`:
 
 - `is_safe_url` accepts only `http://`, `https://`, `mailto:` and `ftp://`,
   requires a non-empty remainder, and bounds the length to 9–4096 bytes;
-- `open_url` runs `xdg-open` with one argument, `stdin`/`stdout`/`stderr` set to
-  `null`, and returns an error for anything else.
+- `parse_file_uri` accepts only `file://` URIs targeting an empty host,
+  `localhost`, or the local hostname;
+- `resolve_local_path` resolves `file://` URIs and local filesystem paths (with
+  optional `:line[:col]` or `#L...` suffixes stripped against the pane's live
+  working directory) only when the resulting target exists on disk;
+- `open_url` and `open_path` run `xdg-open` with one argument,
+  `stdin`/`stdout`/`stderr` set to `null`, and return an error for anything else.
 
-The application only calls it from an explicit Ctrl+click on a cell, and only
-when `terminal.open_urls_on_click = true`
-(`Application::handle_mouse_input` → `try_open_url`). The target is the cell's
-OSC 8 hyperlink when it has one, otherwise the visible text under the cursor
-(`ui::link_target`); both are screened by `platform::linux::is_safe_url`, which
-accepts only `http://` and `https://` and returns an error for anything else. A
-hyperlinked cell whose scheme is refused opens nothing: there is no fallback to
-the visible text. There is no automatic link opening and no shell involvement.
+The application only invokes them from an explicit Ctrl+click on a cell (when
+`terminal.open_urls_on_click = true`, via `Application::handle_mouse_input` →
+`try_open_url` → `ui::open_clicked_target`) or from Quick Hints. An `OSC 8`
+hyperlink accepts web schemes or local `file://` URIs whose target exists; a
+hyperlinked cell whose scheme is refused opens nothing with no fallback to the
+visible text. There is no automatic link/path opening and no shell involvement.
 
 ### Scrollback and queues are bounded
 

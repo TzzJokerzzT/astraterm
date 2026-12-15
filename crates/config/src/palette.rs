@@ -84,6 +84,112 @@ impl Rgb {
     pub fn to_array(self) -> [u8; 3] {
         [self.r, self.g, self.b]
     }
+
+    /// Converts RGB to HSV (`hue` in `0.0..360.0`, `sat` and `val` in `0.0..=1.0`).
+    pub fn to_hsv(self) -> (f32, f32, f32) {
+        let r = self.r as f32 / 255.0;
+        let g = self.g as f32 / 255.0;
+        let b = self.b as f32 / 255.0;
+        let max = r.max(g).max(b);
+        let min = r.min(g).min(b);
+        let delta = max - min;
+
+        let hue = if delta <= 1e-6 {
+            0.0
+        } else if (max - r).abs() <= 1e-6 {
+            60.0 * (((g - b) / delta).rem_euclid(6.0))
+        } else if (max - g).abs() <= 1e-6 {
+            60.0 * ((b - r) / delta + 2.0)
+        } else {
+            60.0 * ((r - g) / delta + 4.0)
+        };
+        let sat = if max <= 1e-6 { 0.0 } else { delta / max };
+        (normalize_hue(hue), sat.clamp(0.0, 1.0), max.clamp(0.0, 1.0))
+    }
+
+    /// Builds an [`Rgb`] colour from HSV (`h`: degrees, `s` and `v`: `0.0..=1.0`).
+    pub fn from_hsv(h: f32, s: f32, v: f32) -> Self {
+        let h = normalize_hue(h);
+        let s = s.clamp(0.0, 1.0);
+        let v = v.clamp(0.0, 1.0);
+        let c = v * s;
+        let x = c * (1.0 - ((h / 60.0) % 2.0 - 1.0).abs());
+        let m = v - c;
+        let (r1, g1, b1) = hue_sector_rgb(h, c, x);
+        unit_rgb(r1 + m, g1 + m, b1 + m)
+    }
+
+    /// Converts RGB to HSL (`hue` in `0.0..360.0`, `sat` and `light` in `0.0..=1.0`).
+    pub fn to_hsl(self) -> (f32, f32, f32) {
+        let r = self.r as f32 / 255.0;
+        let g = self.g as f32 / 255.0;
+        let b = self.b as f32 / 255.0;
+        let max = r.max(g).max(b);
+        let min = r.min(g).min(b);
+        let delta = max - min;
+        let light = ((max + min) * 0.5).clamp(0.0, 1.0);
+        if delta <= 1e-6 {
+            return (0.0, 0.0, light);
+        }
+        let hue = if (max - r).abs() <= 1e-6 {
+            60.0 * (((g - b) / delta).rem_euclid(6.0))
+        } else if (max - g).abs() <= 1e-6 {
+            60.0 * ((b - r) / delta + 2.0)
+        } else {
+            60.0 * ((r - g) / delta + 4.0)
+        };
+        let denom = 1.0 - (2.0 * light - 1.0).abs();
+        let sat = if denom <= 1e-6 {
+            0.0
+        } else {
+            (delta / denom).clamp(0.0, 1.0)
+        };
+        (normalize_hue(hue), sat, light)
+    }
+
+    /// Builds an [`Rgb`] colour from HSL (`h`: degrees, `s` and `l`: `0.0..=1.0`).
+    pub fn from_hsl(h: f32, s: f32, l: f32) -> Self {
+        let h = normalize_hue(h);
+        let s = s.clamp(0.0, 1.0);
+        let l = l.clamp(0.0, 1.0);
+        let c = (1.0 - (2.0 * l - 1.0).abs()) * s;
+        let x = c * (1.0 - ((h / 60.0) % 2.0 - 1.0).abs());
+        let m = l - c * 0.5;
+        let (r1, g1, b1) = hue_sector_rgb(h, c, x);
+        unit_rgb(r1 + m, g1 + m, b1 + m)
+    }
+}
+
+fn normalize_hue(h: f32) -> f32 {
+    if !h.is_finite() {
+        return 0.0;
+    }
+    let rem = h.rem_euclid(360.0);
+    if rem >= 360.0 { 0.0 } else { rem }
+}
+
+fn hue_sector_rgb(h: f32, c: f32, x: f32) -> (f32, f32, f32) {
+    if h < 60.0 {
+        (c, x, 0.0)
+    } else if h < 120.0 {
+        (x, c, 0.0)
+    } else if h < 180.0 {
+        (0.0, c, x)
+    } else if h < 240.0 {
+        (0.0, x, c)
+    } else if h < 300.0 {
+        (x, 0.0, c)
+    } else {
+        (c, 0.0, x)
+    }
+}
+
+fn unit_rgb(r: f32, g: f32, b: f32) -> Rgb {
+    Rgb::new(
+        (r * 255.0).round().clamp(0.0, 255.0) as u8,
+        (g * 255.0).round().clamp(0.0, 255.0) as u8,
+        (b * 255.0).round().clamp(0.0, 255.0) as u8,
+    )
 }
 
 impl std::fmt::Display for Rgb {
@@ -279,5 +385,39 @@ mod tests {
     fn contrast_text_picks_readable_colour() {
         assert_eq!(Rgb::new(0x10, 0x10, 0x10).contrast_text(), Rgb::WHITE);
         assert_eq!(Rgb::new(0xf0, 0xf0, 0xf0).contrast_text(), Rgb::BLACK);
+    }
+
+    #[test]
+    fn hsv_and_hsl_conversions_round_trip_representative_colours() {
+        let samples = [
+            Rgb::BLACK,
+            Rgb::WHITE,
+            Rgb::new(0x80, 0x80, 0x80),
+            Rgb::new(0xff, 0x00, 0x00),
+            Rgb::new(0x00, 0xff, 0x00),
+            Rgb::new(0x00, 0x00, 0xff),
+            Rgb::new(0x3e, 0xb9, 0xcc),
+            Rgb::new(0x8b, 0x9c, 0xff),
+            Rgb::new(0xe0, 0x6c, 0x75),
+        ];
+        for sample in samples {
+            let (h, s, v) = sample.to_hsv();
+            let from_hsv = Rgb::from_hsv(h, s, v);
+            assert!(
+                (from_hsv.r as i16 - sample.r as i16).abs() <= 1
+                    && (from_hsv.g as i16 - sample.g as i16).abs() <= 1
+                    && (from_hsv.b as i16 - sample.b as i16).abs() <= 1,
+                "HSV round-trip mismatch for {sample:?}: {from_hsv:?}"
+            );
+
+            let (h2, s2, l2) = sample.to_hsl();
+            let from_hsl = Rgb::from_hsl(h2, s2, l2);
+            assert!(
+                (from_hsl.r as i16 - sample.r as i16).abs() <= 1
+                    && (from_hsl.g as i16 - sample.g as i16).abs() <= 1
+                    && (from_hsl.b as i16 - sample.b as i16).abs() <= 1,
+                "HSL round-trip mismatch for {sample:?}: {from_hsl:?}"
+            );
+        }
     }
 }

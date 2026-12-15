@@ -8,6 +8,24 @@
 use astraterm_config::schema::{BellMode, CursorStyle};
 use astraterm_config::{Config, Palette, Rgb, TabBarPosition};
 
+/// Logical section of a theme palette shown in the colour list.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PaletteGroup {
+    CoreChrome,
+    AnsiNormal,
+    AnsiBright,
+}
+
+impl PaletteGroup {
+    pub const fn title(self) -> &'static str {
+        match self {
+            PaletteGroup::CoreChrome => "Core & Chrome (13)",
+            PaletteGroup::AnsiNormal => "ANSI Normal (0-7)",
+            PaletteGroup::AnsiBright => "ANSI Bright (8-15)",
+        }
+    }
+}
+
 /// Which palette colour the theme editor is changing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PaletteEntry {
@@ -17,21 +35,97 @@ pub enum PaletteEntry {
     Cursor,
     CursorText,
     SelectionBackground,
-    PaneBorder,
+    SelectionForeground,
     TabBarBackground,
+    TabActiveBackground,
+    TabActiveForeground,
+    TabInactiveForeground,
+    PaneBorder,
+    PaneBorderFocused,
+    Ansi0,
+    Ansi1,
+    Ansi2,
+    Ansi3,
+    Ansi4,
+    Ansi5,
+    Ansi6,
+    Ansi7,
+    Ansi8,
+    Ansi9,
+    Ansi10,
+    Ansi11,
+    Ansi12,
+    Ansi13,
+    Ansi14,
+    Ansi15,
 }
 
 impl PaletteEntry {
-    pub const ALL: [PaletteEntry; 8] = [
+    pub const ALL: [PaletteEntry; 29] = [
         PaletteEntry::Background,
         PaletteEntry::Foreground,
         PaletteEntry::Accent,
         PaletteEntry::Cursor,
         PaletteEntry::CursorText,
         PaletteEntry::SelectionBackground,
-        PaletteEntry::PaneBorder,
+        PaletteEntry::SelectionForeground,
         PaletteEntry::TabBarBackground,
+        PaletteEntry::TabActiveBackground,
+        PaletteEntry::TabActiveForeground,
+        PaletteEntry::TabInactiveForeground,
+        PaletteEntry::PaneBorder,
+        PaletteEntry::PaneBorderFocused,
+        PaletteEntry::Ansi0,
+        PaletteEntry::Ansi1,
+        PaletteEntry::Ansi2,
+        PaletteEntry::Ansi3,
+        PaletteEntry::Ansi4,
+        PaletteEntry::Ansi5,
+        PaletteEntry::Ansi6,
+        PaletteEntry::Ansi7,
+        PaletteEntry::Ansi8,
+        PaletteEntry::Ansi9,
+        PaletteEntry::Ansi10,
+        PaletteEntry::Ansi11,
+        PaletteEntry::Ansi12,
+        PaletteEntry::Ansi13,
+        PaletteEntry::Ansi14,
+        PaletteEntry::Ansi15,
     ];
+
+    pub const fn group(self) -> PaletteGroup {
+        match self {
+            PaletteEntry::Background
+            | PaletteEntry::Foreground
+            | PaletteEntry::Accent
+            | PaletteEntry::Cursor
+            | PaletteEntry::CursorText
+            | PaletteEntry::SelectionBackground
+            | PaletteEntry::SelectionForeground
+            | PaletteEntry::TabBarBackground
+            | PaletteEntry::TabActiveBackground
+            | PaletteEntry::TabActiveForeground
+            | PaletteEntry::TabInactiveForeground
+            | PaletteEntry::PaneBorder
+            | PaletteEntry::PaneBorderFocused => PaletteGroup::CoreChrome,
+            PaletteEntry::Ansi0
+            | PaletteEntry::Ansi1
+            | PaletteEntry::Ansi2
+            | PaletteEntry::Ansi3
+            | PaletteEntry::Ansi4
+            | PaletteEntry::Ansi5
+            | PaletteEntry::Ansi6
+            | PaletteEntry::Ansi7 => PaletteGroup::AnsiNormal,
+            PaletteEntry::Ansi8
+            | PaletteEntry::Ansi9
+            | PaletteEntry::Ansi10
+            | PaletteEntry::Ansi11
+            | PaletteEntry::Ansi12
+            | PaletteEntry::Ansi13
+            | PaletteEntry::Ansi14
+            | PaletteEntry::Ansi15 => PaletteGroup::AnsiBright,
+        }
+    }
 
     pub const fn label(self) -> &'static str {
         match self {
@@ -40,9 +134,86 @@ impl PaletteEntry {
             PaletteEntry::Accent => "Accent",
             PaletteEntry::Cursor => "Cursor",
             PaletteEntry::CursorText => "Cursor text",
-            PaletteEntry::SelectionBackground => "Selection",
-            PaletteEntry::PaneBorder => "Focused border",
-            PaletteEntry::TabBarBackground => "Tab bar",
+            PaletteEntry::SelectionBackground => "Selection bg",
+            PaletteEntry::SelectionForeground => "Selection fg",
+            PaletteEntry::TabBarBackground => "Tab bar bg",
+            PaletteEntry::TabActiveBackground => "Tab active bg",
+            PaletteEntry::TabActiveForeground => "Tab active fg",
+            PaletteEntry::TabInactiveForeground => "Tab inactive fg",
+            PaletteEntry::PaneBorder => "Pane border",
+            PaletteEntry::PaneBorderFocused => "Focused border",
+            PaletteEntry::Ansi0 => "0 Black",
+            PaletteEntry::Ansi1 => "1 Red",
+            PaletteEntry::Ansi2 => "2 Green",
+            PaletteEntry::Ansi3 => "3 Yellow",
+            PaletteEntry::Ansi4 => "4 Blue",
+            PaletteEntry::Ansi5 => "5 Magenta",
+            PaletteEntry::Ansi6 => "6 Cyan",
+            PaletteEntry::Ansi7 => "7 White",
+            PaletteEntry::Ansi8 => "8 Bright Black",
+            PaletteEntry::Ansi9 => "9 Bright Red",
+            PaletteEntry::Ansi10 => "10 Bright Green",
+            PaletteEntry::Ansi11 => "11 Bright Yellow",
+            PaletteEntry::Ansi12 => "12 Bright Blue",
+            PaletteEntry::Ansi13 => "13 Bright Magenta",
+            PaletteEntry::Ansi14 => "14 Bright Cyan",
+            PaletteEntry::Ansi15 => "15 Bright White",
+        }
+    }
+
+    pub const fn toml_key(self) -> &'static str {
+        match self {
+            PaletteEntry::Background => "background",
+            PaletteEntry::Foreground => "foreground",
+            PaletteEntry::Accent => "accent",
+            PaletteEntry::Cursor => "cursor",
+            PaletteEntry::CursorText => "cursor_text",
+            PaletteEntry::SelectionBackground => "selection_background",
+            PaletteEntry::SelectionForeground => "selection_foreground",
+            PaletteEntry::TabBarBackground => "tab_bar_background",
+            PaletteEntry::TabActiveBackground => "tab_active_background",
+            PaletteEntry::TabActiveForeground => "tab_active_foreground",
+            PaletteEntry::TabInactiveForeground => "tab_inactive_foreground",
+            PaletteEntry::PaneBorder => "pane_border",
+            PaletteEntry::PaneBorderFocused => "pane_border_focused",
+            PaletteEntry::Ansi0 => "ansi[0]",
+            PaletteEntry::Ansi1 => "ansi[1]",
+            PaletteEntry::Ansi2 => "ansi[2]",
+            PaletteEntry::Ansi3 => "ansi[3]",
+            PaletteEntry::Ansi4 => "ansi[4]",
+            PaletteEntry::Ansi5 => "ansi[5]",
+            PaletteEntry::Ansi6 => "ansi[6]",
+            PaletteEntry::Ansi7 => "ansi[7]",
+            PaletteEntry::Ansi8 => "ansi[8]",
+            PaletteEntry::Ansi9 => "ansi[9]",
+            PaletteEntry::Ansi10 => "ansi[10]",
+            PaletteEntry::Ansi11 => "ansi[11]",
+            PaletteEntry::Ansi12 => "ansi[12]",
+            PaletteEntry::Ansi13 => "ansi[13]",
+            PaletteEntry::Ansi14 => "ansi[14]",
+            PaletteEntry::Ansi15 => "ansi[15]",
+        }
+    }
+
+    pub const fn ansi_slot(slot: usize) -> Option<Self> {
+        match slot {
+            0 => Some(PaletteEntry::Ansi0),
+            1 => Some(PaletteEntry::Ansi1),
+            2 => Some(PaletteEntry::Ansi2),
+            3 => Some(PaletteEntry::Ansi3),
+            4 => Some(PaletteEntry::Ansi4),
+            5 => Some(PaletteEntry::Ansi5),
+            6 => Some(PaletteEntry::Ansi6),
+            7 => Some(PaletteEntry::Ansi7),
+            8 => Some(PaletteEntry::Ansi8),
+            9 => Some(PaletteEntry::Ansi9),
+            10 => Some(PaletteEntry::Ansi10),
+            11 => Some(PaletteEntry::Ansi11),
+            12 => Some(PaletteEntry::Ansi12),
+            13 => Some(PaletteEntry::Ansi13),
+            14 => Some(PaletteEntry::Ansi14),
+            15 => Some(PaletteEntry::Ansi15),
+            _ => None,
         }
     }
 
@@ -54,8 +225,29 @@ impl PaletteEntry {
             PaletteEntry::Cursor => palette.cursor,
             PaletteEntry::CursorText => palette.cursor_text,
             PaletteEntry::SelectionBackground => palette.selection_background,
-            PaletteEntry::PaneBorder => palette.pane_border_focused,
+            PaletteEntry::SelectionForeground => palette.selection_foreground,
             PaletteEntry::TabBarBackground => palette.tab_bar_background,
+            PaletteEntry::TabActiveBackground => palette.tab_active_background,
+            PaletteEntry::TabActiveForeground => palette.tab_active_foreground,
+            PaletteEntry::TabInactiveForeground => palette.tab_inactive_foreground,
+            PaletteEntry::PaneBorder => palette.pane_border,
+            PaletteEntry::PaneBorderFocused => palette.pane_border_focused,
+            PaletteEntry::Ansi0 => palette.ansi[0],
+            PaletteEntry::Ansi1 => palette.ansi[1],
+            PaletteEntry::Ansi2 => palette.ansi[2],
+            PaletteEntry::Ansi3 => palette.ansi[3],
+            PaletteEntry::Ansi4 => palette.ansi[4],
+            PaletteEntry::Ansi5 => palette.ansi[5],
+            PaletteEntry::Ansi6 => palette.ansi[6],
+            PaletteEntry::Ansi7 => palette.ansi[7],
+            PaletteEntry::Ansi8 => palette.ansi[8],
+            PaletteEntry::Ansi9 => palette.ansi[9],
+            PaletteEntry::Ansi10 => palette.ansi[10],
+            PaletteEntry::Ansi11 => palette.ansi[11],
+            PaletteEntry::Ansi12 => palette.ansi[12],
+            PaletteEntry::Ansi13 => palette.ansi[13],
+            PaletteEntry::Ansi14 => palette.ansi[14],
+            PaletteEntry::Ansi15 => palette.ansi[15],
         }
     }
 
@@ -67,8 +259,29 @@ impl PaletteEntry {
             PaletteEntry::Cursor => palette.cursor = color,
             PaletteEntry::CursorText => palette.cursor_text = color,
             PaletteEntry::SelectionBackground => palette.selection_background = color,
-            PaletteEntry::PaneBorder => palette.pane_border_focused = color,
+            PaletteEntry::SelectionForeground => palette.selection_foreground = color,
             PaletteEntry::TabBarBackground => palette.tab_bar_background = color,
+            PaletteEntry::TabActiveBackground => palette.tab_active_background = color,
+            PaletteEntry::TabActiveForeground => palette.tab_active_foreground = color,
+            PaletteEntry::TabInactiveForeground => palette.tab_inactive_foreground = color,
+            PaletteEntry::PaneBorder => palette.pane_border = color,
+            PaletteEntry::PaneBorderFocused => palette.pane_border_focused = color,
+            PaletteEntry::Ansi0 => palette.ansi[0] = color,
+            PaletteEntry::Ansi1 => palette.ansi[1] = color,
+            PaletteEntry::Ansi2 => palette.ansi[2] = color,
+            PaletteEntry::Ansi3 => palette.ansi[3] = color,
+            PaletteEntry::Ansi4 => palette.ansi[4] = color,
+            PaletteEntry::Ansi5 => palette.ansi[5] = color,
+            PaletteEntry::Ansi6 => palette.ansi[6] = color,
+            PaletteEntry::Ansi7 => palette.ansi[7] = color,
+            PaletteEntry::Ansi8 => palette.ansi[8] = color,
+            PaletteEntry::Ansi9 => palette.ansi[9] = color,
+            PaletteEntry::Ansi10 => palette.ansi[10] = color,
+            PaletteEntry::Ansi11 => palette.ansi[11] = color,
+            PaletteEntry::Ansi12 => palette.ansi[12] = color,
+            PaletteEntry::Ansi13 => palette.ansi[13] = color,
+            PaletteEntry::Ansi14 => palette.ansi[14] = color,
+            PaletteEntry::Ansi15 => palette.ansi[15] = color,
         }
     }
 }
@@ -935,7 +1148,10 @@ mod tests {
             Field::Bell.step(&mut config, 1, &themes());
             seen.push(config.terminal.bell);
         }
-        assert_eq!(config.terminal.bell, start, "it wraps after the third value");
+        assert_eq!(
+            config.terminal.bell, start,
+            "it wraps after the third value"
+        );
         assert_eq!(config.terminal.bell, BellMode::Visual);
         let mut labels: Vec<&str> = seen.iter().map(|mode| mode.label()).collect();
         labels.sort_unstable();

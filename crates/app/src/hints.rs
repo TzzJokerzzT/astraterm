@@ -5,7 +5,7 @@
 //! overlapping spans by priority, and assigns prefix-free home-row labels.
 
 use astraterm_core::PaneId;
-use astraterm_platform::linux::is_safe_url;
+use astraterm_platform::linux::{is_safe_file_uri, is_safe_url};
 use astraterm_terminal::Snapshot;
 
 const LABEL_ALPHABET: &[u8] = b"asdfghjklqwertyuiopzxcvbnm";
@@ -172,7 +172,7 @@ fn scan_osc8_runs(
         while idx < cells.len() && cells[idx].hyperlink() == Some(uri) {
             idx += 1;
         }
-        if is_safe_url(uri) {
+        if is_safe_url(uri) || is_safe_file_uri(uri) {
             out.push(Candidate {
                 row,
                 col: start,
@@ -381,6 +381,22 @@ mod tests {
 
         assert_eq!(hints[3].kind, HintKind::Hash);
         assert_eq!(hints[3].text, "a1b2c3d");
+    }
+
+    #[test]
+    fn scans_local_file_osc8_hyperlinks() {
+        let snap = snapshot_of(
+            "\x1b]8;;file:///tmp/example.txt\x1b\\example.txt\x1b]8;;\x1b\\",
+            80,
+            2,
+        );
+        let hints = scan_snapshot(&snap);
+        assert!(
+            hints
+                .iter()
+                .any(|h| h.kind == HintKind::Osc8 && h.text == "file:///tmp/example.txt"),
+            "expected local file OSC 8 hint, got {hints:?}"
+        );
     }
 
     #[test]

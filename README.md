@@ -81,9 +81,12 @@ typed TOML configuration model with a live graphical settings panel.
   retained-canvas damaged-row repaints, grid-anchored glyphs, opt-in ligatures
   (`font.ligatures`), and typography controls (`integer_cell_width`, `hinting`,
   `solid_shades`).
-- **Status bar & live theme editor**: session/workspace metadata on the left and
-  `/proc`-sampled CPU, RAM, and clock on the right; `Ctrl+,` opens the native
-  settings panel with a live theme color editor saving to
+- **Status bar & interactive 29-field colour picker**: session/workspace metadata
+  on the left and `/proc`-sampled CPU, RAM, and clock on the right; `Ctrl+,` opens
+  the native settings panel with a `Colours & themes` editor listing all 29 theme
+  fields (`Core & Chrome` + ANSI `0–15`) alongside a live 2D SV picker,
+  `RGB`/`HSV`/`HSL` sliders, Hue bar, HEX edit/copy/revert, Current vs. Original
+  comparison, and 16 quick ANSI swatches saving custom themes to
   `~/.config/astraterm/themes/`.
 - **Modern terminal & desktop protocols**: kitty keyboard protocol (on by
   default), `XTVERSION` (`CSI > q`), opt-in inline images (kitty graphics with
@@ -339,10 +342,10 @@ Keyboard Shortcuts overlay (`Ctrl+Alt+K`), or configured in the `[keys]` table o
 The mouse is part of the same model. Double click selects the word under the
 pointer (`[terminal] word_delimiters`), triple click selects the line, `Alt`+drag
 selects a rectangle whose copy keeps its padding, and a middle click pastes the
-primary selection. `Ctrl`+click opens a link only when
-`[terminal] open_urls_on_click` is enabled (it is by default): the destination is
-the cell's `OSC 8` hyperlink when it carries one, otherwise the visible text under
-the pointer. Previous and next prompt jumps work where the shell emits `OSC 133`
+primary selection. `Ctrl`+click opens web links or existing local files and paths
+(including `file://` `OSC 8` links and `:line[:col]` paths resolved against the
+pane's live directory) when `[terminal] open_urls_on_click` is enabled (it is
+by default). Previous and next prompt jumps work where the shell emits `OSC 133`
 marks.
 
 Chord syntax in `[keys]`: lower-case tokens joined by `+`, for example

@@ -23,7 +23,7 @@ use astraterm_platform::linux;
 use astraterm_platform::notifications::{MAX_BODY_CHARS, MAX_TITLE_CHARS, Notifications, sanitize};
 use astraterm_platform::paths::StatePaths;
 use astraterm_platform::system::SystemMonitor;
-use astraterm_settings_ui::panel::{PanelAction, PanelKey, SettingsPanel};
+use astraterm_settings_ui::panel::{PanelAction, PanelKey, Section, SettingsPanel};
 use astraterm_terminal::input::{
     self, KeyEventType, MouseEvent, MouseKind, TermKey, encode_key, encode_mouse,
 };
@@ -52,9 +52,10 @@ use crate::paste;
 use crate::prefs::{FONT_SIZE_STEP, Preferences, next_font_size};
 use crate::shortcuts::{ShortcutsMode, ShortcutsMutation, ShortcutsOverlay};
 use crate::ui::{
-    ClickInfo, ConfirmDialog, DragState, ExitCleanup, Floating, FloatingPress, Overlay,
-    PendingAction, RenameOverlay, SessionImages, WindowUi, closes_floating, divider_drag_at,
-    open_clicked_url, plan_exit_cleanup, plan_floating_press, split_lands_in_floating,
+    ClickInfo, ColorDragTarget, ColorsHit, ColorsLayout, ConfirmDialog, DragState, ExitCleanup,
+    Floating, FloatingPress, Overlay, PendingAction, RenameOverlay, SessionImages, WindowUi,
+    closes_floating, colors_visible_rows, divider_drag_at, hit_test_settings_tab,
+    open_clicked_target, plan_exit_cleanup, plan_floating_press, split_lands_in_floating,
 };
 use crate::workspaces::{self, WorkspacesMode, WorkspacesOverlay};
 
@@ -3039,6 +3040,7 @@ impl Application {
         // Each row occupies two lines (label + value) in the projection.
         let rows = (size.height as f32 / (metrics.height as f32 * 2.0)) as usize;
         panel.set_visible_rows(rows.saturating_sub(5).max(4));
+        panel.set_color_list_visible_rows(colors_visible_rows(size, metrics));
         self.with_window(window_id, |ui| {
             ui.overlay = Overlay::Settings(Box::new(panel));
             ui.window.request_redraw();
@@ -3794,17 +3796,46 @@ impl Application {
         }
 
         match hint.kind {
-            HintKind::Osc8 | HintKind::Url => match linux::open_url(&hint.text) {
-                Ok(()) => {
-                    self.with_window(window_id, |ui| {
-                        ui.set_status(format!("opened {}", hint.text))
-                    });
+            HintKind::Osc8 | HintKind::Url => {
+                let outcome = if let Some(path) = linux::parse_file_uri(&hint.text) {
+                    linux::open_path(&path).map(|()| path.display().to_string())
+                } else {
+                    linux::open_url(&hint.text).map(|()| hint.text.clone())
+                };
+                match outcome {
+                    Ok(display) => {
+                        self.with_window(window_id, |ui| {
+                            ui.set_status(format!("opened {display}"))
+                        });
+                    }
+                    Err(error) => {
+                        self.with_window(window_id, |ui| ui.set_status(error));
+                    }
                 }
-                Err(error) => {
-                    self.with_window(window_id, |ui| ui.set_status(error));
+            }
+            HintKind::Path => {
+                let recorded_cwd = self
+                    .windows
+                    .get(&window_id)
+                    .and_then(|ui| ui.panes.get(&pane))
+                    .and_then(|meta| meta.cwd.clone());
+                let cwd = self.parent_live_cwd(Some(pane), recorded_cwd);
+                if let Some(path) = linux::resolve_local_path(&hint.text, cwd.as_deref()) {
+                    match linux::open_path(&path) {
+                        Ok(()) => {
+                            self.with_window(window_id, |ui| {
+                                ui.set_status(format!("opened {}", path.display()))
+                            });
+                        }
+                        Err(error) => {
+                            self.with_window(window_id, |ui| ui.set_status(error));
+                        }
+                    }
+                } else {
+                    self.queue_copy(window_id, EXPLICIT_CLIPBOARD, hint.text);
                 }
-            },
-            HintKind::Path | HintKind::Hash => {
+            }
+            HintKind::Hash => {
                 self.queue_copy(window_id, EXPLICIT_CLIPBOARD, hint.text);
             }
         }
@@ -4303,24 +4334,54 @@ impl Application {
 
     fn handle_settings_key(&mut self, window_id: WinitWindowId, event: &winit::event::KeyEvent) {
         use winit::keyboard::{Key, NamedKey as WK};
+        let shift = self.mods.shift_key();
+        let ctrl = self.mods.control_key();
         let key = match &event.logical_key {
             Key::Named(WK::ArrowUp) => PanelKey::Up,
             Key::Named(WK::ArrowDown) => PanelKey::Down,
-            Key::Named(WK::ArrowLeft) => PanelKey::Left,
-            Key::Named(WK::ArrowRight) => PanelKey::Right,
+            Key::Named(WK::ArrowLeft) => {
+                if shift {
+                    PanelKey::ShiftLeft
+                } else {
+                    PanelKey::Left
+                }
+            }
+            Key::Named(WK::ArrowRight) => {
+                if shift {
+                    PanelKey::ShiftRight
+                } else {
+                    PanelKey::Right
+                }
+            }
             Key::Named(WK::PageUp) => PanelKey::PageUp,
             Key::Named(WK::PageDown) => PanelKey::PageDown,
             Key::Named(WK::Home) => PanelKey::Home,
             Key::Named(WK::End) => PanelKey::End,
             Key::Named(WK::Enter) => PanelKey::Enter,
             Key::Named(WK::Escape) => PanelKey::Escape,
-            Key::Named(WK::Tab) => PanelKey::Tab,
+            Key::Named(WK::Tab) => {
+                if shift {
+                    PanelKey::ShiftTab
+                } else {
+                    PanelKey::Tab
+                }
+            }
             Key::Named(WK::Backspace) => PanelKey::Backspace,
-            Key::Named(WK::Space) => PanelKey::Char(' '),
-            Key::Character(text) => match text.chars().next() {
-                Some(ch) => PanelKey::Char(ch),
-                None => return,
-            },
+            Key::Named(WK::Space) if !ctrl => PanelKey::Char(' '),
+            Key::Character(text) => {
+                let Some(ch) = text.chars().next() else {
+                    return;
+                };
+                if ctrl {
+                    match ch.to_ascii_lowercase() {
+                        's' => PanelKey::SaveShortcut,
+                        'r' => PanelKey::ResetSection,
+                        _ => return,
+                    }
+                } else {
+                    PanelKey::Char(ch)
+                }
+            }
             _ => return,
         };
 
@@ -4334,6 +4395,10 @@ impl Application {
             return;
         };
 
+        self.apply_settings_action(window_id, action);
+    }
+
+    fn apply_settings_action(&mut self, window_id: WinitWindowId, action: PanelAction) {
         match action {
             PanelAction::Consumed => {}
             PanelAction::Close => {
@@ -4395,6 +4460,15 @@ impl Application {
                     }
                 }
             }
+            PanelAction::CopyText(text) => {
+                self.queue_copy(window_id, EXPLICIT_CLIPBOARD, text.clone());
+                self.with_window(window_id, |ui| {
+                    if let Overlay::Settings(panel) = &mut ui.overlay {
+                        panel.set_message(format!("copied {text}"));
+                    }
+                    ui.set_status(format!("copied {text}"));
+                });
+            }
             PanelAction::Message(message) => {
                 self.with_window(window_id, |ui| {
                     if let Overlay::Settings(panel) = &mut ui.overlay {
@@ -4444,6 +4518,150 @@ impl Application {
             },
         }
         self.with_window(window_id, |ui| ui.window.request_redraw());
+    }
+
+    fn handle_settings_click(&mut self, window_id: WinitWindowId, x: f64, y: f64) {
+        let shift = self.mods.shift_key();
+        let outcome = self
+            .with_window(window_id, |ui| {
+                let size = ui.size;
+                let metrics = ui.metrics;
+                let Overlay::Settings(panel) = &mut ui.overlay else {
+                    return None;
+                };
+                if let Some(target_section) =
+                    hit_test_settings_tab(size, metrics, panel.section, x, y)
+                {
+                    panel.select_section(target_section);
+                    panel.set_color_list_visible_rows(colors_visible_rows(size, metrics));
+                    return Some((PanelAction::Consumed, None));
+                }
+                if panel.section != Section::Colors {
+                    return None;
+                }
+
+                let layout = ColorsLayout::build(size, metrics, panel);
+                let hit = layout.hit_test(x, y)?;
+                if panel.is_editing_theme_name()
+                    && matches!(
+                        hit,
+                        ColorsHit::ThemePrev
+                            | ColorsHit::ThemeNext
+                            | ColorsHit::SaveTheme
+                            | ColorsHit::ResetTheme
+                    )
+                {
+                    return Some((PanelAction::Consumed, None));
+                }
+
+                let mut drag = None;
+                let action = match hit {
+                    ColorsHit::SectionTab(section) => {
+                        panel.select_section(section);
+                        PanelAction::Consumed
+                    }
+                    ColorsHit::ThemePrev => panel.step_theme(-1),
+                    ColorsHit::ThemeNext => panel.step_theme(1),
+                    ColorsHit::SaveTheme => {
+                        panel.start_save_theme();
+                        PanelAction::Consumed
+                    }
+                    ColorsHit::ResetTheme => panel.reset_all_colors(),
+                    ColorsHit::Entry(entry) => {
+                        panel.select_palette_entry(entry);
+                        PanelAction::Consumed
+                    }
+                    ColorsHit::SvSquare => {
+                        drag = Some(ColorDragTarget::SvSquare);
+                        let (s, v) = layout.sv_at(x, y);
+                        panel.set_current_color_sv(s, v)
+                    }
+                    ColorsHit::HexBox => {
+                        panel.start_hex_edit();
+                        PanelAction::Consumed
+                    }
+                    ColorsHit::CopyHex => {
+                        PanelAction::CopyText(panel.palette_entry().get(panel.palette()).to_hex())
+                    }
+                    ColorsHit::RevertColor => panel.revert_current_color(),
+                    ColorsHit::Model(model) => {
+                        panel.set_color_model(model);
+                        PanelAction::Consumed
+                    }
+                    ColorsHit::SliderDec(ch) => {
+                        panel.set_active_slider(ch);
+                        panel.step_channel(ch, if shift { -10 } else { -1 })
+                    }
+                    ColorsHit::SliderInc(ch) => {
+                        panel.set_active_slider(ch);
+                        panel.step_channel(ch, if shift { 10 } else { 1 })
+                    }
+                    ColorsHit::SliderTrack(ch) => {
+                        drag = Some(ColorDragTarget::Channel(ch));
+                        let frac = layout.slider_fraction_at(ch, x);
+                        panel.set_channel_fraction(ch, frac)
+                    }
+                    ColorsHit::HueBar => {
+                        drag = Some(ColorDragTarget::HueBar);
+                        let hue = layout.hue_at(x);
+                        panel.set_current_color_hue(hue)
+                    }
+                    ColorsHit::AnsiSwatch(slot) => {
+                        let color = panel.palette().ansi[slot];
+                        panel.set_current_color_rgb(color)
+                    }
+                };
+                if let Some(target) = drag {
+                    ui.drag = DragState::ColorPicker(target);
+                }
+                Some((action, drag))
+            })
+            .flatten();
+
+        if let Some((action, _)) = outcome {
+            self.apply_settings_action(window_id, action);
+        }
+    }
+
+    fn apply_color_drag(
+        &mut self,
+        window_id: WinitWindowId,
+        target: ColorDragTarget,
+        x: f64,
+        y: f64,
+    ) {
+        let action = self
+            .with_window(window_id, |ui| {
+                let size = ui.size;
+                let metrics = ui.metrics;
+                let Overlay::Settings(panel) = &mut ui.overlay else {
+                    return None;
+                };
+                if panel.section != Section::Colors {
+                    return None;
+                }
+                let layout = ColorsLayout::build(size, metrics, panel);
+                let action = match target {
+                    ColorDragTarget::SvSquare => {
+                        let (s, v) = layout.sv_at(x, y);
+                        panel.set_current_color_sv(s, v)
+                    }
+                    ColorDragTarget::HueBar => {
+                        let hue = layout.hue_at(x);
+                        panel.set_current_color_hue(hue)
+                    }
+                    ColorDragTarget::Channel(ch) => {
+                        let frac = layout.slider_fraction_at(ch, x);
+                        panel.set_channel_fraction(ch, frac)
+                    }
+                };
+                Some(action)
+            })
+            .flatten();
+
+        if let Some(action) = action {
+            self.apply_settings_action(window_id, action);
+        }
     }
 
     fn handle_confirm_key(
@@ -4956,6 +5174,21 @@ impl Application {
         let Some(ui) = self.windows.get(&window_id) else {
             return;
         };
+        if matches!(ui.overlay, Overlay::Settings(_)) {
+            if button == MouseButton::Left {
+                match state {
+                    ElementState::Pressed => self.handle_settings_click(window_id, x, y),
+                    ElementState::Released => {
+                        self.with_window(window_id, |ui| {
+                            if matches!(ui.drag, DragState::ColorPicker(_)) {
+                                ui.drag = DragState::None;
+                            }
+                        });
+                    }
+                }
+            }
+            return;
+        }
         if matches!(
             ui.overlay,
             Overlay::Confirm(_)
@@ -5187,27 +5420,31 @@ impl Application {
         column: u16,
         row: u16,
     ) -> bool {
-        let open_enabled = self
-            .windows
-            .get(&window_id)
-            .map(|ui| ui.config.terminal.open_urls_on_click)
-            .unwrap_or(false);
+        let Some((open_enabled, recorded_cwd)) = self.windows.get(&window_id).map(|ui| {
+            let cwd = ui.panes.get(&pane).and_then(|meta| meta.cwd.clone());
+            (ui.config.terminal.open_urls_on_click, cwd)
+        }) else {
+            return false;
+        };
         if !open_enabled {
             return false;
         }
+        let cwd = self.parent_live_cwd(Some(pane), recorded_cwd);
         let opened = self.sessions.for_pane_mut(pane).and_then(|session| {
             let snapshot = session.snapshot();
             let line = snapshot.lines.get(row as usize)?;
-            open_clicked_url(
+            open_clicked_target(
                 snapshot.cell(column, row),
                 line,
                 column as usize,
+                cwd.as_deref(),
                 linux::open_url,
+                linux::open_path,
             )
         });
         let Some(opened) = opened else { return false };
         let message = match opened.result {
-            Ok(()) => format!("opened {}", opened.url),
+            Ok(()) => format!("opened {}", opened.display),
             Err(error) => error,
         };
         self.with_window(window_id, |ui| ui.set_status(message));
@@ -5271,6 +5508,9 @@ impl Application {
                     self.sync_sizes(window_id);
                 }
             }
+            DragState::ColorPicker(target) => {
+                self.apply_color_drag(window_id, target, x, y);
+            }
             DragState::None => {}
         }
 
@@ -5332,6 +5572,23 @@ impl Application {
     }
 
     fn handle_wheel(&mut self, window_id: WinitWindowId, delta: MouseScrollDelta) {
+        let lines = match delta {
+            MouseScrollDelta::LineDelta(_, lines) => lines,
+            MouseScrollDelta::PixelDelta(position) => position.y as f32 / 20.0,
+        };
+        if lines == 0.0 {
+            return;
+        }
+        if let Some(ui) = self.windows.get_mut(&window_id)
+            && let Overlay::Settings(panel) = &mut ui.overlay
+        {
+            if panel.section == Section::Colors {
+                let step = if lines > 0.0 { -2 } else { 2 };
+                panel.scroll_color_list(step);
+                ui.window.request_redraw();
+            }
+            return;
+        }
         let Some(ui) = self.windows.get(&window_id) else {
             return;
         };
@@ -5347,13 +5604,6 @@ impl Application {
         else {
             return;
         };
-        let lines = match delta {
-            MouseScrollDelta::LineDelta(_, lines) => lines,
-            MouseScrollDelta::PixelDelta(position) => position.y as f32 / 20.0,
-        };
-        if lines == 0.0 {
-            return;
-        }
         if modes.mouse_reporting() {
             let Some((x, y)) = self.cursor else { return };
             let Some((column, row)) = ui.cell_at(pane, x, y) else {

@@ -96,6 +96,13 @@ page records the state and the numbers.
   and delete named multi-window layouts under `$XDG_STATE_HOME/astraterm/workspaces/`
   while auto-saving the previous named workspace on switch and surfacing `ws:<name>`
   in the status bar.
+- **Visual 29-field colour picker & local file link opening.** `Colours & themes`
+  in the native Settings panel (`Ctrl+,`) lists all 29 theme colours (`Core & Chrome`
+  and ANSI `0–15`) beside an interactive 2D saturation/value picker, `RGB`/`HSV`/`HSL`
+  sliders, Hue bar, HEX edit/copy/revert, Current vs. Original preview, and 16 ANSI
+  swatches. `Ctrl+Click` and Quick Hints (`Ctrl+Shift+H`) also resolve and open
+  existing local files/paths (including `file://` URIs and `:line[:col]` paths
+  relative to the pane's live CWD).
 - **Unix domain socket IPC remote control (`astraterm msg`).** Drives a running
   AstraTerm instance over `$ASTRATERM_SOCKET` or `$XDG_RUNTIME_DIR/astraterm/ipc.sock`
   (`new-tab`, `split`, `new-window`, `send-text`, `set-theme`, `toggle-floating`,

@@ -130,6 +130,8 @@ pub enum PanelKey {
     Down,
     Left,
     Right,
+    ShiftLeft,
+    ShiftRight,
     PageUp,
     PageDown,
     Home,
@@ -137,9 +139,54 @@ pub enum PanelKey {
     Enter,
     Escape,
     Tab,
+    ShiftTab,
     Backspace,
     Char(char),
     ResetSection,
+    SaveShortcut,
+}
+
+/// Colour space shown by the three interactive sliders in `Colours & themes`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ColorModel {
+    Rgb,
+    Hsv,
+    Hsl,
+}
+
+impl ColorModel {
+    pub const ALL: [ColorModel; 3] = [ColorModel::Rgb, ColorModel::Hsv, ColorModel::Hsl];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            ColorModel::Rgb => "RGB",
+            ColorModel::Hsv => "HSV",
+            ColorModel::Hsl => "HSL",
+        }
+    }
+
+    pub const fn channel_labels(self) -> [&'static str; 3] {
+        match self {
+            ColorModel::Rgb => ["R", "G", "B"],
+            ColorModel::Hsv => ["H", "S", "V"],
+            ColorModel::Hsl => ["H", "S", "L"],
+        }
+    }
+
+    pub const fn channel_maxes(self) -> [u16; 3] {
+        match self {
+            ColorModel::Rgb => [255, 255, 255],
+            ColorModel::Hsv | ColorModel::Hsl => [360, 100, 100],
+        }
+    }
+
+    pub const fn next(self) -> Self {
+        match self {
+            ColorModel::Rgb => ColorModel::Hsv,
+            ColorModel::Hsv => ColorModel::Hsl,
+            ColorModel::Hsl => ColorModel::Rgb,
+        }
+    }
 }
 
 /// What the panel wants the application to do after a key press.
@@ -159,6 +206,8 @@ pub enum PanelAction {
     PreviewPalette(Box<Palette>),
     /// Save the edited palette as a named theme and select it.
     SaveTheme { name: String, palette: Box<Palette> },
+    /// Copy `text` (such as a colour `#rrggbb` value) to the clipboard.
+    CopyText(String),
 }
 
 /// Visual role of one projected line.
@@ -234,8 +283,24 @@ pub struct SettingsPanel {
     themes: Vec<Theme>,
     /// Palette being edited; seeded from the selected theme.
     palette: Palette,
+    /// Baseline palette before local colour adjustments, used for Original comparison & Revert.
+    original_palette: Palette,
     /// Which palette entry the editor is changing.
     palette_entry: PaletteEntry,
+    /// Active slider colour space in the Colours tab.
+    color_model: ColorModel,
+    /// Currently focused channel slider (`0..3`) for Left/Right keyboard stepping.
+    active_slider: usize,
+    /// First visible item index in the 29-field colour list.
+    color_list_scroll: usize,
+    /// How many field rows fit in the colour list column.
+    color_list_visible_rows: usize,
+    /// Cached HSV coordinates so dragging to black/white preserves the chosen Hue.
+    color_hue: f32,
+    color_sat: f32,
+    color_val: f32,
+    /// True while the inline buffer holds a `#rrggbb` edit in the Colours tab.
+    editing_hex: bool,
     /// True while the inline buffer holds a new theme name.
     editing_theme_name: bool,
     /// Reminder of which settings need a new session.
@@ -257,6 +322,9 @@ impl SettingsPanel {
             .find(|theme| theme.name.eq_ignore_ascii_case(&config.appearance.theme))
             .map(|theme| theme.palette.clone())
             .unwrap_or_else(Palette::midnight);
+        let original_palette = palette.clone();
+        let entry = PaletteEntry::Background;
+        let (h, s, v) = entry.get(&palette).to_hsv();
         Self {
             section: Section::Appearance,
             focus: 0,
@@ -268,7 +336,16 @@ impl SettingsPanel {
             issues,
             themes,
             palette,
-            palette_entry: PaletteEntry::Background,
+            original_palette,
+            palette_entry: entry,
+            color_model: ColorModel::Rgb,
+            active_slider: 0,
+            color_list_scroll: 0,
+            color_list_visible_rows: 16,
+            color_hue: h,
+            color_sat: s,
+            color_val: v,
+            editing_hex: false,
             editing_theme_name: false,
             restart_needed: false,
             message: None,
@@ -302,9 +379,26 @@ impl SettingsPanel {
         self.themes = themes;
     }
 
+    pub fn select_section(&mut self, section: Section) {
+        if self.section != section {
+            self.edit_buffer = None;
+            self.editing_hex = false;
+            self.editing_theme_name = false;
+            self.filtering = false;
+            self.section = section;
+            self.focus = 0;
+            self.scroll = 0;
+        }
+    }
+
     /// Theme names in picker order.
     pub fn theme_names(&self) -> Vec<String> {
         self.themes.iter().map(|theme| theme.name.clone()).collect()
+    }
+
+    /// Active base theme name shown in the Colours header.
+    pub fn active_theme_name(&self) -> &str {
+        &self.draft.appearance.theme
     }
 
     /// Palette being edited.
@@ -312,9 +406,341 @@ impl SettingsPanel {
         &self.palette
     }
 
+    /// Original unedited palette of the currently selected base theme.
+    pub fn original_palette(&self) -> &Palette {
+        &self.original_palette
+    }
+
     /// Which colour the editor is changing.
     pub fn palette_entry(&self) -> PaletteEntry {
         self.palette_entry
+    }
+
+    pub fn color_model(&self) -> ColorModel {
+        self.color_model
+    }
+
+    pub fn set_color_model(&mut self, model: ColorModel) {
+        self.color_model = model;
+    }
+
+    pub fn cycle_color_model(&mut self) {
+        self.color_model = self.color_model.next();
+    }
+
+    pub fn active_slider(&self) -> usize {
+        self.active_slider.min(2)
+    }
+
+    pub fn set_active_slider(&mut self, idx: usize) {
+        self.active_slider = idx.min(2);
+    }
+
+    pub fn color_hsv(&self) -> (f32, f32, f32) {
+        (self.color_hue, self.color_sat, self.color_val)
+    }
+
+    pub fn color_list_scroll(&self) -> usize {
+        self.color_list_scroll
+    }
+
+    pub fn color_list_visible_rows(&self) -> usize {
+        self.color_list_visible_rows.max(4)
+    }
+
+    pub fn set_color_list_visible_rows(&mut self, rows: usize) {
+        self.color_list_visible_rows = rows.max(4);
+        self.ensure_color_entry_visible();
+    }
+
+    pub fn scroll_color_list(&mut self, delta: i32) {
+        let max_scroll = PaletteEntry::ALL
+            .len()
+            .saturating_sub(self.color_list_visible_rows());
+        let next = self.color_list_scroll as i32 + delta;
+        self.color_list_scroll = next.clamp(0, max_scroll as i32) as usize;
+    }
+
+    pub fn is_editing_hex(&self) -> bool {
+        self.editing_hex && self.edit_buffer.is_some()
+    }
+
+    pub fn is_editing_theme_name(&self) -> bool {
+        self.editing_theme_name && self.edit_buffer.is_some()
+    }
+
+    pub fn edit_buffer(&self) -> Option<&str> {
+        self.edit_buffer.as_deref()
+    }
+
+    pub fn select_palette_entry(&mut self, entry: PaletteEntry) {
+        self.palette_entry = entry;
+        self.edit_buffer = None;
+        self.editing_hex = false;
+        self.sync_hsv_from_current_entry();
+        self.ensure_color_entry_visible();
+    }
+
+    fn sync_hsv_from_current_entry(&mut self) {
+        let rgb = self.palette_entry.get(&self.palette);
+        let (h, s, v) = rgb.to_hsv();
+        if s > 0.001 && v > 0.001 {
+            self.color_hue = h;
+        }
+        self.color_sat = s;
+        self.color_val = v;
+    }
+
+    fn ensure_color_entry_visible(&mut self) {
+        let idx = PaletteEntry::ALL
+            .iter()
+            .position(|entry| *entry == self.palette_entry)
+            .unwrap_or(0);
+        let window = self.color_list_visible_rows();
+        if idx < self.color_list_scroll {
+            self.color_list_scroll = idx;
+        } else if idx >= self.color_list_scroll + window {
+            self.color_list_scroll = idx + 1 - window;
+        }
+    }
+
+    /// Sets the selected entry directly to `color`, preserving hue on pure grays.
+    pub fn set_current_color_rgb(&mut self, color: Rgb) -> PanelAction {
+        self.palette_entry.set(&mut self.palette, color);
+        let (h, s, v) = color.to_hsv();
+        if s > 0.001 && v > 0.001 {
+            self.color_hue = h;
+        }
+        self.color_sat = s;
+        self.color_val = v;
+        PanelAction::PreviewPalette(Box::new(self.palette.clone()))
+    }
+
+    /// Updates saturation (`0.0..=1.0`) and value (`0.0..=1.0`) inside the 2D picker.
+    pub fn set_current_color_sv(&mut self, sat: f32, val: f32) -> PanelAction {
+        self.color_sat = sat.clamp(0.0, 1.0);
+        self.color_val = val.clamp(0.0, 1.0);
+        let color = Rgb::from_hsv(self.color_hue, self.color_sat, self.color_val);
+        self.palette_entry.set(&mut self.palette, color);
+        PanelAction::PreviewPalette(Box::new(self.palette.clone()))
+    }
+
+    /// Updates hue (`0.0..360.0`) from the spectrum bar.
+    pub fn set_current_color_hue(&mut self, hue: f32) -> PanelAction {
+        let clamped = if !hue.is_finite() {
+            0.0
+        } else {
+            hue.clamp(0.0, 359.99)
+        };
+        self.color_hue = clamped;
+        let color = match self.color_model {
+            ColorModel::Hsl => {
+                let (_, s, l) = self.palette_entry.get(&self.palette).to_hsl();
+                Rgb::from_hsl(clamped, s, l)
+            }
+            ColorModel::Rgb | ColorModel::Hsv => {
+                Rgb::from_hsv(clamped, self.color_sat, self.color_val)
+            }
+        };
+        self.palette_entry.set(&mut self.palette, color);
+        PanelAction::PreviewPalette(Box::new(self.palette.clone()))
+    }
+
+    /// Current integer display values for the 3 sliders in the active colour model.
+    pub fn channel_values(&self) -> [u16; 3] {
+        let rgb = self.palette_entry.get(&self.palette);
+        match self.color_model {
+            ColorModel::Rgb => [rgb.r as u16, rgb.g as u16, rgb.b as u16],
+            ColorModel::Hsv => [
+                self.color_hue.round().clamp(0.0, 360.0) as u16,
+                (self.color_sat * 100.0).round().clamp(0.0, 100.0) as u16,
+                (self.color_val * 100.0).round().clamp(0.0, 100.0) as u16,
+            ],
+            ColorModel::Hsl => {
+                let (h, s, l) = rgb.to_hsl();
+                let hue = if s > 0.001 && l > 0.001 && l < 0.999 {
+                    h
+                } else {
+                    self.color_hue
+                };
+                [
+                    hue.round().clamp(0.0, 360.0) as u16,
+                    (s * 100.0).round().clamp(0.0, 100.0) as u16,
+                    (l * 100.0).round().clamp(0.0, 100.0) as u16,
+                ]
+            }
+        }
+    }
+
+    /// Normalised `0.0..=1.0` slider thumb fractions for the 3 active channels.
+    pub fn channel_fractions(&self) -> [f32; 3] {
+        let rgb = self.palette_entry.get(&self.palette);
+        match self.color_model {
+            ColorModel::Rgb => [
+                rgb.r as f32 / 255.0,
+                rgb.g as f32 / 255.0,
+                rgb.b as f32 / 255.0,
+            ],
+            ColorModel::Hsv => [
+                (self.color_hue / 360.0).clamp(0.0, 1.0),
+                self.color_sat.clamp(0.0, 1.0),
+                self.color_val.clamp(0.0, 1.0),
+            ],
+            ColorModel::Hsl => {
+                let (h, s, l) = rgb.to_hsl();
+                let hue = if s > 0.001 && l > 0.001 && l < 0.999 {
+                    h
+                } else {
+                    self.color_hue
+                };
+                [
+                    (hue / 360.0).clamp(0.0, 1.0),
+                    s.clamp(0.0, 1.0),
+                    l.clamp(0.0, 1.0),
+                ]
+            }
+        }
+    }
+
+    /// Evaluates what colour channel `channel` (`0..3`) would produce at fraction `frac`.
+    pub fn channel_preview_rgb(&self, channel: usize, frac: f32) -> Rgb {
+        let f = frac.clamp(0.0, 1.0);
+        let current = self.palette_entry.get(&self.palette);
+        match self.color_model {
+            ColorModel::Rgb => {
+                let v = (f * 255.0).round().clamp(0.0, 255.0) as u8;
+                match channel {
+                    0 => Rgb::new(v, current.g, current.b),
+                    1 => Rgb::new(current.r, v, current.b),
+                    _ => Rgb::new(current.r, current.g, v),
+                }
+            }
+            ColorModel::Hsv => match channel {
+                0 => Rgb::from_hsv(f * 359.99, self.color_sat, self.color_val),
+                1 => Rgb::from_hsv(self.color_hue, f, self.color_val),
+                _ => Rgb::from_hsv(self.color_hue, self.color_sat, f),
+            },
+            ColorModel::Hsl => {
+                let (h, s, l) = current.to_hsl();
+                let hue = if s > 0.001 && l > 0.001 && l < 0.999 {
+                    h
+                } else {
+                    self.color_hue
+                };
+                match channel {
+                    0 => Rgb::from_hsl(f * 359.99, s, l),
+                    1 => Rgb::from_hsl(hue, f, l),
+                    _ => Rgb::from_hsl(hue, s, f),
+                }
+            }
+        }
+    }
+
+    /// Sets channel `channel` (`0..3`) from a `0.0..=1.0` slider position.
+    pub fn set_channel_fraction(&mut self, channel: usize, frac: f32) -> PanelAction {
+        let channel = channel.min(2);
+        self.active_slider = channel;
+        let f = frac.clamp(0.0, 1.0);
+        match self.color_model {
+            ColorModel::Rgb => {
+                let color = self.channel_preview_rgb(channel, f);
+                self.set_current_color_rgb(color)
+            }
+            ColorModel::Hsv => {
+                match channel {
+                    0 => self.color_hue = (f * 359.99).clamp(0.0, 359.99),
+                    1 => self.color_sat = f,
+                    _ => self.color_val = f,
+                }
+                let color = Rgb::from_hsv(self.color_hue, self.color_sat, self.color_val);
+                self.palette_entry.set(&mut self.palette, color);
+                PanelAction::PreviewPalette(Box::new(self.palette.clone()))
+            }
+            ColorModel::Hsl => {
+                let current = self.palette_entry.get(&self.palette);
+                let (h, s, l) = current.to_hsl();
+                let mut hue = if s > 0.001 && l > 0.001 && l < 0.999 {
+                    h
+                } else {
+                    self.color_hue
+                };
+                let (mut sat, mut light) = (s, l);
+                match channel {
+                    0 => {
+                        hue = (f * 359.99).clamp(0.0, 359.99);
+                        self.color_hue = hue;
+                    }
+                    1 => sat = f,
+                    _ => light = f,
+                }
+                let color = Rgb::from_hsl(hue, sat, light);
+                self.palette_entry.set(&mut self.palette, color);
+                let (_, sv, vv) = color.to_hsv();
+                self.color_sat = sv;
+                self.color_val = vv;
+                PanelAction::PreviewPalette(Box::new(self.palette.clone()))
+            }
+        }
+    }
+
+    /// Steps channel `channel` (`0..3`) by integer units (`1` or `10`) for arrows & keys.
+    pub fn step_channel(&mut self, channel: usize, delta: i32) -> PanelAction {
+        let channel = channel.min(2);
+        let maxes = self.color_model.channel_maxes();
+        let max_val = maxes[channel] as i32;
+        let current = self.channel_values()[channel] as i32;
+        let next = (current + delta).clamp(0, max_val);
+        let frac = if max_val <= 0 {
+            0.0
+        } else {
+            next as f32 / max_val as f32
+        };
+        self.set_channel_fraction(channel, frac)
+    }
+
+    /// Reverts just the currently selected field back to `original_palette`.
+    pub fn revert_current_color(&mut self) -> PanelAction {
+        let orig = self.palette_entry.get(&self.original_palette);
+        self.set_current_color_rgb(orig)
+    }
+
+    /// Restores every palette field back to `original_palette`.
+    pub fn reset_all_colors(&mut self) -> PanelAction {
+        self.palette = self.original_palette.clone();
+        self.sync_hsv_from_current_entry();
+        self.message = Some("theme reset to base palette".to_owned());
+        PanelAction::PreviewPalette(Box::new(self.palette.clone()))
+    }
+
+    /// Cycles the base theme and seeds both `palette` and `original_palette`.
+    pub fn step_theme(&mut self, direction: i32) -> PanelAction {
+        let names = self.theme_names();
+        Field::Theme.step(&mut self.draft, direction, &names);
+        let selected = names
+            .iter()
+            .position(|name| name.eq_ignore_ascii_case(&self.draft.appearance.theme))
+            .and_then(|index| self.themes.get(index))
+            .map(|theme| theme.palette.clone());
+        if let Some(palette) = selected {
+            self.palette = palette.clone();
+            self.original_palette = palette;
+            self.sync_hsv_from_current_entry();
+            return PanelAction::PreviewPalette(Box::new(self.palette.clone()));
+        }
+        PanelAction::Consumed
+    }
+
+    pub fn start_hex_edit(&mut self) {
+        self.editing_theme_name = false;
+        self.editing_hex = true;
+        self.edit_buffer = Some(self.palette_entry.get(&self.palette).to_hex());
+    }
+
+    pub fn start_save_theme(&mut self) {
+        let base = self.draft.appearance.theme.clone();
+        self.editing_hex = false;
+        self.editing_theme_name = true;
+        self.edit_buffer = Some(format!("{base}-custom"));
     }
 
     /// Value shown for a row, including the panel-owned palette rows.
@@ -375,6 +801,10 @@ impl SettingsPanel {
             return self.handle_filter_key(key);
         }
 
+        if self.section == Section::Colors {
+            return self.handle_colors_key(key);
+        }
+
         match key {
             PanelKey::Escape => {
                 if self.is_dirty() {
@@ -413,9 +843,17 @@ impl SettingsPanel {
                 self.next_section(1);
                 PanelAction::Consumed
             }
+            PanelKey::ShiftTab => {
+                self.next_section(-1);
+                PanelAction::Consumed
+            }
             PanelKey::Enter => self.activate(),
-            PanelKey::Left => self.step_focused(-1).unwrap_or(PanelAction::Consumed),
-            PanelKey::Right => self.step_focused(1).unwrap_or(PanelAction::Consumed),
+            PanelKey::Left | PanelKey::ShiftLeft => {
+                self.step_focused(-1).unwrap_or(PanelAction::Consumed)
+            }
+            PanelKey::Right | PanelKey::ShiftRight => {
+                self.step_focused(1).unwrap_or(PanelAction::Consumed)
+            }
             PanelKey::ResetSection => {
                 self.reset_section();
                 PanelAction::Consumed
@@ -424,9 +862,108 @@ impl SettingsPanel {
                 self.filtering = true;
                 PanelAction::Consumed
             }
+            PanelKey::SaveShortcut => {
+                if self.is_dirty() {
+                    self.confirm()
+                } else {
+                    PanelAction::Consumed
+                }
+            }
             PanelKey::Char('s') if self.is_dirty() => self.confirm(),
             PanelKey::Char('r') => {
                 self.reset_section();
+                PanelAction::Consumed
+            }
+            PanelKey::Char('q') => PanelAction::Close,
+            PanelKey::Backspace | PanelKey::Char(_) => PanelAction::Consumed,
+        }
+    }
+
+    fn handle_colors_key(&mut self, key: PanelKey) -> PanelAction {
+        let len = PaletteEntry::ALL.len();
+        let current = PaletteEntry::ALL
+            .iter()
+            .position(|entry| *entry == self.palette_entry)
+            .unwrap_or(0);
+        match key {
+            PanelKey::Escape => {
+                if self.is_dirty() || self.palette != self.original_palette {
+                    PanelAction::Revert
+                } else {
+                    PanelAction::Close
+                }
+            }
+            PanelKey::Tab => {
+                self.next_section(1);
+                PanelAction::Consumed
+            }
+            PanelKey::ShiftTab => {
+                self.next_section(-1);
+                PanelAction::Consumed
+            }
+            PanelKey::Up => {
+                let next = current.saturating_sub(1);
+                self.select_palette_entry(PaletteEntry::ALL[next]);
+                PanelAction::Consumed
+            }
+            PanelKey::Down => {
+                let next = (current + 1).min(len - 1);
+                self.select_palette_entry(PaletteEntry::ALL[next]);
+                PanelAction::Consumed
+            }
+            PanelKey::PageUp => {
+                let step = self.color_list_visible_rows() / 2;
+                let next = current.saturating_sub(step.max(1));
+                self.select_palette_entry(PaletteEntry::ALL[next]);
+                PanelAction::Consumed
+            }
+            PanelKey::PageDown => {
+                let step = self.color_list_visible_rows() / 2;
+                let next = (current + step.max(1)).min(len - 1);
+                self.select_palette_entry(PaletteEntry::ALL[next]);
+                PanelAction::Consumed
+            }
+            PanelKey::Home => {
+                self.select_palette_entry(PaletteEntry::ALL[0]);
+                PanelAction::Consumed
+            }
+            PanelKey::End => {
+                self.select_palette_entry(PaletteEntry::ALL[len - 1]);
+                PanelAction::Consumed
+            }
+            PanelKey::Left => self.step_channel(self.active_slider, -1),
+            PanelKey::Right => self.step_channel(self.active_slider, 1),
+            PanelKey::ShiftLeft => self.step_channel(self.active_slider, -10),
+            PanelKey::ShiftRight => self.step_channel(self.active_slider, 10),
+            PanelKey::Char('1') => {
+                self.active_slider = 0;
+                PanelAction::Consumed
+            }
+            PanelKey::Char('2') => {
+                self.active_slider = 1;
+                PanelAction::Consumed
+            }
+            PanelKey::Char('3') => {
+                self.active_slider = 2;
+                PanelAction::Consumed
+            }
+            PanelKey::Char('m' | 'M') => {
+                self.cycle_color_model();
+                PanelAction::Consumed
+            }
+            PanelKey::Char('[') => self.step_theme(-1),
+            PanelKey::Char(']') => self.step_theme(1),
+            PanelKey::Enter | PanelKey::Char('h' | 'H') => {
+                self.start_hex_edit();
+                PanelAction::Consumed
+            }
+            PanelKey::Char('c' | 'C') => {
+                PanelAction::CopyText(self.palette_entry.get(&self.palette).to_hex())
+            }
+            PanelKey::Char('r' | 'R') => self.revert_current_color(),
+            PanelKey::ResetSection => self.reset_all_colors(),
+            PanelKey::SaveShortcut => {
+                self.start_save_theme();
                 PanelAction::Consumed
             }
             PanelKey::Char('q') => PanelAction::Close,
@@ -451,15 +988,23 @@ impl SettingsPanel {
                     };
                 }
 
+                if self.editing_hex {
+                    self.editing_hex = false;
+                    return match Rgb::parse(&text) {
+                        Ok(color) => self.set_current_color_rgb(color),
+                        Err(message) => {
+                            self.message = Some(message.clone());
+                            PanelAction::Message(message)
+                        }
+                    };
+                }
+
                 let Some(field) = self.focused_field() else {
                     return PanelAction::Consumed;
                 };
                 if field == Field::PaletteColor {
                     return match Rgb::parse(&text) {
-                        Ok(color) => {
-                            self.palette_entry.set(&mut self.palette, color);
-                            PanelAction::PreviewPalette(Box::new(self.palette.clone()))
-                        }
+                        Ok(color) => self.set_current_color_rgb(color),
                         Err(message) => PanelAction::Message(message),
                     };
                 }
@@ -472,6 +1017,7 @@ impl SettingsPanel {
             }
             PanelKey::Escape => {
                 self.edit_buffer = None;
+                self.editing_hex = false;
                 self.editing_theme_name = false;
                 PanelAction::Consumed
             }
@@ -645,13 +1191,38 @@ impl SettingsPanel {
         self.baseline = config.clone();
         self.issues = issues;
         self.restart_needed = false;
+        let selected = self
+            .themes
+            .iter()
+            .find(|theme| theme.name.eq_ignore_ascii_case(&config.appearance.theme))
+            .map(|theme| theme.palette.clone());
+        if let Some(palette) = selected {
+            self.palette = palette.clone();
+            self.original_palette = palette;
+            self.sync_hsv_from_current_entry();
+        }
     }
 
     /// Reverts the draft to the last persisted configuration.
     pub fn revert(&mut self) {
         self.draft = self.baseline.clone();
+        let selected = self
+            .themes
+            .iter()
+            .find(|theme| {
+                theme
+                    .name
+                    .eq_ignore_ascii_case(&self.baseline.appearance.theme)
+            })
+            .map(|theme| theme.palette.clone())
+            .unwrap_or_else(Palette::midnight);
+        self.palette = selected.clone();
+        self.original_palette = selected;
+        self.sync_hsv_from_current_entry();
         self.restart_needed = false;
         self.edit_buffer = None;
+        self.editing_hex = false;
+        self.editing_theme_name = false;
     }
 
     /// Sets the informational paths shown by the About section.
@@ -1063,18 +1634,23 @@ mod theme_editor_tests {
     #[test]
     fn stepping_the_entry_cycles_through_the_palette() {
         let mut panel = panel();
-        focus(&mut panel, Field::PaletteEntry);
+        panel.select_section(Section::Colors);
+        assert_eq!(PaletteEntry::ALL.len(), 29);
         assert_eq!(panel.palette_entry(), PaletteEntry::Background);
-        panel.handle_key(PanelKey::Right);
+        panel.handle_key(PanelKey::Down);
         assert_eq!(panel.palette_entry(), PaletteEntry::Foreground);
-        panel.handle_key(PanelKey::Left);
+        panel.handle_key(PanelKey::Up);
+        assert_eq!(panel.palette_entry(), PaletteEntry::Background);
+        panel.handle_key(PanelKey::End);
+        assert_eq!(panel.palette_entry(), PaletteEntry::Ansi15);
+        panel.handle_key(PanelKey::Home);
         assert_eq!(panel.palette_entry(), PaletteEntry::Background);
     }
 
     #[test]
     fn editing_a_colour_previews_it_without_saving_the_config() {
         let mut panel = panel();
-        focus(&mut panel, Field::PaletteColor);
+        panel.select_section(Section::Colors);
         panel.handle_key(PanelKey::Enter);
         for _ in 0..16 {
             panel.handle_key(PanelKey::Backspace);
@@ -1099,7 +1675,7 @@ mod theme_editor_tests {
     #[test]
     fn an_invalid_colour_is_reported_instead_of_applied() {
         let mut panel = panel();
-        focus(&mut panel, Field::PaletteColor);
+        panel.select_section(Section::Colors);
         panel.handle_key(PanelKey::Enter);
         for _ in 0..16 {
             panel.handle_key(PanelKey::Backspace);
@@ -1115,9 +1691,9 @@ mod theme_editor_tests {
     #[test]
     fn saving_asks_for_a_name_and_emits_the_palette() {
         let mut panel = panel();
-        focus(&mut panel, Field::SaveTheme);
+        panel.select_section(Section::Colors);
         assert!(matches!(
-            panel.handle_key(PanelKey::Enter),
+            panel.handle_key(PanelKey::SaveShortcut),
             PanelAction::Consumed
         ));
         // The suggestion is pre-filled from the base theme.
@@ -1134,13 +1710,58 @@ mod theme_editor_tests {
     #[test]
     fn choosing_another_theme_reseeds_the_editor_and_previews_it() {
         let mut panel = panel();
-        focus(&mut panel, Field::Theme);
-        let action = panel.handle_key(PanelKey::Right);
+        panel.select_section(Section::Colors);
+        let action = panel.handle_key(PanelKey::Char(']'));
         assert!(
             matches!(action, PanelAction::PreviewPalette(_)),
             "got {action:?}"
         );
         assert_eq!(panel.palette().background, Palette::dawn().background);
+        assert_eq!(
+            panel.original_palette().background,
+            Palette::dawn().background
+        );
+    }
+
+    #[test]
+    fn sliders_models_sv_hue_copy_and_revert_work_together() {
+        let mut panel = panel();
+        panel.select_section(Section::Colors);
+        panel.select_palette_entry(PaletteEntry::Accent);
+        assert_eq!(panel.color_model(), ColorModel::Rgb);
+
+        // Step green channel with Left/Right and Shift+Right.
+        panel.handle_key(PanelKey::Char('2'));
+        assert_eq!(panel.active_slider(), 1);
+        let before = panel.palette().accent.g;
+        let act = panel.handle_key(PanelKey::Right);
+        assert!(matches!(act, PanelAction::PreviewPalette(_)));
+        assert_eq!(panel.palette().accent.g, before.saturating_add(1));
+
+        // Cycle RGB -> HSV -> HSL -> RGB and verify Copy + Revert.
+        panel.handle_key(PanelKey::Char('m'));
+        assert_eq!(panel.color_model(), ColorModel::Hsv);
+        assert!(matches!(
+            panel.set_current_color_hue(188.0),
+            PanelAction::PreviewPalette(_)
+        ));
+        assert!(matches!(
+            panel.set_current_color_sv(0.7, 0.8),
+            PanelAction::PreviewPalette(_)
+        ));
+        let copy = panel.handle_key(PanelKey::Char('c'));
+        assert!(matches!(copy, PanelAction::CopyText(_)));
+
+        let rev = panel.handle_key(PanelKey::Char('r'));
+        assert!(matches!(rev, PanelAction::PreviewPalette(_)));
+        assert_eq!(panel.palette().accent, Palette::midnight().accent);
+
+        panel.handle_key(PanelKey::Char('m'));
+        assert_eq!(panel.color_model(), ColorModel::Hsl);
+        assert!(matches!(
+            panel.set_channel_fraction(2, 0.5),
+            PanelAction::PreviewPalette(_)
+        ));
     }
 
     #[test]
