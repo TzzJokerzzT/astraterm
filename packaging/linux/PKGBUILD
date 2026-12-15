@@ -12,11 +12,11 @@
 # (`git verify-tag v$pkgver`), which is what the release actually depends on.
 
 pkgname=astraterm
-pkgver=1.8.0
+pkgver=1.9.0
 pkgrel=1
 pkgdesc="Fast native terminal emulator with a built-in tab and split multiplexer"
 arch=('x86_64' 'aarch64')
-url="https://example.invalid/astraterm"
+url="https://github.com/TzzJokerzzT/astraterm"
 license=('MIT')
 # Runtime libraries used by winit (Wayland/X11) and the wgpu/glyphon stack.
 # `mesa` provides the OpenGL/Vulkan driver used by wgpu on most systems; users of

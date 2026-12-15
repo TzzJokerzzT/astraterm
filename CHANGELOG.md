@@ -7,6 +7,40 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.9.0] - 2026-12-15
+
+### Added
+
+- **Opt-in write-only `OSC 52` clipboard support.** `[terminal] osc52` supports
+  `"disabled"` (default) and `"write-only"` (`Osc52::OnlyCopy`, 1 MiB payload
+  cap queued on the background clipboard worker, exposed in Settings under
+  *Terminal → Clipboard OSC 52*); `OSC 52` clipboard reads remain permanently
+  refused.
+- **Persistent active workspace name.** `WorkspaceSnapshot` records
+  `active_workspace` in `workspace.toml`, persists immediately on named
+  workspace save/delete, and restores the active workspace indicator on startup
+  when that saved workspace file still exists.
+
+### Changed
+
+- **Wired `window.remember_geometry` and per-profile window appearance.**
+  `restored_window_size` now respects `window.remember_geometry`, and
+  `profiles[].theme` and `profiles[].font_size` apply on window creation,
+  workspace restore, and live config reloads while keeping manual interactive
+  zoom (`font_size_override`) on top.
+- **Cargo manifest & toolchain hygiene.** Set `repository` to the GitHub remote,
+  updated `rust-version = "1.95"` with workspace inheritance across all 10
+  member crates, removed unused crate dependencies (`log`, `tracing`,
+  `astraterm-core`), moved test-only `toml` under `[dev-dependencies]` in
+  `crates/workspace`, and updated documentation to match runtime behaviour.
+
+### Fixed
+
+- **Stale scrollback temporary file cleanup & clippy cleanliness.** Dead-process
+  `astraterm-scrollback-<pid>-<stamp>.txt` temporary files are pruned during
+  application startup, and `cargo clippy --workspace --all-targets -- -D warnings`
+  passes with zero warnings.
+
 ## [1.8.0] - 2026-12-15
 
 ### Added

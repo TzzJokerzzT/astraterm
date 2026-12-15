@@ -1,7 +1,7 @@
 # Status
 
-**Usable: a real terminal with native tabs and splits.** Version **1.8.0**. The
-whole stack is implemented and covered by **993 automated tests**
+**Usable: a real terminal with native tabs and splits.** Version **1.9.0**. The
+whole stack is implemented and covered by **1000 automated tests**
 (`cargo test --workspace`) plus manual verification on Wayland/Hyprland with
 Neovim, zsh and the Omarchy prompt:
 
@@ -21,7 +21,17 @@ Neovim, zsh and the Omarchy prompt:
 Build, run and packaging instructions live in the [README](../README.md); this
 page records the state and the numbers.
 
-## What 1.1 to 1.8 added
+## What 1.1 to 1.9 added
+
+- **Opt-in write-only `OSC 52`, profile appearance, window geometry & workspace continuity (1.9.0).**
+  `[terminal] osc52` accepts `"disabled"` (default) or `"write-only"` (capped at
+  1 MiB; clipboard reads remain refused), `window.remember_geometry` controls whether
+  saved window dimensions are restored from `workspace.toml`, `profiles[].theme` and
+  `profiles[].font_size` override window appearance while preserving interactive zoom,
+  `active_workspace` persists across restarts cleanly when the workspace file still
+  exists, stale `astraterm-scrollback-*.txt` temp files from exited processes are
+  pruned on startup, and all workspace manifests and `clippy --all-targets` pass
+  with zero warnings.
 
 - **The terminal answers who it is (1.6.0).** The XTVERSION query (`CSI > q`, and the
   `CSI > Ps q` form some clients send) is answered with `DCS >| AstraTerm(<version>) ST`

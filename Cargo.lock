@@ -217,7 +217,7 @@ dependencies = [
 
 [[package]]
 name = "astraterm"
-version = "1.8.0"
+version = "1.9.0"
 dependencies = [
  "anyhow",
  "astraterm-config",
@@ -245,7 +245,7 @@ dependencies = [
 
 [[package]]
 name = "astraterm-config"
-version = "1.8.0"
+version = "1.9.0"
 dependencies = [
  "crossbeam-channel",
  "notify",
@@ -259,14 +259,14 @@ dependencies = [
 
 [[package]]
 name = "astraterm-core"
-version = "1.8.0"
+version = "1.9.0"
 dependencies = [
  "serde",
 ]
 
 [[package]]
 name = "astraterm-platform"
-version = "1.8.0"
+version = "1.9.0"
 dependencies = [
  "arboard",
  "astraterm-config",
@@ -277,7 +277,7 @@ dependencies = [
 
 [[package]]
 name = "astraterm-pty"
-version = "1.8.0"
+version = "1.9.0"
 dependencies = [
  "astraterm-core",
  "crossbeam-channel",
@@ -290,7 +290,7 @@ dependencies = [
 
 [[package]]
 name = "astraterm-renderer"
-version = "1.8.0"
+version = "1.9.0"
 dependencies = [
  "alacritty_terminal",
  "astraterm-config",
@@ -308,7 +308,7 @@ dependencies = [
 
 [[package]]
 name = "astraterm-session"
-version = "1.8.0"
+version = "1.9.0"
 dependencies = [
  "astraterm-config",
  "astraterm-core",
@@ -322,14 +322,14 @@ dependencies = [
 
 [[package]]
 name = "astraterm-settings-ui"
-version = "1.8.0"
+version = "1.9.0"
 dependencies = [
  "astraterm-config",
 ]
 
 [[package]]
 name = "astraterm-terminal"
-version = "1.8.0"
+version = "1.9.0"
 dependencies = [
  "alacritty_terminal",
  "libc",
@@ -340,7 +340,7 @@ dependencies = [
 
 [[package]]
 name = "astraterm-workspace"
-version = "1.8.0"
+version = "1.9.0"
 dependencies = [
  "astraterm-core",
  "serde",
