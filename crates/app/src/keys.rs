@@ -325,6 +325,7 @@ pub fn command_for(action: ActionId) -> Option<AppCommand> {
         ActionId::SendLiteralNext => AppCommand::SendLiteralNext,
         ActionId::CommandPalette => AppCommand::OpenCommandPalette,
         ActionId::CopyMode => AppCommand::EnterCopyMode,
+        ActionId::QuickHints => AppCommand::OpenQuickHints,
         ActionId::SwapPaneNext => AppCommand::SwapPane { forward: true },
         ActionId::SwapPanePrevious => AppCommand::SwapPane { forward: false },
         ActionId::MovePaneToNewTab => AppCommand::MovePaneToNewTab,

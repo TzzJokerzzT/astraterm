@@ -42,6 +42,7 @@ use winit::window::{ImePurpose, UserAttentionType, Window, WindowId as WinitWind
 use crate::cli::Cli;
 use crate::copy_mode::{self, CopyKey, CopyModeOutcome};
 use crate::copy_on_select::{CopyOnSelect, gesture_target};
+use crate::hints::{self, HintKind, HintStep, HintsOverlay};
 use crate::ipc::{IpcRequest, IpcResponse, IpcServer};
 use crate::keys;
 use crate::palette::{
@@ -1627,6 +1628,7 @@ impl Application {
             AppCommand::ToggleBroadcast => self.toggle_broadcast(window_id),
             AppCommand::OpenCommandPalette => self.open_command_palette(window_id),
             AppCommand::EnterCopyMode => self.enter_copy_mode(window_id),
+            AppCommand::OpenQuickHints => self.open_quick_hints(window_id),
             AppCommand::OpenWorkspaces => self.open_workspaces_overlay(window_id),
         }
 
@@ -3180,6 +3182,7 @@ impl Application {
             Overlay::Rename(_) => 4,
             Overlay::Palette(_) => 5,
             Overlay::CopyMode(_) => 6,
+            Overlay::Hints(_) => 7,
             Overlay::Workspaces(_) => 9,
         });
         match overlay {
@@ -3189,6 +3192,7 @@ impl Application {
             Some(4) => self.handle_rename_key(window_id, event),
             Some(5) => self.handle_palette_key(event_loop, window_id, event),
             Some(6) => self.handle_copy_mode_key(window_id, event),
+            Some(7) => self.handle_hints_key(window_id, event),
             Some(9) => self.handle_workspaces_key(event_loop, window_id, event),
             _ => self.handle_terminal_key(event_loop, window_id, event),
         }
@@ -3607,6 +3611,97 @@ impl Application {
                     ui.overlay = Overlay::None;
                     ui.window.request_redraw();
                 });
+            }
+        }
+    }
+
+    fn open_quick_hints(&mut self, window_id: WinitWindowId) {
+        let Some(pane) = self
+            .windows
+            .get(&window_id)
+            .and_then(WindowUi::focused_pane)
+        else {
+            return;
+        };
+        let found = self
+            .sessions
+            .for_pane_mut(pane)
+            .map(|session| {
+                let snapshot = session.snapshot();
+                hints::scan_snapshot(&snapshot)
+            })
+            .unwrap_or_default();
+        if found.is_empty() {
+            self.with_window(window_id, |ui| ui.set_status("no hints on screen"));
+            return;
+        }
+        self.with_window(window_id, |ui| {
+            ui.overlay = Overlay::Hints(HintsOverlay::new(pane, found));
+            ui.window.request_redraw();
+        });
+    }
+
+    fn handle_hints_key(&mut self, window_id: WinitWindowId, event: &winit::event::KeyEvent) {
+        use winit::keyboard::{Key, NamedKey as WK};
+        let shift = self.mods.shift_key();
+        let outcome = self
+            .with_window(window_id, |ui| {
+                let Overlay::Hints(hints) = &mut ui.overlay else {
+                    return None;
+                };
+                let pane = hints.pane;
+                let paste_mode = hints.paste_mode;
+                let step = match &event.logical_key {
+                    Key::Named(WK::Escape) => Some(HintStep::Cancelled),
+                    Key::Named(WK::Tab) => Some(hints.toggle_mode()),
+                    Key::Named(WK::Backspace) => {
+                        hints.pop_char();
+                        Some(HintStep::Pending)
+                    }
+                    Key::Character(text) => {
+                        text.chars().next().map(|ch| hints.step_char(ch, shift))
+                    }
+                    _ => None,
+                };
+                if matches!(step, Some(HintStep::Cancelled | HintStep::Matched { .. })) {
+                    ui.overlay = Overlay::None;
+                }
+                ui.window.request_redraw();
+                step.map(|step| (pane, paste_mode, step))
+            })
+            .flatten();
+
+        let Some((pane, paste_mode, HintStep::Matched { hint, force_paste })) = outcome else {
+            return;
+        };
+
+        if paste_mode || force_paste {
+            if let Some(modes) = self.sessions.for_pane(pane).map(|s| s.engine.modes())
+                && let Ok(bytes) = paste::encode_pasted_text(&hint.text, modes)
+                && let Some(session) = self.sessions.for_pane_mut(pane)
+            {
+                session.write(&bytes);
+                let label = hint.kind.label();
+                self.with_window(window_id, |ui| {
+                    ui.set_status(format!("pasted {label}: {}", hint.text));
+                });
+            }
+            return;
+        }
+
+        match hint.kind {
+            HintKind::Osc8 | HintKind::Url => match linux::open_url(&hint.text) {
+                Ok(()) => {
+                    self.with_window(window_id, |ui| {
+                        ui.set_status(format!("opened {}", hint.text))
+                    });
+                }
+                Err(error) => {
+                    self.with_window(window_id, |ui| ui.set_status(error));
+                }
+            },
+            HintKind::Path | HintKind::Hash => {
+                self.queue_copy(window_id, EXPLICIT_CLIPBOARD, hint.text);
             }
         }
     }
@@ -4507,6 +4602,7 @@ impl Application {
                 | Overlay::Settings(_)
                 | Overlay::Palette(_)
                 | Overlay::CopyMode(_)
+                | Overlay::Hints(_)
                 | Overlay::Workspaces(_)
         ) {
             return;

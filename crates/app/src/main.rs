@@ -9,6 +9,7 @@ mod chrome;
 mod cli;
 mod copy_mode;
 mod copy_on_select;
+mod hints;
 mod idle;
 mod ime;
 mod ipc;

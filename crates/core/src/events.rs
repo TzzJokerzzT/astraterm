@@ -120,6 +120,7 @@ pub enum AppCommand {
     SendLiteralNext,
     OpenCommandPalette,
     EnterCopyMode,
+    OpenQuickHints,
     SwapPane {
         forward: bool,
     },

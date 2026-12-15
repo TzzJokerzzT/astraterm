@@ -35,6 +35,7 @@ use astraterm_workspace::{LayoutConfig, Pane, Tab, WindowState};
 
 use crate::chrome;
 use crate::copy_mode::CopyModeState;
+use crate::hints::HintsOverlay;
 use crate::ime::{self, CursorCell};
 use crate::palette::{PaletteOverlay, VISIBLE_ROWS as PALETTE_VISIBLE_ROWS};
 use crate::workspaces::{
@@ -216,6 +217,7 @@ pub enum Overlay {
     Confirm(ConfirmDialog),
     Palette(PaletteOverlay),
     CopyMode(CopyModeState),
+    Hints(HintsOverlay),
     Workspaces(WorkspacesOverlay),
 }
 
@@ -260,6 +262,7 @@ impl std::fmt::Debug for Overlay {
             Overlay::Confirm(confirm) => write!(f, "Overlay::Confirm({:?})", confirm.message),
             Overlay::Palette(palette) => write!(f, "Overlay::Palette({:?})", palette.query),
             Overlay::CopyMode(cm) => write!(f, "Overlay::CopyMode({:?})", cm.mode),
+            Overlay::Hints(hints) => write!(f, "Overlay::Hints({})", hints.hints.len()),
             Overlay::Workspaces(ws) => write!(f, "Overlay::Workspaces({:?})", ws.query),
         }
     }
@@ -1514,6 +1517,9 @@ impl WindowUi {
                 Overlay::CopyMode(cm) if cm.pane == *pane => {
                     self.paint_copy_mode_cursor(&mut scene, *rect, show_border, &snapshot, cm);
                 }
+                Overlay::Hints(hints) if hints.pane == *pane => {
+                    self.paint_hints_overlay(&mut scene, *rect, show_border, hints);
+                }
                 _ => {}
             }
 
@@ -1636,6 +1642,9 @@ impl WindowUi {
             match &self.overlay {
                 Overlay::CopyMode(cm) if cm.pane == pane => {
                     self.paint_copy_mode_cursor(scene, rect, show_border, &snapshot, cm);
+                }
+                Overlay::Hints(hints) if hints.pane == pane => {
+                    self.paint_hints_overlay(scene, rect, show_border, hints);
                 }
                 _ => {}
             }
@@ -2100,6 +2109,46 @@ impl WindowUi {
         );
     }
 
+    fn paint_hints_overlay(
+        &self,
+        scene: &mut Scene,
+        rect: Rect,
+        show_border: bool,
+        hints: &HintsOverlay,
+    ) {
+        let padding = self.padding();
+        let inner = if show_border { rect.shrunk(1) } else { rect };
+        let origin_x = inner.x + padding.x as i32;
+        let origin_y = inner.y + padding.y as i32;
+        let badge_fg = self.theme.palette.accent.contrast_text();
+        for (idx, hint) in hints.hints.iter().enumerate() {
+            if !hints.typed.is_empty() && !hint.label.starts_with(&hints.typed) {
+                continue;
+            }
+            let y = origin_y + hint.row as i32 * self.metrics.height as i32;
+            let x = origin_x + (hint.col as f32 * self.metrics.width) as i32;
+            let span_width = ((hint.len as f32) * self.metrics.width).ceil().max(1.0) as u32;
+            scene.push_quad(
+                Rect::new(x, y, span_width, self.metrics.height),
+                self.theme.palette.selection_background,
+                0.45,
+            );
+            let label = hint.label.to_ascii_uppercase();
+            let badge_width = ((label.chars().count() as f32) * self.metrics.width + 4.0)
+                .ceil()
+                .max(1.0) as u32;
+            let badge_rect = Rect::new(x, y, badge_width, self.metrics.height);
+            scene.push_quad(badge_rect, self.theme.palette.accent, 0.98);
+            scene.push_text(TextItem::plain(
+                1_700_000 + idx as u64,
+                ((x + 2) as f32, y as f32),
+                label,
+                paint::rgba(badge_fg, 1.0),
+                badge_rect,
+            ));
+        }
+    }
+
     fn compose_overlay(&self, scene: &mut Scene, sessions: &SessionManager) {
         match &self.overlay {
             Overlay::None => {}
@@ -2245,6 +2294,9 @@ impl WindowUi {
             Overlay::CopyMode(cm) => {
                 self.compose_copy_mode_bar(scene, cm);
             }
+            Overlay::Hints(hints) => {
+                self.compose_hints_bar(scene, hints);
+            }
             Overlay::Workspaces(ws) => {
                 self.compose_workspaces(scene, ws);
             }
@@ -2280,6 +2332,49 @@ impl WindowUi {
         let help_width = help.chars().count() as f32 * self.metrics.width;
         scene.push_text(TextItem::plain(
             1_800_001,
+            (
+                (rect.right() as f32 - help_width - 8.0).max((rect.x + 8) as f32),
+                baseline,
+            ),
+            help.to_owned(),
+            paint::rgba(self.theme.palette.tab_inactive_foreground, 1.0),
+            rect,
+        ));
+    }
+
+    fn compose_hints_bar(&self, scene: &mut Scene, hints: &HintsOverlay) {
+        let height = self.metrics.height + CHROME_PADDING;
+        let rect = Rect::new(
+            0,
+            self.size
+                .height
+                .saturating_sub(height + self.status_bar_height()) as i32,
+            self.size.width,
+            height,
+        );
+        scene.push_quad(rect, self.theme.palette.tab_bar_background, 0.96);
+        let mode = if hints.paste_mode {
+            "paste to prompt"
+        } else {
+            "open / copy"
+        };
+        let left = if hints.typed.is_empty() {
+            format!("[HINTS · {mode}]  {} item(s)", hints.hints.len())
+        } else {
+            format!("[HINTS · {mode}]  prefix: {}", hints.typed)
+        };
+        let baseline = (rect.y + CHROME_PADDING as i32 / 2) as f32;
+        scene.push_text(TextItem::plain(
+            1_810_000,
+            ((rect.x + 8) as f32, baseline),
+            left,
+            paint::rgba(self.theme.palette.accent, 1.0),
+            rect,
+        ));
+        let help = "label open/copy · Shift+label paste · Tab toggle mode · esc cancel";
+        let help_width = help.chars().count() as f32 * self.metrics.width;
+        scene.push_text(TextItem::plain(
+            1_810_001,
             (
                 (rect.right() as f32 - help_width - 8.0).max((rect.x + 8) as f32),
                 baseline,

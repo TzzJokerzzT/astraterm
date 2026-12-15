@@ -399,6 +399,7 @@ pub enum ActionId {
     SendLiteralNext,
     CommandPalette,
     CopyMode,
+    QuickHints,
     SwapPaneNext,
     SwapPanePrevious,
     MovePaneToNewTab,
@@ -409,7 +410,7 @@ pub enum ActionId {
 }
 
 impl ActionId {
-    pub const ALL: [ActionId; 58] = [
+    pub const ALL: [ActionId; 59] = [
         ActionId::NewTab,
         ActionId::CloseTab,
         ActionId::RenameTab,
@@ -461,6 +462,7 @@ impl ActionId {
         ActionId::SendLiteralNext,
         ActionId::CommandPalette,
         ActionId::CopyMode,
+        ActionId::QuickHints,
         ActionId::SwapPaneNext,
         ActionId::SwapPanePrevious,
         ActionId::MovePaneToNewTab,
@@ -524,6 +526,7 @@ impl ActionId {
             ActionId::SendLiteralNext => "send-literal-next",
             ActionId::CommandPalette => "command-palette",
             ActionId::CopyMode => "copy-mode",
+            ActionId::QuickHints => "quick-hints",
             ActionId::SwapPaneNext => "swap-pane-next",
             ActionId::SwapPanePrevious => "swap-pane-previous",
             ActionId::MovePaneToNewTab => "move-pane-to-new-tab",
@@ -588,6 +591,7 @@ impl ActionId {
             ActionId::SendLiteralNext => "Send next key literally",
             ActionId::CommandPalette => "Open command palette",
             ActionId::CopyMode => "Enter keyboard copy mode",
+            ActionId::QuickHints => "Open keyboard hints",
             ActionId::SwapPaneNext => "Swap pane with next",
             ActionId::SwapPanePrevious => "Swap pane with previous",
             ActionId::MovePaneToNewTab => "Move pane to new tab",
@@ -673,6 +677,7 @@ pub fn default_keybindings() -> BTreeMap<String, String> {
         (SendLiteralNext, "ctrl+shift+enter"),
         (CommandPalette, "ctrl+shift+p"),
         (CopyMode, "ctrl+shift+space"),
+        (QuickHints, "ctrl+shift+h"),
         (SwapPaneNext, "ctrl+shift+j"),
         (SwapPanePrevious, "ctrl+shift+k"),
         (MovePaneToNewTab, "ctrl+shift+m"),
@@ -950,6 +955,7 @@ mod tests {
         let cases = [
             ("ctrl+shift+p", ActionId::CommandPalette, "command-palette"),
             ("ctrl+shift+space", ActionId::CopyMode, "copy-mode"),
+            ("ctrl+shift+h", ActionId::QuickHints, "quick-hints"),
             ("ctrl+shift+j", ActionId::SwapPaneNext, "swap-pane-next"),
             (
                 "ctrl+shift+k",
