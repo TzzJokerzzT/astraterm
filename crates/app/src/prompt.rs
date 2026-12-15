@@ -132,6 +132,48 @@ fn collect_buffer_lines(engine: &TerminalEngine, start: i32, end: i32) -> String
     lines.join("\n")
 }
 
+/// Removes leftover `astraterm-scrollback-<pid>-<stamp>.txt` files from dead processes.
+pub fn prune_stale_scrollback_files(dir: &Path) {
+    let self_pid = std::process::id();
+    prune_stale_scrollback_files_with(dir, self_pid, |pid| {
+        Path::new("/proc").join(pid.to_string()).exists()
+    });
+}
+
+fn prune_stale_scrollback_files_with(
+    dir: &Path,
+    self_pid: u32,
+    is_pid_alive: impl Fn(u32) -> bool,
+) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        let Some(rest) = name_str
+            .strip_prefix("astraterm-scrollback-")
+            .and_then(|s| s.strip_suffix(".txt"))
+        else {
+            continue;
+        };
+        let Some((pid_str, _stamp)) = rest.split_once('-') else {
+            continue;
+        };
+        let Ok(pid) = pid_str.parse::<u32>() else {
+            continue;
+        };
+        if pid == self_pid || is_pid_alive(pid) {
+            continue;
+        }
+        if entry.file_type().is_ok_and(|ft| ft.is_file()) {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
 /// Resolves `$VISUAL`, `$EDITOR`, or `nvim` into an argument vector with `file` appended.
 pub fn resolve_editor_command(
     visual: Option<&str>,
@@ -564,5 +606,39 @@ mod tests {
             resolve_editor_command(None, None, path),
             vec!["nvim", "/tmp/scroll.txt"]
         );
+    }
+
+    #[test]
+    fn prunes_only_dead_process_scrollback_files() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "astraterm-prune-test-{}-{stamp}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let dead = dir.join("astraterm-scrollback-11111-123.txt");
+        let alive = dir.join("astraterm-scrollback-22222-456.txt");
+        let self_file = dir.join(format!(
+            "astraterm-scrollback-{}-789.txt",
+            std::process::id()
+        ));
+        let unrelated = dir.join("other-file.txt");
+
+        for p in [&dead, &alive, &self_file, &unrelated] {
+            std::fs::write(p, "temp").unwrap();
+        }
+
+        prune_stale_scrollback_files_with(&dir, std::process::id(), |pid| pid == 22222);
+
+        assert!(!dead.exists(), "dead process temp file should be pruned");
+        assert!(alive.exists(), "live process temp file must be kept");
+        assert!(self_file.exists(), "own temp file must be kept");
+        assert!(unrelated.exists(), "unrelated file must not be touched");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

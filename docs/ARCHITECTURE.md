@@ -156,8 +156,9 @@ Notes:
 - `TerminalEngine::process` advances a `vte::ansi::Processor`; `snapshot` walks
   the renderable grid, reports the cursor, the selection and `damaged_rows`
   (from `Term::damage()`, reset after collection).
-- `EngineOptions::allow_osc52` defaults to `false` and the session layer
-  hard-codes it off; `kitty_keyboard` is `false` in the `Term` config.
+- `EngineOptions::allow_osc52` defaults to `false`; the session layer enables
+  `Osc52::OnlyCopy` only when `[terminal] osc52 = "write-only"` (capped at 1 MiB
+  in `app`); `kitty_keyboard` is `false` in the `Term` config.
 - The engine is synchronous and single-threaded. Bytes arrive from the session
   layer; a snapshot is taken when the UI asks for one.
 

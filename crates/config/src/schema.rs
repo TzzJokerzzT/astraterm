@@ -142,6 +142,33 @@ impl BellMode {
     pub const ALL: [BellMode; 3] = [BellMode::None, BellMode::Visual, BellMode::Audible];
 }
 
+/// Policy for terminal `OSC 52` clipboard escape sequences.
+///
+/// Off (`disabled`) by default because escape sequences arrive from whatever
+/// runs inside the terminal, including untrusted remote output. `write-only`
+/// allows copying into the clipboard (`Osc52::OnlyCopy`, capped at 1 MiB) while
+/// still refusing clipboard read requests (`OSC 52 ; ?`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Osc52Mode {
+    /// Ignore all `OSC 52` clipboard sequences (default).
+    #[default]
+    Disabled,
+    /// Allow terminal applications to write to the clipboard; reads stay disabled.
+    WriteOnly,
+}
+
+impl Osc52Mode {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Osc52Mode::Disabled => "disabled",
+            Osc52Mode::WriteOnly => "write-only",
+        }
+    }
+
+    pub const ALL: [Osc52Mode; 2] = [Osc52Mode::Disabled, Osc52Mode::WriteOnly];
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct TerminalConfig {
@@ -183,6 +210,10 @@ pub struct TerminalConfig {
     /// `audible`. The default keeps today's behaviour, a `BEL` becoming a status
     /// message.
     pub bell: BellMode,
+    /// Policy for terminal `OSC 52` clipboard writes (`disabled` or `write-only`).
+    ///
+    /// Clipboard reads via `OSC 52` are never permitted.
+    pub osc52: Osc52Mode,
 }
 
 impl Default for TerminalConfig {
@@ -201,6 +232,7 @@ impl Default for TerminalConfig {
             open_urls_on_click: true,
             word_delimiters: " /\\()\"'-.,:;<>~!@#$%^&*|+=[]{}~?".to_owned(),
             bell: BellMode::Visual,
+            osc52: Osc52Mode::Disabled,
         }
     }
 }
@@ -1058,5 +1090,25 @@ mod tests {
             message.contains("none") && message.contains("visual") && message.contains("audible"),
             "the error lists the accepted values: {message}"
         );
+    }
+
+    #[test]
+    fn osc52_defaults_to_disabled_and_parses_write_only() {
+        assert_eq!(TerminalConfig::default().osc52, Osc52Mode::Disabled);
+        assert_eq!(Config::default().terminal.osc52, Osc52Mode::Disabled);
+
+        for (text, expected) in [
+            ("disabled", Osc52Mode::Disabled),
+            ("write-only", Osc52Mode::WriteOnly),
+        ] {
+            let config: Config =
+                toml::from_str(&format!("[terminal]\nosc52 = \"{text}\"\n")).unwrap();
+            assert_eq!(config.terminal.osc52, expected);
+            assert_eq!(expected.label(), text);
+        }
+
+        let err = crate::loader::parse_str("[terminal]\nosc52 = \"read-write\"\n", "test")
+            .expect_err("reading via OSC 52 is never allowed");
+        assert!(matches!(err, crate::loader::LoadError::Parse { .. }));
     }
 }

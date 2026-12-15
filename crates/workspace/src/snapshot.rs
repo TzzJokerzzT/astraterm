@@ -80,6 +80,8 @@ fn default_height() -> u32 {
 pub struct WorkspaceSnapshot {
     #[serde(default)]
     pub version: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_workspace: Option<String>,
     #[serde(default)]
     pub windows: Vec<WindowSnapshot>,
 }
@@ -88,6 +90,7 @@ impl Default for WorkspaceSnapshot {
     fn default() -> Self {
         Self {
             version: SNAPSHOT_VERSION,
+            active_workspace: None,
             windows: Vec::new(),
         }
     }
@@ -309,6 +312,7 @@ mod tests {
     fn snapshot_serializes_to_toml() {
         let snapshot = WorkspaceSnapshot {
             version: SNAPSHOT_VERSION,
+            active_workspace: Some("dev".to_owned()),
             windows: vec![WindowSnapshot {
                 width: 1024,
                 height: 768,
@@ -324,6 +328,7 @@ mod tests {
         let text = toml::to_string_pretty(&snapshot).unwrap();
         let parsed: WorkspaceSnapshot = toml::from_str(&text).unwrap();
         assert_eq!(parsed, snapshot);
+        assert_eq!(parsed.active_workspace.as_deref(), Some("dev"));
     }
 
     #[test]
@@ -374,6 +379,7 @@ mod tests {
 
         let snapshot = WorkspaceSnapshot {
             version: SNAPSHOT_VERSION,
+            active_workspace: None,
             windows: vec![snap_one, snap_two],
         };
         let toml_text = toml::to_string_pretty(&snapshot).unwrap();

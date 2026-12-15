@@ -37,9 +37,10 @@ Sections below:
 1. Built-in defaults (`crates/config/src/schema.rs`).
 2. The user TOML file, layered on top of the defaults: a section or field you
    omit keeps its default, and unknown keys are reported as warnings.
-3. `[[profiles]]` overrides, applied only to sessions created from that profile:
+3. `[[profiles]]` overrides, applied to sessions/windows created from that profile:
    `shell`, `args`, `command`, `working_directory`, `env`, `startup_command`,
-   `label`, and (validated but not applied today) `theme` and `font_size`.
+   `label`, `theme`, and `font_size` (for windows opened or restored with that
+   profile, while interactive zoom `font_size_override` stays on top).
 4. Command-line flags: `--config` picks the file; `--working-directory`,
    `--profile`, `--command` and `--title` apply to windows that start a fresh
    workspace (the first window, or one opened with `new-window`), not to a
@@ -189,7 +190,7 @@ The application window.
 | `opacity` | float | `1.0` | 0.1–1.0; outside is an error, below 0.5 warns | Alpha of the painted terminal background. Only the background is translucent: glyphs, cell backgrounds, borders, tab strip and status bar stay opaque. Clamped to 0.1–1.0 when painted, so an out-of-range value still paints. Applies live. |
 | `startup_maximized` | bool | `false` | `true`, `false` | Asks the compositor to map the new window maximized. Read when a window is created. |
 | `show_window_controls` | bool | `true` | `true`, `false` | Requests window decorations (title bar, close button), drawn by the compositor or window manager. Read when a window is created. |
-| `remember_geometry` | bool | `true` | `true`, `false` | **Accepted but not applied.** No code reads it. The last window size is written into `workspace.toml`, but restore creates the window from `width`/`height` below and ignores the saved size. |
+| `remember_geometry` | bool | `true` | `true`, `false` | When `true`, restores the window's saved physical dimensions from `workspace.toml` (when valid, ≥ 200×200) instead of creating the window at `width`×`height`. When `false`, restored windows always start at `width`×`height`. |
 
 ### `[terminal]`
 
@@ -207,7 +208,8 @@ The shell, emulation and session behaviour.
 | `confirm_on_close` | bool | `true` | `true`, `false` | Asks before closing a pane or tab whose child is still running, and before quitting with live sessions. Read at the moment of the action, so it applies live. |
 | `copy_on_select` | bool | `false` | `true`, `false` | Copies the selection to the system clipboard (the same one `copy` fills) when the selection gesture completes — on the mouse release that ends the drag, not on the pointer motions inside it — and only when the selected text differs from the last one copied, so selecting the same text twice writes once. The write goes through the native clipboard library on a background thread, so a slow or stuck compositor never freezes the window, and a newer selection replaces one that has not started yet. Applies live. |
 | `copy_on_select_target` | string | `"clipboard"` | `"clipboard"`, `"primary"`; any other value is an error | Which selection the copy-on-select gesture writes. `clipboard` is the regular clipboard that `ctrl+shift+c` fills and every application reads; `primary` is the X11/Wayland primary selection that the middle mouse button pastes. Only the gesture follows this key: the explicit copy (`ctrl+shift+c`) always writes the regular clipboard, whatever this says. A middle mouse button click pastes the primary selection — the read runs on the same background thread as the `paste` command, so it never blocks the frame, and an empty primary selection pastes nothing and only reports `the clipboard holds no text or image` in the status bar. Changing the target makes the next gesture write the same text again, because the newly configured selection does not hold it yet. Applies live. |
-| `open_urls_on_click` | bool | `true` | `true`, `false` | Enables Ctrl+click to open a link with `xdg-open`: the cell's OSC 8 hyperlink when it carries one, otherwise a detected `http`/`https` URL in the visible text. A hyperlink whose scheme is refused opens nothing — there is no fallback to the text under the pointer — and a plain click never opens anything. Applies live. |
+| `open_urls_on_click` | bool | `true` | `true`, `false` | Enables Ctrl+click to open a link with `xdg-open`: the cell's OSC 8 hyperlink when it carries one, a detected `http`/`https` URL, or an existing local file path / `file://` URL. Applies live. |
+| `osc52` | string | `"disabled"` | `"disabled"`, `"write-only"` (lowercase exactly; anything else is a parse error) | Controls `OSC 52` clipboard escape sequences. `"disabled"` ignores all `OSC 52` sequences. `"write-only"` enables `Osc52::OnlyCopy` on newly created sessions and copies payloads up to 1 MiB into the regular clipboard via the background writer (`OSC 52` clipboard reads stay disabled). Turning it off takes effect immediately; turning it on requires a new session. |
 | `bell` | string | `"visual"` | `"none"`, `"visual"`, `"audible"` (lowercase exactly; anything else is a parse error) | What a program's bell (`BEL`, `0x07`) does. `none` drops it: no status message, no flash, no sound. `visual` answers on screen — the status bar reports `bell: <title>` for the session that rang, as it has always done, and the pane's border flashes. `audible` rings the speaker instead of drawing attention on screen. `visual` is the default because a `BEL` already became a status message before this key existed, so an existing configuration keeps its visible answer to the bell. Read each time a bell arrives, so it applies live. |
 | `word_delimiters` | string | `" /\\()\"'-.,:;<>~!@#$%^&*\|+=[]{}~?"` | any string | Characters that end a word for double-click selection. A double click selects the run of characters up to the nearest delimiter on either side, and a click on a delimiter selects that one cell. Whitespace and control characters always end a word, whatever the list says; an empty list makes every non-blank character a word character. Wide glyphs are never split. |
 
@@ -425,8 +427,8 @@ created from it; there is no implicit default profile.
 | `working_directory` | string | unset | same values as `[terminal] working_directory` | Directory for this profile's sessions; unset falls back to `[terminal] working_directory`. An explicit path here also outranks the directory a pane inherits from its parent. |
 | `env` | table of strings | `{}` | any string keys and values | Extra environment variables for this profile's sessions, merged after the inherited environment and after the variables AstraTerm sets (`TERM`, `COLORTERM`, `ASTRATERM`, `ASTRATERM_VERSION`, `TERM_PROGRAM`, `TERM_PROGRAM_VERSION`), so a profile can override `TERM`. |
 | `startup_command` | string | unset | any string | Text typed into the PTY as keystrokes once the shell has started; never executed through `sh -c`. Useful for `nvim .`, `lazygit` or `ssh host`. |
-| `theme` | string | unset | any string | **Accepted but not applied.** Validated only for being a string; no code reads it. |
-| `font_size` | float | unset | 4–96; outside is an error | **Accepted but not applied.** Validated, then ignored. |
+| `theme` | string | unset | any built-in or user theme name | Overrides `[appearance] theme` for windows opened or restored with this profile (including live config reloads). |
+| `font_size` | float | unset | 4–96; outside is an error | Overrides `[font] size` for windows opened or restored with this profile unless an interactive zoom (`increase-font-size` / `decrease-font-size`) is active. |
 | `label` | string | unset | any string | Tab title shown until the program sets a title, for example the SSH host alias. |
 
 ## Keyboard actions
@@ -586,8 +588,8 @@ sets one with `DECSCUSR`, which always wins.
 
 Requires a new session or window (`Field::requires_restart()`):
 `terminal.term`, `terminal.scrollback_lines`, `terminal.working_directory`,
-`terminal.shell`, `window.width`, `window.height`, `window.startup_maximized`,
-`performance.gpu_acceleration`. `terminal.shell_args` and every `[[profiles]]`
+`terminal.shell`, `terminal.osc52` (when enabling writes), `window.width`,
+`window.height`, `window.startup_maximized`, `performance.gpu_acceleration`. `terminal.shell_args` and every `[[profiles]]`
 field apply when a session is created, and `workspace.restore_on_startup` is read
 when the next window appears. `performance.low_power_mode` picks the GPU adapter
 when a window is created and stops the cursor blink live.
@@ -604,7 +606,7 @@ height = 900                # initial height, logical pixels (120-16384)
 opacity = 0.92              # 0.1-1.0; only the background becomes translucent
 startup_maximized = false   # ask the compositor to open maximized
 show_window_controls = true # let the compositor draw the decorations
-remember_geometry = true    # accepted; restore does not re-apply the size
+remember_geometry = true    # restore window dimensions from workspace.toml
 
 [terminal]
 shell = "auto"              # "auto" = $SHELL when it exists, else /bin/sh
@@ -617,7 +619,8 @@ working_directory = "home"  # "home", "current"/"inherit" or an absolute path
 confirm_on_close = true     # ask before closing a pane with a live child
 copy_on_select = false      # copy when a mouse selection gesture ends
 copy_on_select_target = "clipboard"  # gesture target: "clipboard" or "primary"
-open_urls_on_click = true   # Ctrl+click on a URL opens it with xdg-open
+open_urls_on_click = true   # Ctrl+click on a URL or local path opens it with xdg-open
+osc52 = "disabled"          # "disabled" | "write-only" (clipboard reads always refused)
 bell = "visual"             # BEL: "none", "visual" (border flash) or "audible"
 word_delimiters = " /\\()\"'-.,:;<>~!@#$%^&*|+=[]{}~?"  # characters that end a word
 
@@ -693,8 +696,8 @@ label = "work"                   # tab title until the program sets one
 name = "prod"                    # a second profile
 command = ["ssh", "production"]  # argv run directly, no shell involved
 label = "prod"                   # tab title
-theme = "dawn"                   # accepted; not applied
-font_size = 14.0                 # accepted; not applied
+theme = "dawn"                   # overrides [appearance] theme for this profile's window
+font_size = 14.0                 # overrides [font] size unless zoomed interactively
 ```
 
 ## Gotchas
@@ -705,14 +708,12 @@ These keys parse, load and validate (mostly), and change nothing:
 
 | Key | What happens instead |
 |---|---|
-| `window.remember_geometry` | no code reads it; the size saved in `workspace.toml` is ignored on restore |
 | `font.fallbacks` | cosmic-text resolves missing glyphs through the system font database |
 | `appearance.background_blur` | documentation only; no compositor request is sent |
 | `appearance.style` | stored only |
 | `appearance.show_window_controls` | `[window] show_window_controls` is the one the window reads |
 | `appearance.accent_color` | validated; the theme's `accent` is what paints |
 | `performance.gpu_acceleration` | the GPU renderer is always attempted; a failure is an error, not a fallback |
-| `profiles[].theme`, `profiles[].font_size` | validated (`font_size` 4–96), then ignored |
 
 ### Values that are clamped
 

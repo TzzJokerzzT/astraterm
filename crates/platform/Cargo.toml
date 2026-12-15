@@ -2,10 +2,11 @@
 name = "astraterm-platform"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
+repository.workspace = true
 
 [dependencies]
-astraterm-core = { workspace = true }
 astraterm-config = { workspace = true }
 arboard = { workspace = true }
 libc = { workspace = true }

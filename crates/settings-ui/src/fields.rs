@@ -5,7 +5,7 @@
 //! variant here and one row in its section, which keeps the panel and the TOML
 //! schema in step (they share the same typed model).
 
-use astraterm_config::schema::{BellMode, CursorStyle};
+use astraterm_config::schema::{BellMode, CursorStyle, Osc52Mode};
 use astraterm_config::{Config, Palette, Rgb, TabBarPosition};
 
 /// Logical section of a theme palette shown in the colour list.
@@ -344,6 +344,7 @@ pub enum Field {
     CopyOnSelect,
     Bell,
     OpenUrlsOnClick,
+    Osc52,
     WordDelimiters,
     // Window
     WindowWidth,
@@ -401,6 +402,7 @@ impl Field {
             Field::CopyOnSelect => "copy-on-select",
             Field::Bell => "bell",
             Field::OpenUrlsOnClick => "open-urls-on-click",
+            Field::Osc52 => "osc52",
             Field::WordDelimiters => "word-delimiters",
             Field::WindowWidth => "window-width",
             Field::WindowHeight => "window-height",
@@ -454,6 +456,7 @@ impl Field {
             Field::CopyOnSelect => "Copy on select",
             Field::Bell => "Bell",
             Field::OpenUrlsOnClick => "Open URLs on click",
+            Field::Osc52 => "Clipboard OSC 52",
             Field::WordDelimiters => "Word delimiters",
             Field::WindowWidth => "Window width",
             Field::WindowHeight => "Window height",
@@ -507,6 +510,7 @@ impl Field {
             | Field::CopyOnSelect
             | Field::Bell
             | Field::OpenUrlsOnClick
+            | Field::Osc52
             | Field::WordDelimiters => "terminal",
             Field::WindowWidth
             | Field::WindowHeight
@@ -540,7 +544,7 @@ impl Field {
             Field::Theme | Field::CursorStyle | Field::TabBarPosition | Field::PaletteEntry => {
                 FieldKind::Choice
             }
-            Field::Bell => FieldKind::Choice,
+            Field::Bell | Field::Osc52 => FieldKind::Choice,
             Field::PaddingX
             | Field::PaddingY
             | Field::PaneGap
@@ -602,6 +606,7 @@ impl Field {
             Field::CopyOnSelect => yes_no(config.terminal.copy_on_select),
             Field::Bell => config.terminal.bell.label().to_owned(),
             Field::OpenUrlsOnClick => yes_no(config.terminal.open_urls_on_click),
+            Field::Osc52 => config.terminal.osc52.label().to_owned(),
             Field::WordDelimiters => config.terminal.word_delimiters.clone(),
             Field::WindowWidth => config.window.width.to_string(),
             Field::WindowHeight => config.window.height.to_string(),
@@ -690,6 +695,14 @@ impl Field {
             }
             Field::OpenUrlsOnClick => {
                 config.terminal.open_urls_on_click = !config.terminal.open_urls_on_click;
+            }
+            Field::Osc52 => {
+                let current = Osc52Mode::ALL
+                    .iter()
+                    .position(|mode| *mode == config.terminal.osc52)
+                    .unwrap_or(0);
+                let next = step_index(current, Osc52Mode::ALL.len(), up);
+                config.terminal.osc52 = Osc52Mode::ALL[next];
             }
             Field::StartupMaximized => {
                 config.window.startup_maximized = !config.window.startup_maximized
@@ -865,6 +878,7 @@ impl Field {
             Field::OpenUrlsOnClick => {
                 config.terminal.open_urls_on_click = defaults.terminal.open_urls_on_click
             }
+            Field::Osc52 => config.terminal.osc52 = defaults.terminal.osc52,
             Field::WordDelimiters => {
                 config.terminal.word_delimiters = defaults.terminal.word_delimiters
             }
@@ -914,6 +928,7 @@ impl Field {
                 | Field::GpuAcceleration
                 | Field::WorkingDirectory
                 | Field::Shell
+                | Field::Osc52
                 // The shape a pane paints is settled when its engine is built, because
                 // it is only a default for programs that never send DECSCUSR.
                 | Field::CursorStyle
@@ -1173,6 +1188,23 @@ mod tests {
         Field::Bell.reset(&mut config);
         assert_eq!(config.terminal.bell, Config::default().terminal.bell);
         assert_eq!(Field::Bell.value(&config), "visual");
+    }
+
+    #[test]
+    fn osc52_field_cycles_and_resets() {
+        let mut config = Config::default();
+        assert_eq!(Field::Osc52.path(), "terminal");
+        assert_eq!(Field::Osc52.kind(), FieldKind::Choice);
+        assert_eq!(Field::Osc52.value(&config), "disabled");
+        assert!(Field::Osc52.requires_restart());
+
+        Field::Osc52.step(&mut config, 1, &themes());
+        assert_eq!(config.terminal.osc52, Osc52Mode::WriteOnly);
+        assert_eq!(Field::Osc52.value(&config), "write-only");
+
+        Field::Osc52.reset(&mut config);
+        assert_eq!(config.terminal.osc52, Osc52Mode::Disabled);
+        assert_eq!(Field::Osc52.value(&config), "disabled");
     }
 
     #[test]

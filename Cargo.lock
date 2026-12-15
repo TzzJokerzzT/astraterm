@@ -247,7 +247,6 @@ dependencies = [
 name = "astraterm-config"
 version = "1.8.0"
 dependencies = [
- "astraterm-core",
  "crossbeam-channel",
  "notify",
  "serde",
@@ -271,7 +270,6 @@ version = "1.8.0"
 dependencies = [
  "arboard",
  "astraterm-config",
- "astraterm-core",
  "libc",
  "png",
  "tracing",
@@ -327,7 +325,6 @@ name = "astraterm-settings-ui"
 version = "1.8.0"
 dependencies = [
  "astraterm-config",
- "astraterm-core",
 ]
 
 [[package]]
@@ -335,12 +332,10 @@ name = "astraterm-terminal"
 version = "1.8.0"
 dependencies = [
  "alacritty_terminal",
- "astraterm-core",
  "libc",
  "png",
  "proptest",
  "regex-automata",
- "tracing",
 ]
 
 [[package]]

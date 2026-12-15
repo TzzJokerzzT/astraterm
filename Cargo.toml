@@ -16,9 +16,9 @@ members = [
 [workspace.package]
 version = "1.8.0"
 edition = "2024"
-rust-version = "1.85"
+rust-version = "1.95"
 license = "MIT"
-repository = "https://example.invalid/astraterm"
+repository = "https://github.com/TzzJokerzzT/astraterm"
 
 [workspace.dependencies]
 astraterm-core = { path = "crates/core" }
@@ -39,7 +39,6 @@ cosmic-text = "0.19"
 crossbeam-channel = "0.5"
 glyphon = "0.12"
 libc = "0.2"
-log = "0.4"
 notify = "9"
 png = "0.18"
 portable-pty = "0.9"

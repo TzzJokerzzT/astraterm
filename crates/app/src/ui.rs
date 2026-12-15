@@ -889,6 +889,8 @@ pub struct WindowUi {
     pub broadcast_tabs: BTreeSet<TabId>,
     /// Name of the currently loaded named workspace, if any.
     pub active_workspace: Option<String>,
+    /// Profile active for this window's theme and base font size overrides, if any.
+    pub window_profile: Option<astraterm_core::ProfileId>,
     /// The floating terminal, if one was opened in this window.
     pub floating: Option<Floating>,
     /// Last rectangle handed to the platform for the input method's candidate window.
@@ -943,6 +945,7 @@ impl WindowUi {
             searches: BTreeMap::new(),
             broadcast_tabs: BTreeSet::new(),
             active_workspace: None,
+            window_profile: None,
             floating: None,
             last_ime_area: None,
             preedit: None,
@@ -4487,7 +4490,7 @@ pub fn placeholder_item(
         grid.origin.0 + (screen_column as f32 * cell_width) as i32,
         grid.origin.1 + screen_row as i32 * cell_height as i32,
         cell_width.ceil() as u32,
-        cell_height as u32,
+        cell_height,
     );
     let uv = [
         cell.column as f32 / columns as f32,

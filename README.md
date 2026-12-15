@@ -434,10 +434,9 @@ cd packaging/linux
 makepkg -si
 ```
 
-The `pkgver` in the `PKGBUILD` has to be bumped with each release; it still reads
-`1.1.5`, so bump it before packaging 1.3.0. The file ships
-`sha256sums=('SKIP')`; **fill in the real release tarball checksums before
-publishing** (see the comment at the top of the file).
+`pkgver` in `packaging/linux/PKGBUILD` is bumped on each release. `sha256sums=('SKIP')` is
+deliberate because the `PKGBUILD` ships inside the release tarball; releases are verified
+out of band via signed tags (`git verify-tag v<version>`).
 
 ## Security posture
 
@@ -449,12 +448,11 @@ publishing** (see the comment at the top of the file).
   against a 16 MiB and 16-megapixel limit, written exclusively into a temporary
   directory with a name built only from numbers, and its **path** is inserted into
   the session — never graphics-protocol bytes.
-- **OSC 52 is off, and there is no way to turn it on.** Applications cannot read
-  the clipboard and their writes never arrive: the engine is created with
-  `Osc52::Disabled` and no configuration key changes that. This is a deliberate
-  gap rather than a finished design — the application side would write such a
-  request straight to the clipboard without asking, so the protection today is
-  the disabled engine, not a confirmation prompt.
+- **OSC 52 clipboard access is opt-in and write-only.** `[terminal] osc52`
+  defaults to `"disabled"` (all `OSC 52` sequences ignored). Setting
+  `osc52 = "write-only"` allows programs to copy up to 1 MiB into the clipboard
+  (`Osc52::OnlyCopy`, queued asynchronously on the clipboard worker); clipboard
+  reads (`OSC 52 ; ?`) are never enabled or answered.
 - **Links open only on an explicit `Ctrl`+click**, and only when
   `[terminal] open_urls_on_click` is on. The destination is the cell's `OSC 8`
   hyperlink when it carries one, screened by the platform allow-list, which
@@ -512,8 +510,10 @@ publishing** (see the comment at the top of the file).
   pane's working directory with fresh shells rather than re-attaching live
   running processes; the floating terminal intentionally stays outside saved
   layouts.
-- **Opt-in features**: Ligatures (`font.ligatures`) and inline images
-  (`terminal.images`) default to off because image payloads are untrusted input.
+- **Opt-in features**: Ligatures (`font.ligatures`), inline images
+  (`terminal.images`), and clipboard writes via `OSC 52` (`terminal.osc52 = "write-only"`,
+  capped at 1 MiB; reads remain refused) default to off because escape sequences
+  and payloads arrive as untrusted terminal output.
 - **Image protocol gaps**: Kitty graphics supports `a=T`/`a=t`/`a=p`/`a=q`/`a=d`,
   chunked transfers (`m=1`), placement geometry (`c`/`r`/`x`/`y`/`w`/`h`/`X`/`Y`/`z`/`p`),
   `t=f`/`t=t` file transports (under [docs/SECURITY.md](docs/SECURITY.md)), and
@@ -521,8 +521,10 @@ publishing** (see the comment at the top of the file).
   sixel (RGB and HLS palettes). Animation, shared-memory transport (`t=s`), zlib
   compression, indexed-colour formats, and delete selectors other than `a` and
   `i` are refused rather than approximated.
-- **Clipboard (`OSC 52`) remains disabled**: Applications cannot read or write the
-  system clipboard via `OSC 52` (`Osc52::Disabled` has no toggle).
+- **Clipboard (`OSC 52`) reads remain refused**: Applications can copy into the
+  system clipboard only when `[terminal] osc52 = "write-only"` is enabled
+  (default `"disabled"`, 1 MiB payload cap); `OSC 52` clipboard reads stay
+  permanently disabled.
 - **Desktop notifications & bell fallbacks**: Desktop notifications require
   `notify-send` (falling back to the status bar alone when absent); `[terminal]
   bell = "audible"` degrades to the visual status/border flash when no audio
@@ -534,13 +536,11 @@ publishing** (see the comment at the top of the file).
   installed as a reference template only (AstraTerm reads only the per-user XDG
   config file). Changing `assets/icons/logo.png` requires regenerating PNG icons via
   `sh assets/icons/generate-icons.sh`.
-- **Accepted but unconsumed config keys**: `window.remember_geometry` is kept for
-  config compatibility (saved window dimensions in `workspace.toml` are always
-  restored when valid), while `appearance.style`, `appearance.show_window_controls`,
-  `appearance.background_blur`, `appearance.accent_color`, `font.fallbacks`,
-  `performance.gpu_acceleration`, and per-profile `theme`/`font_size` are
-  parsed/validated without changing runtime behaviour (see
-  [docs/CONFIGURATION.md](docs/CONFIGURATION.md)).
+- **Accepted but unconsumed config keys**: `appearance.style`,
+  `appearance.show_window_controls`, `appearance.background_blur`,
+  `appearance.accent_color`, `font.fallbacks`, and
+  `performance.gpu_acceleration` are parsed/validated without changing runtime
+  behaviour (see [docs/CONFIGURATION.md](docs/CONFIGURATION.md)).
 
 ## License
 

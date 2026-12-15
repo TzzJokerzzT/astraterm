@@ -100,6 +100,7 @@ impl Section {
                 Field::CopyOnSelect,
                 Field::Bell,
                 Field::OpenUrlsOnClick,
+                Field::Osc52,
                 Field::WordDelimiters,
             ],
             Section::Keyboard => Vec::new(),

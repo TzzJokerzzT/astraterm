@@ -307,6 +307,7 @@ mod tests {
     fn sample_snapshot() -> WorkspaceSnapshot {
         WorkspaceSnapshot {
             version: SNAPSHOT_VERSION,
+            active_workspace: None,
             windows: vec![WindowSnapshot {
                 width: 1280,
                 height: 800,

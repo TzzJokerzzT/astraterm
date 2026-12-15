@@ -231,8 +231,8 @@ fn build_spec(
         },
         engine: EngineSpec {
             scrollback,
-            // Escape sequences are untrusted input: OSC 52 stays off.
-            allow_osc52: false,
+            // Opt-in write-only clipboard support (`osc52 = "write-only"`).
+            allow_osc52: config.terminal.osc52 == astraterm_config::Osc52Mode::WriteOnly,
             kitty_keyboard: config.terminal.kitty_keyboard,
             cursor_shape: engine_cursor_shape(config.appearance.cursor),
             cursor_blink: config.appearance.cursor_blink,
@@ -491,6 +491,13 @@ mod tests {
         );
         assert_eq!(spec.engine.scrollback, config.terminal.scrollback_lines);
         assert!(!spec.engine.allow_osc52, "OSC 52 stays disabled by default");
+        let mut osc52_config = config.clone();
+        osc52_config.terminal.osc52 = astraterm_config::Osc52Mode::WriteOnly;
+        let osc52_spec = session_spec(&osc52_config, None, None, None, 80, 24, (8, 16));
+        assert!(
+            osc52_spec.engine.allow_osc52,
+            "write-only OSC 52 enables allow_osc52 on new sessions"
+        );
         assert!(
             spec.engine.kitty_keyboard,
             "the Kitty keyboard protocol is advertised by default"

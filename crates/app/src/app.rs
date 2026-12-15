@@ -11,7 +11,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use astraterm_config::keys::{ActionId, Keymap};
-use astraterm_config::schema::{BellMode, Config, should_notify};
+use astraterm_config::schema::{BellMode, Config, Osc52Mode, should_notify};
 use astraterm_config::service::{ConfigService, ConfigWatcher, ReloadOutcome, SaveError};
 use astraterm_config::themes::{Theme, available_themes};
 use astraterm_core::events::{AppCommand, ExitReason, SessionEvent};
@@ -380,6 +380,7 @@ impl Application {
         if let Err(error) = state_paths.ensure() {
             tracing::warn!(error = %error, "could not create the state directory");
         }
+        crate::prompt::prune_stale_scrollback_files(&std::env::temp_dir());
         let preferences = Preferences::load(&state_paths.preferences_file());
 
         let ipc_proxy = proxy.clone();
@@ -483,7 +484,28 @@ impl Application {
         window_snapshot: Option<&WindowSnapshot>,
         profile: Option<ProfileId>,
     ) -> anyhow::Result<()> {
-        let config = self.effective_config();
+        let base_config = self.effective_config();
+        // A profile named on the command line applies to fresh windows.
+        let cli_profile = self
+            .cli
+            .profile
+            .as_deref()
+            .and_then(|name| profile_id_by_name(&base_config, name));
+        if self.cli.profile.is_some() && cli_profile.is_none() {
+            tracing::warn!(
+                profile = ?self.cli.profile,
+                "the requested profile does not exist in the configuration"
+            );
+        }
+        let effective_profile = profile
+            .or(cli_profile)
+            .or_else(|| window_snapshot.and_then(|ws| snapshot_primary_profile(ws, &base_config)));
+        let (config, theme) = resolve_window_config_and_theme(
+            &base_config,
+            self.config.themes_dir(),
+            effective_profile,
+            self.font_size_override,
+        );
         let mut attributes = PlatformName::apply(Window::default_attributes())
             .with_title("AstraTerm")
             .with_maximized(config.window.startup_maximized)
@@ -531,40 +553,14 @@ impl Application {
         let grid = crate::ui::initial_grid(&config, metrics, renderer.scale(), renderer.size())
             .unwrap_or(FALLBACK_GRID);
 
-        // A profile named on the command line applies to fresh windows.
-        let cli_profile = self
-            .cli
-            .profile
-            .as_deref()
-            .and_then(|name| {
-                config
-                    .profiles
-                    .iter()
-                    .position(|profile| profile.name == name)
-            })
-            .map(|index| ProfileId::from_raw(index as u64 + 1));
-        if self.cli.profile.is_some() && cli_profile.is_none() {
-            tracing::warn!(
-                profile = ?self.cli.profile,
-                "the requested profile does not exist in the configuration"
-            );
-        }
-        let effective_profile = profile.or(cli_profile);
         let (workspace, panes) = match window_snapshot {
             Some(ws) => self.restored_window_workspace(ws, &config, metrics, grid),
             None => self.fresh_workspace(&config, metrics, effective_profile, grid),
         };
 
-        let mut ui = WindowUi::new(
-            window,
-            renderer,
-            workspace,
-            panes,
-            self.theme(),
-            config,
-            metrics,
-        );
+        let mut ui = WindowUi::new(window, renderer, workspace, panes, theme, config, metrics);
         ui.active_workspace = self.active_workspace.clone();
+        ui.window_profile = effective_profile;
         for pane in ui.panes.keys().copied().collect::<Vec<_>>() {
             if let Some(session) = self.sessions.for_pane(pane) {
                 ui.session_bindings.insert(pane, session.id);
@@ -712,12 +708,13 @@ impl Application {
     /// Pumps output for every session and handles the resulting events.
     fn pump(&mut self) {
         let report = self.sessions.pump();
+        let osc52_mode = self.config.config().terminal.osc52;
         for text in report.clipboard_stores {
-            // OSC 52 is disabled by default; it queues on the same worker as every other
-            // write, so an application cannot freeze the window with a clipboard store.
-            let _ = self
-                .clipboard_writer
-                .set(ClipboardSelection::Clipboard, &text);
+            if allow_osc52_clipboard_store(osc52_mode, &text) {
+                let _ = self
+                    .clipboard_writer
+                    .set(ClipboardSelection::Clipboard, &text);
+            }
         }
         // Drain and answer kitty `a=q` probes before writing VT parser replies (`DA1`,
         // `DSR`, `CPR`). Clients such as `ratatui-image` (`fist`) send the kitty query
@@ -3104,12 +3101,16 @@ impl Application {
 
     fn apply_config_value(&mut self, config: &Config) {
         self.keymap = Keymap::build(&config.keys);
-        let theme = astraterm_config::themes::resolve_theme(
-            &config.appearance.theme,
-            self.config.themes_dir(),
-        );
+        let themes_dir = self.config.themes_dir();
+        let font_size_override = self.font_size_override;
         for ui in self.windows.values_mut() {
-            ui.apply_config(config, theme.clone());
+            let (window_config, window_theme) = resolve_window_config_and_theme(
+                config,
+                themes_dir,
+                ui.window_profile,
+                font_size_override,
+            );
+            ui.apply_config(&window_config, window_theme);
         }
         self.sync_all_sizes();
         self.refresh_titles();
@@ -3120,7 +3121,8 @@ impl Application {
     fn persist_workspace(&self) {
         // An empty window list means the app never got a window (for example a GPU
         // failure at startup): writing it would destroy the user's saved layout.
-        let Some(snapshot) = workspace_snapshot(&self.windows) else {
+        let Some(snapshot) = workspace_snapshot(&self.windows, self.active_workspace.as_deref())
+        else {
             return;
         };
         let Ok(text) = toml::to_string_pretty(&snapshot) else {
@@ -3135,7 +3137,7 @@ impl Application {
 
     fn save_workspace_by_name(&mut self, raw: &str) -> Result<String, String> {
         let name = workspaces::sanitize_workspace_name(raw)?;
-        let snapshot = workspace_snapshot(&self.windows)
+        let snapshot = workspace_snapshot(&self.windows, None)
             .ok_or_else(|| "no open windows to save".to_owned())?;
         workspaces::save_named_workspace(&self.state_paths.workspaces_dir(), &name, &snapshot)?;
         self.active_workspace = Some(name.clone());
@@ -3143,6 +3145,7 @@ impl Application {
             ui.active_workspace = Some(name.clone());
             ui.window.request_redraw();
         }
+        self.persist_workspace();
         Ok(name)
     }
 
@@ -3155,6 +3158,7 @@ impl Application {
                 ui.active_workspace = None;
                 ui.window.request_redraw();
             }
+            self.persist_workspace();
         }
         Ok(name)
     }
@@ -3172,7 +3176,7 @@ impl Application {
 
         if let Some(current) = self.active_workspace.clone()
             && current != name
-            && let Some(current_snap) = workspace_snapshot(&self.windows)
+            && let Some(current_snap) = workspace_snapshot(&self.windows, None)
             && let Err(error) = workspaces::save_named_workspace(
                 &self.state_paths.workspaces_dir(),
                 &current,
@@ -5708,8 +5712,76 @@ pub(crate) fn window_icon() -> Option<winit::window::Icon> {
     winit::window::Icon::from_rgba(data, info.width, info.height).ok()
 }
 
-/// Saved physical window dimensions when valid, else `None` to fall back to config.
-fn restored_window_size(snapshot: Option<&WindowSnapshot>, _config: &Config) -> Option<(u32, u32)> {
+const OSC52_MAX_BYTES: usize = 1024 * 1024;
+
+fn allow_osc52_clipboard_store(mode: Osc52Mode, text: &str) -> bool {
+    mode == Osc52Mode::WriteOnly && text.len() <= OSC52_MAX_BYTES
+}
+
+fn profile_id_by_name(config: &Config, name: &str) -> Option<ProfileId> {
+    config
+        .profiles
+        .iter()
+        .position(|p| p.name == name)
+        .map(|index| ProfileId::from_raw(index as u64 + 1))
+}
+
+fn first_node_profile(node: &astraterm_workspace::snapshot::NodeSnapshot) -> Option<&str> {
+    match node {
+        astraterm_workspace::snapshot::NodeSnapshot::Pane(meta) => meta.profile.as_deref(),
+        astraterm_workspace::snapshot::NodeSnapshot::Split { first, second, .. } => {
+            first_node_profile(first).or_else(|| first_node_profile(second))
+        }
+    }
+}
+
+fn snapshot_primary_profile(snapshot: &WindowSnapshot, config: &Config) -> Option<ProfileId> {
+    let tab = snapshot
+        .tabs
+        .get(snapshot.active_tab)
+        .or_else(|| snapshot.tabs.first())?;
+    let name = first_node_profile(&tab.layout)?;
+    profile_id_by_name(config, name)
+}
+
+fn resolve_window_config_and_theme(
+    base_config: &Config,
+    themes_dir: &std::path::Path,
+    profile_id: Option<ProfileId>,
+    font_size_override: Option<f32>,
+) -> (Config, Theme) {
+    let mut window_config = base_config.clone();
+    if let Some(profile) = profile_id.and_then(|id| {
+        base_config
+            .profiles
+            .get(id.raw().saturating_sub(1) as usize)
+    }) {
+        if let Some(theme_name) = profile
+            .theme
+            .as_deref()
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+        {
+            window_config.appearance.theme = theme_name.to_owned();
+        }
+        if font_size_override.is_none()
+            && let Some(size) = profile.font_size
+            && size.is_finite()
+            && size > 0.0
+        {
+            window_config.font.size = size;
+        }
+    }
+    let theme =
+        astraterm_config::themes::resolve_theme(&window_config.appearance.theme, themes_dir);
+    (window_config, theme)
+}
+
+/// Saved physical window dimensions when valid and `remember_geometry` is enabled, else `None`.
+fn restored_window_size(snapshot: Option<&WindowSnapshot>, config: &Config) -> Option<(u32, u32)> {
+    if !config.window.remember_geometry {
+        return None;
+    }
     let ws = snapshot?;
     (ws.width >= 200 && ws.height >= 200).then_some((ws.width, ws.height))
 }
@@ -5718,7 +5790,10 @@ fn restored_window_size(snapshot: Option<&WindowSnapshot>, _config: &Config) -> 
 ///
 /// Writing an empty snapshot would replace a saved layout with nothing, which is
 /// exactly what a failed window creation must never do.
-fn workspace_snapshot(windows: &BTreeMap<WinitWindowId, WindowUi>) -> Option<WorkspaceSnapshot> {
+fn workspace_snapshot(
+    windows: &BTreeMap<WinitWindowId, WindowUi>,
+    active_workspace: Option<&str>,
+) -> Option<WorkspaceSnapshot> {
     if windows.is_empty() {
         return None;
     }
@@ -5733,6 +5808,7 @@ fn workspace_snapshot(windows: &BTreeMap<WinitWindowId, WindowUi>) -> Option<Wor
         .collect();
     Some(WorkspaceSnapshot {
         version: astraterm_workspace::snapshot::SNAPSHOT_VERSION,
+        active_workspace: active_workspace.map(str::to_owned),
         windows,
     })
 }
@@ -5992,6 +6068,11 @@ impl ApplicationHandler<UserEvent> for Application {
             None
         };
         if let Some(snapshot) = snapshot {
+            self.active_workspace = snapshot.active_workspace.as_deref().and_then(|name| {
+                workspaces::load_named_workspace(&self.state_paths.workspaces_dir(), name)
+                    .ok()
+                    .map(|_| name.to_owned())
+            });
             let mut opened = 0usize;
             for ws in &snapshot.windows {
                 match self.create_window_from_snapshot(event_loop, Some(ws)) {
@@ -6504,22 +6585,27 @@ mod new_tab_parent_tests {
 mod persistence_tests {
     use std::collections::BTreeMap;
 
-    use super::{restored_window_size, workspace_snapshot};
-    use astraterm_config::schema::Config;
+    use astraterm_config::schema::{Config, Osc52Mode, Profile};
+    use astraterm_core::ProfileId;
     use astraterm_workspace::snapshot::WindowSnapshot;
+
+    use super::{
+        OSC52_MAX_BYTES, allow_osc52_clipboard_store, resolve_window_config_and_theme,
+        restored_window_size, workspace_snapshot,
+    };
 
     #[test]
     fn an_empty_window_list_is_never_persisted() {
         let windows = BTreeMap::new();
         assert!(
-            workspace_snapshot(&windows).is_none(),
+            workspace_snapshot(&windows, None).is_none(),
             "a failed startup must not overwrite the saved layout"
         );
     }
 
     #[test]
     fn restored_window_size_uses_valid_saved_dimensions_and_rejects_tiny_ones() {
-        let config = Config::default();
+        let mut config = Config::default();
         let valid = WindowSnapshot {
             width: 1440,
             height: 900,
@@ -6529,6 +6615,14 @@ mod persistence_tests {
             restored_window_size(Some(&valid), &config),
             Some((1440, 900))
         );
+
+        config.window.remember_geometry = false;
+        assert_eq!(
+            restored_window_size(Some(&valid), &config),
+            None,
+            "remember_geometry = false must ignore saved window dimensions"
+        );
+        config.window.remember_geometry = true;
 
         let zero = WindowSnapshot::default();
         assert_eq!(restored_window_size(Some(&zero), &config), None);
@@ -6540,6 +6634,40 @@ mod persistence_tests {
         };
         assert_eq!(restored_window_size(Some(&tiny), &config), None);
         assert_eq!(restored_window_size(None, &config), None);
+    }
+
+    #[test]
+    fn window_config_applies_profile_theme_and_font_size_unless_zoomed() {
+        let mut config = Config::default();
+        let mut profile = Profile::new("work");
+        profile.theme = Some("midnight".to_owned());
+        profile.font_size = Some(15.5);
+        config.profiles.push(profile);
+        let profile_id = ProfileId::from_raw(1);
+        let themes_dir = std::path::Path::new("/nonexistent-themes-dir");
+
+        let (resolved, theme) =
+            resolve_window_config_and_theme(&config, themes_dir, Some(profile_id), None);
+        assert_eq!(resolved.appearance.theme, "midnight");
+        assert_eq!(theme.name, "midnight");
+        assert_eq!(resolved.font.size, 15.5);
+
+        let mut zoomed = config.clone();
+        zoomed.font.size = 18.0;
+        let (zoomed_cfg, zoomed_theme) =
+            resolve_window_config_and_theme(&zoomed, themes_dir, Some(profile_id), Some(18.0));
+        assert_eq!(zoomed_cfg.font.size, 18.0);
+        assert_eq!(zoomed_theme.name, "midnight");
+    }
+
+    #[test]
+    fn osc52_clipboard_store_respects_mode_and_size_cap() {
+        assert!(!allow_osc52_clipboard_store(Osc52Mode::Disabled, "hello"));
+        assert!(allow_osc52_clipboard_store(Osc52Mode::WriteOnly, "hello"));
+        let max = "a".repeat(OSC52_MAX_BYTES);
+        let too_big = "a".repeat(OSC52_MAX_BYTES + 1);
+        assert!(allow_osc52_clipboard_store(Osc52Mode::WriteOnly, &max));
+        assert!(!allow_osc52_clipboard_store(Osc52Mode::WriteOnly, &too_big));
     }
 }
 

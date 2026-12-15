@@ -101,7 +101,6 @@ impl Bands {
         }
         Self { geometry, digests }
     }
-
 }
 
 /// Strips of the target a frame must rebuild, in device pixels.
@@ -224,7 +223,8 @@ impl Retained {
     pub fn repaint(&mut self, scene: &Scene, overlay: Option<&Scene>, damage: &Damage) {
         if damage.is_full() {
             for band in 0..self.bands.len() as u32 {
-                self.bands[band as usize] = instructions(scene, overlay, self.geometry.band_rect(band));
+                self.bands[band as usize] =
+                    instructions(scene, overlay, self.geometry.band_rect(band));
             }
             return;
         }
@@ -369,7 +369,9 @@ fn mix(hash: u64, value: u64) -> u64 {
 }
 
 fn mix_bytes(hash: u64, bytes: &[u8]) -> u64 {
-    bytes.iter().fold(hash, |hash, byte| mix(hash, *byte as u64))
+    bytes
+        .iter()
+        .fold(hash, |hash, byte| mix(hash, *byte as u64))
 }
 
 fn mix_f32(hash: u64, value: f32) -> u64 {
@@ -568,10 +570,7 @@ mod tests {
         let before = Bands::record(&scene, None, geometry);
         let mut selected = scene.clone();
         for row in 1..3 {
-            selected.push_quad_rgba(
-                Rect::new(0, row * 10, 50, 10),
-                [0.2, 0.3, 0.8, 1.0],
-            );
+            selected.push_quad_rgba(Rect::new(0, row * 10, 50, 10), [0.2, 0.3, 0.8, 1.0]);
         }
         let after = Bands::record(&selected, None, geometry);
         assert_eq!(plan(Some(&before), &after).bands(), &[1, 2]);
@@ -611,11 +610,7 @@ mod tests {
         let before = Bands::record(&screen(BANDS, "hello"), None, geometry);
         let mut darker = screen(BANDS, "hello");
         darker.clear = [0.1, 0.1, 0.1, 1.0];
-        let changed = Geometry::new(
-            geometry.size,
-            geometry.band_height,
-            darker.clear,
-        );
+        let changed = Geometry::new(geometry.size, geometry.band_height, darker.clear);
         let after = Bands::record(&darker, None, changed);
         assert!(plan(Some(&before), &after).is_full());
     }
@@ -658,8 +653,8 @@ mod tests {
         frames.push(text.clone());
         // Scroll: every row moves up and a new row arrives at the bottom.
         let mut scrolled = screen(BANDS, "hello");
-        for row in 0..BANDS {
-            scrolled.texts[row] = row_item(row, if row < 4 { "scrolled" } else { "new" });
+        for (row, slot) in scrolled.texts.iter_mut().enumerate().take(BANDS) {
+            *slot = row_item(row, if row < 4 { "scrolled" } else { "new" });
         }
         frames.push(scrolled.clone());
         // Cursor blink on.
@@ -671,10 +666,7 @@ mod tests {
         // Selection over two rows.
         let mut selected = scrolled.clone();
         for row in 0..2 {
-            selected.push_quad_rgba(
-                Rect::new(0, row * 10, 60, 10),
-                [0.2, 0.3, 0.8, 1.0],
-            );
+            selected.push_quad_rgba(Rect::new(0, row * 10, 60, 10), [0.2, 0.3, 0.8, 1.0]);
         }
         frames.push(selected.clone());
         // Search highlight.

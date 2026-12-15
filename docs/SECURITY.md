@@ -133,17 +133,17 @@ outside `WIDELY_AVAILABLE_TERMS` in `crates/config/src/validation.rs` are
 reported as warnings, so a user can intentionally use a locally installed custom
 terminfo entry, but the application never invents or advertises one on its own.
 
-### OSC 52 is disabled by default
+### OSC 52 is disabled by default (opt-in write-only)
 
-`EngineOptions::allow_osc52` defaults to `false`; `session_spec` hard-codes
-`allow_osc52: false`, and the engine sets `Term::config.osc52 = Osc52::Disabled`
-(`crates/terminal/src/engine.rs`). The compatibility test
-`osc52_is_disabled_by_default` feeds an OSC 52 write and asserts no
-`ClipboardStore` event appears. There is currently **no configuration field**
-that turns it on: `EngineSpec.allow_osc52` exists, but nothing sets it to true.
-If it were enabled, the engine would allow copy requests only
-(`Osc52::OnlyCopy`), and the application would write through the platform
-clipboard service.
+`EngineOptions::allow_osc52` defaults to `false`, `[terminal] osc52` defaults to
+`"disabled"`, and new sessions only receive `Osc52::OnlyCopy` when
+`terminal.osc52 = "write-only"` (`crates/session/src/lifecycle.rs`). The
+compatibility test `osc52_is_disabled_by_default` feeds an OSC 52 write and
+asserts no `ClipboardStore` event appears. Clipboard reads (`OSC 52 ; ?`) are
+never enabled or answered regardless of configuration. When `"write-only"` is
+active, `Application::pump` (`crates/app/src/app.rs`) still verifies
+`terminal.osc52 == Osc52Mode::WriteOnly` and enforces a 1 MiB (`1_048_576`-byte)
+payload cap before enqueueing to the background clipboard worker.
 
 ### Terminal images are opt-in, bounded and never fetched
 
