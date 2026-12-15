@@ -34,6 +34,7 @@ use astraterm_workspace::tree::SplitId;
 use astraterm_workspace::{LayoutConfig, Pane, Tab, WindowState};
 
 use crate::chrome;
+use crate::copy_mode::CopyModeState;
 use crate::ime::{self, CursorCell};
 use crate::palette::{PaletteOverlay, VISIBLE_ROWS as PALETTE_VISIBLE_ROWS};
 use crate::workspaces::{
@@ -214,6 +215,7 @@ pub enum Overlay {
     Settings(Box<SettingsPanel>),
     Confirm(ConfirmDialog),
     Palette(PaletteOverlay),
+    CopyMode(CopyModeState),
     Workspaces(WorkspacesOverlay),
 }
 
@@ -257,6 +259,7 @@ impl std::fmt::Debug for Overlay {
             Overlay::Settings(_) => write!(f, "Overlay::Settings"),
             Overlay::Confirm(confirm) => write!(f, "Overlay::Confirm({:?})", confirm.message),
             Overlay::Palette(palette) => write!(f, "Overlay::Palette({:?})", palette.query),
+            Overlay::CopyMode(cm) => write!(f, "Overlay::CopyMode({:?})", cm.mode),
             Overlay::Workspaces(ws) => write!(f, "Overlay::Workspaces({:?})", ws.query),
         }
     }
@@ -1472,9 +1475,10 @@ impl WindowUi {
             };
             let snapshot = session.snapshot();
             let session_id = session.id;
+            let in_copy_mode = matches!(&self.overlay, Overlay::CopyMode(cm) if cm.pane == *pane);
             let options = PaintOptions {
                 padding: self.padding(),
-                draw_cursor: focused == Some(*pane) && self.cursor_phase,
+                draw_cursor: focused == Some(*pane) && self.cursor_phase && !in_copy_mode,
                 // The translucent terminal background is painted once by the scene
                 // clear; painting the pane background again would compound alpha and
                 // make the window look opaque.
@@ -1507,6 +1511,9 @@ impl WindowUi {
             }
 
             match &self.overlay {
+                Overlay::CopyMode(cm) if cm.pane == *pane => {
+                    self.paint_copy_mode_cursor(&mut scene, *rect, show_border, &snapshot, cm);
+                }
                 _ => {}
             }
 
@@ -1597,11 +1604,12 @@ impl WindowUi {
                 continue;
             };
             let snapshot = session.snapshot();
+            let in_copy_mode = matches!(&self.overlay, Overlay::CopyMode(cm) if cm.pane == pane);
             let options = PaintOptions {
                 padding: self.padding(),
                 // A visible floating terminal always has the focus, so the cursor of
                 // its focused pane follows the same blink phase as any other pane.
-                draw_cursor: focused == pane && self.cursor_phase,
+                draw_cursor: focused == pane && self.cursor_phase && !in_copy_mode,
                 // Opaque: the floating terminal covers the mosaic, and the mosaic must
                 // not show through its cells.
                 background_alpha: 1.0,
@@ -1626,6 +1634,9 @@ impl WindowUi {
                 self.paint_search_highlights(scene, rect, show_border, &snapshot, search);
             }
             match &self.overlay {
+                Overlay::CopyMode(cm) if cm.pane == pane => {
+                    self.paint_copy_mode_cursor(scene, rect, show_border, &snapshot, cm);
+                }
                 _ => {}
             }
             if floating_broadcasting {
@@ -2063,6 +2074,32 @@ impl WindowUi {
         }
     }
 
+    fn paint_copy_mode_cursor(
+        &self,
+        scene: &mut Scene,
+        rect: Rect,
+        show_border: bool,
+        snapshot: &Snapshot,
+        state: &CopyModeState,
+    ) {
+        let screen_row = state.line + snapshot.display_offset as i32;
+        if !(0..snapshot.rows as i32).contains(&screen_row) {
+            return;
+        }
+        let padding = self.padding();
+        let inner = if show_border { rect.shrunk(1) } else { rect };
+        let origin_x = inner.x + padding.x as i32;
+        let origin_y = inner.y + padding.y as i32;
+        let x = origin_x + (state.col as f32 * self.metrics.width) as i32;
+        let y = origin_y + screen_row * self.metrics.height as i32;
+        let width = self.metrics.width.ceil().max(1.0) as u32;
+        scene.push_quad(
+            Rect::new(x, y, width, self.metrics.height),
+            self.theme.palette.accent,
+            0.85,
+        );
+    }
+
     fn compose_overlay(&self, scene: &mut Scene, sessions: &SessionManager) {
         match &self.overlay {
             Overlay::None => {}
@@ -2205,10 +2242,52 @@ impl WindowUi {
             Overlay::Palette(palette) => {
                 self.compose_palette(scene, palette);
             }
+            Overlay::CopyMode(cm) => {
+                self.compose_copy_mode_bar(scene, cm);
+            }
             Overlay::Workspaces(ws) => {
                 self.compose_workspaces(scene, ws);
             }
         }
+    }
+
+    fn compose_copy_mode_bar(&self, scene: &mut Scene, cm: &CopyModeState) {
+        let height = self.metrics.height + CHROME_PADDING;
+        let rect = Rect::new(
+            0,
+            self.size
+                .height
+                .saturating_sub(height + self.status_bar_height()) as i32,
+            self.size.width,
+            height,
+        );
+        scene.push_quad(rect, self.theme.palette.tab_bar_background, 0.96);
+        let left = if let Some(query) = &cm.inline_search {
+            let prefix = if cm.search_forward { '/' } else { '?' };
+            format!("[COPY SEARCH] {prefix}{query}▏")
+        } else {
+            format!("[{}]  line {} col {}", cm.mode.badge(), cm.line, cm.col)
+        };
+        let baseline = (rect.y + CHROME_PADDING as i32 / 2) as f32;
+        scene.push_text(TextItem::plain(
+            1_800_000,
+            ((rect.x + 8) as f32, baseline),
+            left,
+            paint::rgba(self.theme.palette.accent, 1.0),
+            rect,
+        ));
+        let help = "hjkl move · v/V/Ctrl+V select · y copy · / search · q/esc exit";
+        let help_width = help.chars().count() as f32 * self.metrics.width;
+        scene.push_text(TextItem::plain(
+            1_800_001,
+            (
+                (rect.right() as f32 - help_width - 8.0).max((rect.x + 8) as f32),
+                baseline,
+            ),
+            help.to_owned(),
+            paint::rgba(self.theme.palette.tab_inactive_foreground, 1.0),
+            rect,
+        ));
     }
 
     fn compose_palette(&self, scene: &mut Scene, palette: &PaletteOverlay) {

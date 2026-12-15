@@ -119,6 +119,7 @@ pub enum AppCommand {
     ToggleFloating,
     SendLiteralNext,
     OpenCommandPalette,
+    EnterCopyMode,
     SwapPane {
         forward: bool,
     },

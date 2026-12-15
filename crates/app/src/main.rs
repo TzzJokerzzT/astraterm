@@ -7,6 +7,7 @@ mod app;
 mod askpass;
 mod chrome;
 mod cli;
+mod copy_mode;
 mod copy_on_select;
 mod idle;
 mod ime;

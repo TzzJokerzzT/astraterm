@@ -745,6 +745,67 @@ impl TerminalEngine {
         }
     }
 
+    /// Sets a selection directly from inclusive buffer coordinates `(line, column)`.
+    ///
+    /// Used by keyboard copy mode so selecting spans scrollback and screen rows
+    /// without needing pointer coordinates.
+    pub fn set_buffer_selection(
+        &mut self,
+        anchor: (i32, usize),
+        cursor: (i32, usize),
+        kind: SelectionKind,
+    ) {
+        let (top, bottom) = self.line_range();
+        let max_col = self.cols.saturating_sub(1) as usize;
+        let anchor_point = Point::new(
+            Line(anchor.0.clamp(top, bottom)),
+            Column(anchor.1.min(max_col)),
+        );
+        let cursor_point = Point::new(
+            Line(cursor.0.clamp(top, bottom)),
+            Column(cursor.1.min(max_col)),
+        );
+
+        let selection = match kind {
+            SelectionKind::Lines => {
+                let (start, end) = if anchor_point.line <= cursor_point.line {
+                    (anchor_point, cursor_point)
+                } else {
+                    (cursor_point, anchor_point)
+                };
+                let mut sel = Selection::new(SelectionType::Lines, start, Side::Left);
+                sel.update(end, Side::Right);
+                sel
+            }
+            SelectionKind::Block => {
+                let top_line = anchor_point.line.min(cursor_point.line);
+                let bottom_line = anchor_point.line.max(cursor_point.line);
+                let left_col = anchor_point.column.min(cursor_point.column);
+                let right_col = anchor_point.column.max(cursor_point.column);
+                let mut sel = Selection::new(
+                    SelectionType::Block,
+                    Point::new(top_line, left_col),
+                    Side::Left,
+                );
+                sel.update(Point::new(bottom_line, right_col), Side::Right);
+                sel
+            }
+            SelectionKind::Simple | SelectionKind::SimpleOrExisting | SelectionKind::Semantic => {
+                let (start, end) = if anchor_point <= cursor_point {
+                    (anchor_point, cursor_point)
+                } else {
+                    (cursor_point, anchor_point)
+                };
+                let mut sel = Selection::new(SelectionType::Simple, start, Side::Left);
+                sel.update(end, Side::Right);
+                sel
+            }
+        };
+
+        self.term.selection = Some(selection);
+        self.dirty = true;
+    }
+
     pub fn has_selection(&self) -> bool {
         self.term.selection.is_some()
     }
@@ -1645,3 +1706,36 @@ mod image_anchor_tests {
     }
 }
 
+#[cfg(test)]
+mod buffer_selection_tests {
+    use super::*;
+
+    #[test]
+    fn buffer_selection_supports_forward_backward_line_block_and_scrollback() {
+        let mut engine = TerminalEngine::new(EngineOptions {
+            cols: 20,
+            rows: 4,
+            ..Default::default()
+        });
+        engine.process(b"hist-alpha\r\nhist-beta\r\nscreen-0\r\nscreen-1\r\nscreen-2\r\nscreen-3");
+        let (top, _) = engine.line_range();
+        assert!(top < 0, "first lines must be in scrollback");
+
+        // Forward and backward simple selection in scrollback select identically.
+        engine.set_buffer_selection((top, 5), (top, 9), SelectionKind::Simple);
+        assert_eq!(engine.selection_text().as_deref(), Some("alpha"));
+        engine.set_buffer_selection((top, 9), (top, 5), SelectionKind::Simple);
+        assert_eq!(engine.selection_text().as_deref(), Some("alpha"));
+
+        // Line selection captures whole rows even when columns are mid-line.
+        engine.set_buffer_selection((top, 2), (top + 1, 1), SelectionKind::Lines);
+        let lines_text = engine.selection_text().unwrap();
+        assert!(lines_text.contains("hist-alpha"));
+        assert!(lines_text.contains("hist-beta"));
+
+        // Block selection extracts a rectangular column slice.
+        engine.set_buffer_selection((top, 0), (top + 1, 3), SelectionKind::Block);
+        assert_eq!(engine.selection_text().as_deref(), Some("hist\nhist"));
+    }
+
+}

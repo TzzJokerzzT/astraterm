@@ -40,6 +40,7 @@ use winit::keyboard::ModifiersState;
 use winit::window::{ImePurpose, UserAttentionType, Window, WindowId as WinitWindowId};
 
 use crate::cli::Cli;
+use crate::copy_mode::{self, CopyKey, CopyModeOutcome};
 use crate::copy_on_select::{CopyOnSelect, gesture_target};
 use crate::ipc::{IpcRequest, IpcResponse, IpcServer};
 use crate::keys;
@@ -1625,6 +1626,7 @@ impl Application {
             AppCommand::TogglePaneFloating => self.toggle_pane_floating(window_id),
             AppCommand::ToggleBroadcast => self.toggle_broadcast(window_id),
             AppCommand::OpenCommandPalette => self.open_command_palette(window_id),
+            AppCommand::EnterCopyMode => self.enter_copy_mode(window_id),
             AppCommand::OpenWorkspaces => self.open_workspaces_overlay(window_id),
         }
 
@@ -3177,6 +3179,7 @@ impl Application {
             Overlay::Confirm(_) => 3,
             Overlay::Rename(_) => 4,
             Overlay::Palette(_) => 5,
+            Overlay::CopyMode(_) => 6,
             Overlay::Workspaces(_) => 9,
         });
         match overlay {
@@ -3185,6 +3188,7 @@ impl Application {
             Some(1) => self.handle_search_key(window_id, event),
             Some(4) => self.handle_rename_key(window_id, event),
             Some(5) => self.handle_palette_key(event_loop, window_id, event),
+            Some(6) => self.handle_copy_mode_key(window_id, event),
             Some(9) => self.handle_workspaces_key(event_loop, window_id, event),
             _ => self.handle_terminal_key(event_loop, window_id, event),
         }
@@ -3504,6 +3508,105 @@ impl Application {
                     tracing::warn!(workspace = %name, error = %error, "could not switch workspace");
                     self.with_window(window_id, |ui| ui.set_status(error));
                 }
+            }
+        }
+    }
+
+    fn enter_copy_mode(&mut self, window_id: WinitWindowId) {
+        let Some(pane) = self
+            .windows
+            .get(&window_id)
+            .and_then(WindowUi::focused_pane)
+        else {
+            return;
+        };
+        let Some(state) = self
+            .sessions
+            .for_pane(pane)
+            .map(|session| copy_mode::enter(pane, &session.engine))
+        else {
+            return;
+        };
+        self.with_window(window_id, |ui| {
+            ui.overlay = Overlay::CopyMode(state);
+            ui.window.request_redraw();
+        });
+    }
+
+    fn handle_copy_mode_key(&mut self, window_id: WinitWindowId, event: &winit::event::KeyEvent) {
+        use winit::keyboard::{Key, NamedKey as WK};
+        let key = match &event.logical_key {
+            Key::Named(WK::Escape) => CopyKey::Escape,
+            Key::Named(WK::Enter) => CopyKey::Enter,
+            Key::Named(WK::Backspace) => CopyKey::Backspace,
+            Key::Named(WK::ArrowLeft) => CopyKey::Left,
+            Key::Named(WK::ArrowRight) => CopyKey::Right,
+            Key::Named(WK::ArrowUp) => CopyKey::Up,
+            Key::Named(WK::ArrowDown) => CopyKey::Down,
+            Key::Named(WK::Home) => CopyKey::LineStart,
+            Key::Named(WK::End) => CopyKey::LineEnd,
+            Key::Named(WK::PageUp) => CopyKey::HalfPageUp,
+            Key::Named(WK::PageDown) => CopyKey::HalfPageDown,
+            Key::Named(WK::Space) => CopyKey::Char(' '),
+            Key::Character(text) => {
+                let Some(ch) = text.chars().next() else {
+                    return;
+                };
+                if self.mods.control_key() {
+                    match ch.to_ascii_lowercase() {
+                        'u' => CopyKey::HalfPageUp,
+                        'd' => CopyKey::HalfPageDown,
+                        'v' => CopyKey::ToggleBlock,
+                        'c' => CopyKey::Escape,
+                        _ => return,
+                    }
+                } else {
+                    CopyKey::Char(ch)
+                }
+            }
+            _ => return,
+        };
+
+        let Some(mut state) = self
+            .windows
+            .get(&window_id)
+            .and_then(|ui| match &ui.overlay {
+                Overlay::CopyMode(cm) => Some(cm.clone()),
+                _ => None,
+            })
+        else {
+            return;
+        };
+
+        let Some(session) = self.sessions.for_pane_mut(state.pane) else {
+            self.with_window(window_id, |ui| {
+                ui.overlay = Overlay::None;
+                ui.window.request_redraw();
+            });
+            return;
+        };
+        let outcome = copy_mode::handle_key(&mut state, &mut session.engine, key);
+        match outcome {
+            CopyModeOutcome::Stay => {
+                self.with_window(window_id, |ui| {
+                    ui.overlay = Overlay::CopyMode(state);
+                    ui.window.request_redraw();
+                });
+            }
+            CopyModeOutcome::CopyAndExit(text) => {
+                self.with_window(window_id, |ui| {
+                    ui.overlay = Overlay::None;
+                    ui.window.request_redraw();
+                });
+                if !text.is_empty() {
+                    self.queue_copy(window_id, EXPLICIT_CLIPBOARD, text);
+                }
+            }
+            CopyModeOutcome::Exit => {
+                self.with_window(window_id, |ui| {
+                    ui.overlay = Overlay::None;
+                    ui.window.request_redraw();
+                });
             }
         }
     }
@@ -4403,6 +4506,7 @@ impl Application {
             Overlay::Confirm(_)
                 | Overlay::Settings(_)
                 | Overlay::Palette(_)
+                | Overlay::CopyMode(_)
                 | Overlay::Workspaces(_)
         ) {
             return;

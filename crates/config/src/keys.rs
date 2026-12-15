@@ -398,6 +398,7 @@ pub enum ActionId {
     ToggleFloating,
     SendLiteralNext,
     CommandPalette,
+    CopyMode,
     SwapPaneNext,
     SwapPanePrevious,
     MovePaneToNewTab,
@@ -408,7 +409,7 @@ pub enum ActionId {
 }
 
 impl ActionId {
-    pub const ALL: [ActionId; 57] = [
+    pub const ALL: [ActionId; 58] = [
         ActionId::NewTab,
         ActionId::CloseTab,
         ActionId::RenameTab,
@@ -459,6 +460,7 @@ impl ActionId {
         ActionId::ToggleFloating,
         ActionId::SendLiteralNext,
         ActionId::CommandPalette,
+        ActionId::CopyMode,
         ActionId::SwapPaneNext,
         ActionId::SwapPanePrevious,
         ActionId::MovePaneToNewTab,
@@ -521,6 +523,7 @@ impl ActionId {
             ActionId::ToggleFloating => "toggle-floating",
             ActionId::SendLiteralNext => "send-literal-next",
             ActionId::CommandPalette => "command-palette",
+            ActionId::CopyMode => "copy-mode",
             ActionId::SwapPaneNext => "swap-pane-next",
             ActionId::SwapPanePrevious => "swap-pane-previous",
             ActionId::MovePaneToNewTab => "move-pane-to-new-tab",
@@ -584,6 +587,7 @@ impl ActionId {
             ActionId::ToggleFloating => "Show or hide the floating terminal",
             ActionId::SendLiteralNext => "Send next key literally",
             ActionId::CommandPalette => "Open command palette",
+            ActionId::CopyMode => "Enter keyboard copy mode",
             ActionId::SwapPaneNext => "Swap pane with next",
             ActionId::SwapPanePrevious => "Swap pane with previous",
             ActionId::MovePaneToNewTab => "Move pane to new tab",
@@ -668,6 +672,7 @@ pub fn default_keybindings() -> BTreeMap<String, String> {
         (ToggleFloating, "ctrl+shift+grave"),
         (SendLiteralNext, "ctrl+shift+enter"),
         (CommandPalette, "ctrl+shift+p"),
+        (CopyMode, "ctrl+shift+space"),
         (SwapPaneNext, "ctrl+shift+j"),
         (SwapPanePrevious, "ctrl+shift+k"),
         (MovePaneToNewTab, "ctrl+shift+m"),
@@ -944,6 +949,7 @@ mod tests {
         let keymap = Keymap::build(&default_keybindings());
         let cases = [
             ("ctrl+shift+p", ActionId::CommandPalette, "command-palette"),
+            ("ctrl+shift+space", ActionId::CopyMode, "copy-mode"),
             ("ctrl+shift+j", ActionId::SwapPaneNext, "swap-pane-next"),
             (
                 "ctrl+shift+k",
