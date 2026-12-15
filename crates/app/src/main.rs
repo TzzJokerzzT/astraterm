@@ -12,6 +12,7 @@ mod idle;
 mod ime;
 mod ipc;
 mod keys;
+mod palette;
 mod paste;
 mod prefs;
 mod prompt;

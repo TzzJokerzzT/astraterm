@@ -43,6 +43,9 @@ use crate::cli::Cli;
 use crate::copy_on_select::{CopyOnSelect, gesture_target};
 use crate::ipc::{IpcRequest, IpcResponse, IpcServer};
 use crate::keys;
+use crate::palette::{
+    PaletteItem, PaletteKind, PaletteOverlay, VISIBLE_ROWS as PALETTE_VISIBLE_ROWS,
+};
 use crate::paste;
 use crate::prefs::{FONT_SIZE_STEP, Preferences, next_font_size};
 use crate::ui::{
@@ -1621,6 +1624,7 @@ impl Application {
             AppCommand::MovePaneToNewTab => self.move_pane_to_new_tab(window_id),
             AppCommand::TogglePaneFloating => self.toggle_pane_floating(window_id),
             AppCommand::ToggleBroadcast => self.toggle_broadcast(window_id),
+            AppCommand::OpenCommandPalette => self.open_command_palette(window_id),
             AppCommand::OpenWorkspaces => self.open_workspaces_overlay(window_id),
         }
 
@@ -3172,6 +3176,7 @@ impl Application {
             Overlay::Settings(_) => 2,
             Overlay::Confirm(_) => 3,
             Overlay::Rename(_) => 4,
+            Overlay::Palette(_) => 5,
             Overlay::Workspaces(_) => 9,
         });
         match overlay {
@@ -3179,6 +3184,7 @@ impl Application {
             Some(3) => self.handle_confirm_key(event_loop, window_id, event),
             Some(1) => self.handle_search_key(window_id, event),
             Some(4) => self.handle_rename_key(window_id, event),
+            Some(5) => self.handle_palette_key(event_loop, window_id, event),
             Some(9) => self.handle_workspaces_key(event_loop, window_id, event),
             _ => self.handle_terminal_key(event_loop, window_id, event),
         }
@@ -3186,6 +3192,320 @@ impl Application {
         // through a shortcut that switched pane or tab, or through a scroll; the area
         // is re-derived here and sent only if the cell actually changed.
         self.sync_ime_area(window_id);
+    }
+
+    fn open_command_palette(&mut self, window_id: WinitWindowId) {
+        let config = self.config.config().clone();
+        let (themes, _) = available_themes(self.config.themes_dir());
+        let mut items = Vec::new();
+
+        // 1. Open tabs across all windows (mosaic + floating).
+        let multi_window = self.windows.len() > 1;
+        for (win_num, ui) in self.windows.values().enumerate() {
+            let win_prefix = if multi_window {
+                format!("W{} · ", win_num + 1)
+            } else {
+                String::new()
+            };
+            for (index, tab) in ui.workspace.tabs.iter().enumerate() {
+                let pane = tab.zoomed.unwrap_or(tab.active_pane);
+                let cwd = ui
+                    .panes
+                    .get(&pane)
+                    .and_then(|meta| meta.cwd.as_ref())
+                    .map(|path| path.display().to_string())
+                    .unwrap_or_default();
+                let active_mark = if tab.id == ui.workspace.active_tab {
+                    " (active)"
+                } else {
+                    ""
+                };
+                items.push(PaletteItem {
+                    kind: PaletteKind::SwitchTab {
+                        window: ui.id,
+                        tab_index: index,
+                        floating: false,
+                    },
+                    category: "Tab",
+                    title: format!("{win_prefix}{}{active_mark}", ui.tab_label(tab)),
+                    subtitle: cwd,
+                    shortcut: if index < 9 && !multi_window {
+                        format!("alt+{}", index + 1)
+                    } else {
+                        String::new()
+                    },
+                });
+            }
+            if let Some(floating) = &ui.floating {
+                for (index, tab) in floating.workspace.tabs.iter().enumerate() {
+                    let pane = tab.zoomed.unwrap_or(tab.active_pane);
+                    let cwd = ui
+                        .panes
+                        .get(&pane)
+                        .and_then(|meta| meta.cwd.as_ref())
+                        .map(|path| path.display().to_string())
+                        .unwrap_or_default();
+                    items.push(PaletteItem {
+                        kind: PaletteKind::SwitchTab {
+                            window: ui.id,
+                            tab_index: index,
+                            floating: true,
+                        },
+                        category: "Float",
+                        title: format!("{win_prefix}{}", ui.tab_label(tab)),
+                        subtitle: cwd,
+                        shortcut: String::new(),
+                    });
+                }
+            }
+        }
+
+        // 2. Application actions with current chords.
+        let mut chord_map = astraterm_config::keys::default_keybindings();
+        for (name, chord) in &config.keys {
+            chord_map.insert(name.clone(), chord.clone());
+        }
+        for action in ActionId::ALL {
+            if action == ActionId::CommandPalette {
+                continue;
+            }
+            let chord = chord_map
+                .get(action.as_str())
+                .filter(|value| !value.is_empty() && !value.eq_ignore_ascii_case("none"))
+                .cloned()
+                .unwrap_or_default();
+            items.push(PaletteItem {
+                kind: PaletteKind::Action(action),
+                category: "Action",
+                title: action.label().to_owned(),
+                subtitle: action.as_str().to_owned(),
+                shortcut: chord,
+            });
+        }
+
+        // 3. Configured launch profiles.
+        for (index, profile) in config.profiles.iter().enumerate() {
+            let profile_id = ProfileId::from_raw(index as u64 + 1);
+            let target_desc = if !profile.command.is_empty() {
+                profile.command.join(" ")
+            } else if !profile.shell.is_empty() {
+                profile.shell.clone()
+            } else {
+                "default shell".to_owned()
+            };
+            items.push(PaletteItem {
+                kind: PaletteKind::LaunchProfileTab(profile_id),
+                category: "Profile",
+                title: format!("Open `{}` in tab", profile.name),
+                subtitle: target_desc.clone(),
+                shortcut: String::new(),
+            });
+            items.push(PaletteItem {
+                kind: PaletteKind::LaunchProfileWindow(profile_id),
+                category: "Profile",
+                title: format!("Open `{}` in window", profile.name),
+                subtitle: target_desc,
+                shortcut: String::new(),
+            });
+        }
+
+        // 4. Available themes.
+        for theme in themes {
+            let active = theme.name.eq_ignore_ascii_case(&config.appearance.theme);
+            let kind_label = if theme.is_light() { "light" } else { "dark" };
+            items.push(PaletteItem {
+                kind: PaletteKind::SelectTheme(theme.name.clone()),
+                category: "Theme",
+                title: theme.name,
+                subtitle: if active {
+                    format!("{kind_label} · active")
+                } else {
+                    kind_label.to_owned()
+                },
+                shortcut: String::new(),
+            });
+        }
+
+        // 5. Saved named workspaces.
+        for ws in workspaces::list_workspaces(
+            &self.state_paths.workspaces_dir(),
+            self.active_workspace.as_deref(),
+        ) {
+            items.push(PaletteItem {
+                kind: PaletteKind::SwitchWorkspace(ws.name.clone()),
+                category: "Workspace",
+                title: ws.name,
+                subtitle: if ws.active {
+                    format!("{}w · {}t · {}p · active", ws.windows, ws.tabs, ws.panes)
+                } else {
+                    format!("{}w · {}t · {}p", ws.windows, ws.tabs, ws.panes)
+                },
+                shortcut: String::new(),
+            });
+        }
+
+        self.with_window(window_id, |ui| {
+            ui.overlay = Overlay::Palette(PaletteOverlay::new(items));
+            ui.window.request_redraw();
+        });
+    }
+
+    fn handle_palette_key(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        window_id: WinitWindowId,
+        event: &winit::event::KeyEvent,
+    ) {
+        use winit::keyboard::{Key, NamedKey as WK};
+        enum PaletteKey {
+            Close,
+            Run,
+            Move(i32),
+            ClearQuery,
+            Backspace,
+            Char(char),
+        }
+        let alt_not_altgr = self.mods.alt_key()
+            && !self.mods.control_key()
+            && !keys::altgr_composition_of(event, self.mods);
+        let key = match &event.logical_key {
+            Key::Named(WK::Escape) => PaletteKey::Close,
+            Key::Named(WK::Enter) => PaletteKey::Run,
+            Key::Named(WK::ArrowUp) => PaletteKey::Move(-1),
+            Key::Named(WK::ArrowDown) => PaletteKey::Move(1),
+            Key::Named(WK::PageUp) => PaletteKey::Move(-8),
+            Key::Named(WK::PageDown) => PaletteKey::Move(8),
+            Key::Named(WK::Backspace) => PaletteKey::Backspace,
+            Key::Named(WK::Space) if !self.mods.control_key() && !alt_not_altgr => {
+                PaletteKey::Char(' ')
+            }
+            Key::Character(text) => {
+                let Some(ch) = text.chars().next() else {
+                    return;
+                };
+                if self.mods.control_key() {
+                    match ch.to_ascii_lowercase() {
+                        'p' | 'k' => PaletteKey::Move(-1),
+                        'n' | 'j' => PaletteKey::Move(1),
+                        'u' => PaletteKey::ClearQuery,
+                        _ => return,
+                    }
+                } else if alt_not_altgr {
+                    return;
+                } else {
+                    PaletteKey::Char(ch)
+                }
+            }
+            _ => return,
+        };
+
+        let chosen = self
+            .with_window(window_id, |ui| {
+                let Overlay::Palette(palette) = &mut ui.overlay else {
+                    return None;
+                };
+                let mut result = None;
+                match key {
+                    PaletteKey::Close => ui.overlay = Overlay::None,
+                    PaletteKey::Run => {
+                        result = palette.selected_item().map(|item| item.kind.clone());
+                        ui.overlay = Overlay::None;
+                    }
+                    PaletteKey::Move(delta) => palette.move_selection(delta, PALETTE_VISIBLE_ROWS),
+                    PaletteKey::ClearQuery => palette.clear_query(),
+                    PaletteKey::Backspace => palette.pop(),
+                    PaletteKey::Char(ch) => palette.push(ch),
+                }
+                ui.window.request_redraw();
+                result
+            })
+            .flatten();
+
+        if let Some(kind) = chosen {
+            self.execute_palette_kind(event_loop, window_id, kind);
+        }
+    }
+
+    fn execute_palette_kind(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        window_id: WinitWindowId,
+        kind: PaletteKind,
+    ) {
+        match kind {
+            PaletteKind::Action(action) => {
+                if let Some(command) = keys::command_for(action) {
+                    let command = self.substitute_context(window_id, action, command);
+                    self.dispatch(event_loop, command);
+                }
+            }
+            PaletteKind::SwitchTab {
+                window,
+                tab_index,
+                floating,
+            } => {
+                let target_winit_id = self
+                    .windows
+                    .iter()
+                    .find(|(_, ui)| ui.id == window)
+                    .map(|(winit_id, _)| *winit_id);
+                let Some(target) = target_winit_id else {
+                    return;
+                };
+                self.with_window(target, |ui| {
+                    if floating {
+                        if let Some(float_state) = ui.floating.as_mut() {
+                            float_state.set_visible(true);
+                            float_state.select_index(tab_index);
+                        }
+                    } else {
+                        if let Some(float_state) = ui.floating.as_mut() {
+                            float_state.set_visible(false);
+                        }
+                        ui.workspace.select_index(tab_index);
+                    }
+                    ui.window.focus_window();
+                });
+                self.after_tab_change(target);
+            }
+            PaletteKind::LaunchProfileTab(profile) => {
+                if let Err(error) = self.open_tab(window_id, Some(profile)) {
+                    tracing::error!(error = %error, "could not launch profile tab");
+                    self.with_window(window_id, |ui| {
+                        ui.set_status(format!("profile launch failed: {error}"));
+                    });
+                }
+            }
+            PaletteKind::LaunchProfileWindow(profile) => {
+                if let Err(error) = self.create_window_with_profile(event_loop, None, Some(profile))
+                {
+                    tracing::error!(error = %error, "could not launch profile window");
+                    self.with_window(window_id, |ui| {
+                        ui.set_status(format!("profile window failed: {error}"));
+                    });
+                }
+            }
+            PaletteKind::SelectTheme(name) => {
+                if let Err(error) = self
+                    .config
+                    .update(|config| config.appearance.theme = name.clone())
+                {
+                    tracing::warn!(error = %error, "could not save selected theme");
+                    self.with_window(window_id, |ui| {
+                        ui.set_status(format!("could not apply theme: {error}"));
+                    });
+                    return;
+                }
+                self.apply_config();
+                self.with_window(window_id, |ui| ui.set_status(format!("theme: {name}")));
+            }
+            PaletteKind::SwitchWorkspace(name) => {
+                if let Err(error) = self.switch_workspace(event_loop, &name) {
+                    tracing::warn!(workspace = %name, error = %error, "could not switch workspace");
+                    self.with_window(window_id, |ui| ui.set_status(error));
+                }
+            }
+        }
     }
 
     fn open_workspaces_overlay(&mut self, window_id: WinitWindowId) {
@@ -4082,6 +4402,7 @@ impl Application {
             ui.overlay,
             Overlay::Confirm(_)
                 | Overlay::Settings(_)
+                | Overlay::Palette(_)
                 | Overlay::Workspaces(_)
         ) {
             return;

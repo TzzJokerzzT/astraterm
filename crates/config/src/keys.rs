@@ -397,6 +397,7 @@ pub enum ActionId {
     NewWindow,
     ToggleFloating,
     SendLiteralNext,
+    CommandPalette,
     SwapPaneNext,
     SwapPanePrevious,
     MovePaneToNewTab,
@@ -407,7 +408,7 @@ pub enum ActionId {
 }
 
 impl ActionId {
-    pub const ALL: [ActionId; 56] = [
+    pub const ALL: [ActionId; 57] = [
         ActionId::NewTab,
         ActionId::CloseTab,
         ActionId::RenameTab,
@@ -457,6 +458,7 @@ impl ActionId {
         ActionId::NewWindow,
         ActionId::ToggleFloating,
         ActionId::SendLiteralNext,
+        ActionId::CommandPalette,
         ActionId::SwapPaneNext,
         ActionId::SwapPanePrevious,
         ActionId::MovePaneToNewTab,
@@ -518,6 +520,7 @@ impl ActionId {
             ActionId::NewWindow => "new-window",
             ActionId::ToggleFloating => "toggle-floating",
             ActionId::SendLiteralNext => "send-literal-next",
+            ActionId::CommandPalette => "command-palette",
             ActionId::SwapPaneNext => "swap-pane-next",
             ActionId::SwapPanePrevious => "swap-pane-previous",
             ActionId::MovePaneToNewTab => "move-pane-to-new-tab",
@@ -580,6 +583,7 @@ impl ActionId {
             ActionId::NewWindow => "New window",
             ActionId::ToggleFloating => "Show or hide the floating terminal",
             ActionId::SendLiteralNext => "Send next key literally",
+            ActionId::CommandPalette => "Open command palette",
             ActionId::SwapPaneNext => "Swap pane with next",
             ActionId::SwapPanePrevious => "Swap pane with previous",
             ActionId::MovePaneToNewTab => "Move pane to new tab",
@@ -663,6 +667,7 @@ pub fn default_keybindings() -> BTreeMap<String, String> {
         (NewWindow, "ctrl+shift+n"),
         (ToggleFloating, "ctrl+shift+grave"),
         (SendLiteralNext, "ctrl+shift+enter"),
+        (CommandPalette, "ctrl+shift+p"),
         (SwapPaneNext, "ctrl+shift+j"),
         (SwapPanePrevious, "ctrl+shift+k"),
         (MovePaneToNewTab, "ctrl+shift+m"),
@@ -938,6 +943,7 @@ mod tests {
     fn new_high_priority_actions_bind_and_round_trip() {
         let keymap = Keymap::build(&default_keybindings());
         let cases = [
+            ("ctrl+shift+p", ActionId::CommandPalette, "command-palette"),
             ("ctrl+shift+j", ActionId::SwapPaneNext, "swap-pane-next"),
             (
                 "ctrl+shift+k",

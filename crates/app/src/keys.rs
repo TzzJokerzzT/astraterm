@@ -323,6 +323,7 @@ pub fn command_for(action: ActionId) -> Option<AppCommand> {
         ActionId::ToggleFloating => AppCommand::ToggleFloating,
         ActionId::NewWindow => AppCommand::NewWindow { profile: None },
         ActionId::SendLiteralNext => AppCommand::SendLiteralNext,
+        ActionId::CommandPalette => AppCommand::OpenCommandPalette,
         ActionId::SwapPaneNext => AppCommand::SwapPane { forward: true },
         ActionId::SwapPanePrevious => AppCommand::SwapPane { forward: false },
         ActionId::MovePaneToNewTab => AppCommand::MovePaneToNewTab,

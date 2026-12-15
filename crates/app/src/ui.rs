@@ -35,6 +35,7 @@ use astraterm_workspace::{LayoutConfig, Pane, Tab, WindowState};
 
 use crate::chrome;
 use crate::ime::{self, CursorCell};
+use crate::palette::{PaletteOverlay, VISIBLE_ROWS as PALETTE_VISIBLE_ROWS};
 use crate::workspaces::{
     VISIBLE_ROWS as WORKSPACES_VISIBLE_ROWS, WorkspacesMode, WorkspacesOverlay,
 };
@@ -212,6 +213,7 @@ pub enum Overlay {
     Rename(RenameOverlay),
     Settings(Box<SettingsPanel>),
     Confirm(ConfirmDialog),
+    Palette(PaletteOverlay),
     Workspaces(WorkspacesOverlay),
 }
 
@@ -254,6 +256,7 @@ impl std::fmt::Debug for Overlay {
             Overlay::Rename(rename) => write!(f, "Overlay::Rename({:?})", rename.buffer),
             Overlay::Settings(_) => write!(f, "Overlay::Settings"),
             Overlay::Confirm(confirm) => write!(f, "Overlay::Confirm({:?})", confirm.message),
+            Overlay::Palette(palette) => write!(f, "Overlay::Palette({:?})", palette.query),
             Overlay::Workspaces(ws) => write!(f, "Overlay::Workspaces({:?})", ws.query),
         }
     }
@@ -2199,10 +2202,168 @@ impl WindowUi {
             Overlay::Settings(panel) => {
                 self.compose_settings(scene, panel, sessions);
             }
+            Overlay::Palette(palette) => {
+                self.compose_palette(scene, palette);
+            }
             Overlay::Workspaces(ws) => {
                 self.compose_workspaces(scene, ws);
             }
         }
+    }
+
+    fn compose_palette(&self, scene: &mut Scene, palette: &PaletteOverlay) {
+        scene.push_quad(
+            Rect::new(0, 0, self.size.width, self.size.height),
+            self.theme.palette.background,
+            0.72,
+        );
+
+        let width = (self.size.width as f32 * 0.62).clamp(440.0, 820.0) as u32;
+        let line_height = (self.metrics.height as f32 * 1.35).max(1.0) as u32;
+        let row_count = PALETTE_VISIBLE_ROWS;
+        let height = (line_height * (row_count as u32 + 3) + 28)
+            .min(self.size.height.saturating_sub(32))
+            .max(line_height * 4);
+        let rect = Rect::new(
+            (self.size.width.saturating_sub(width) / 2) as i32,
+            (self.size.height.saturating_sub(height) / 2) as i32,
+            width,
+            height,
+        );
+
+        scene.push_quad(rect, self.theme.palette.tab_bar_background, 0.98);
+        scene.push_quad(
+            Rect::new(rect.x, rect.y, rect.width, 2),
+            self.theme.palette.accent,
+            1.0,
+        );
+
+        let pad_x = rect.x + 14;
+        let header_y = rect.y + 10;
+        let header_rect = Rect::new(pad_x, header_y, rect.width.saturating_sub(28), line_height);
+        let count_text = format!("{}/{}", palette.filtered.len(), palette.items.len());
+        let count_width = count_text.chars().count() as f32 * self.metrics.width;
+        let prompt_budget = (header_rect.width as f32 - count_width - 16.0).max(0.0) as u32;
+        let prompt_text = self.fit_label(&format!("> {}▏", palette.query), prompt_budget);
+        scene.push_text(TextItem::plain(
+            1_600_000,
+            (pad_x as f32, header_y as f32),
+            prompt_text,
+            paint::rgba(self.theme.palette.tab_active_foreground, 1.0),
+            header_rect,
+        ));
+        scene.push_text(TextItem::plain(
+            1_600_001,
+            (
+                (rect.right() as f32 - 14.0 - count_width).max(pad_x as f32),
+                header_y as f32,
+            ),
+            count_text,
+            paint::rgba(self.theme.palette.tab_inactive_foreground, 1.0),
+            header_rect,
+        ));
+
+        let sep_y = header_y + line_height as i32 + 2;
+        scene.push_quad(
+            Rect::new(rect.x + 8, sep_y, rect.width.saturating_sub(16), 1),
+            self.theme.palette.pane_border,
+            1.0,
+        );
+
+        let list_top = sep_y + 6;
+        let footer_height = line_height as i32 + 8;
+        let max_visible = ((rect.bottom() - footer_height - list_top).max(0) as u32
+            / line_height.max(1)) as usize;
+        let visible = max_visible.clamp(1, PALETTE_VISIBLE_ROWS);
+
+        if palette.filtered.is_empty() {
+            scene.push_text(TextItem::plain(
+                1_600_002,
+                (pad_x as f32, list_top as f32),
+                "No matching command, tab, profile or theme".to_owned(),
+                paint::rgba(self.theme.palette.tab_inactive_foreground, 1.0),
+                rect,
+            ));
+        } else {
+            for (slot, &item_idx) in palette
+                .filtered
+                .iter()
+                .enumerate()
+                .skip(palette.scroll)
+                .take(visible)
+            {
+                let display_row = slot - palette.scroll;
+                let y = list_top + display_row as i32 * line_height as i32;
+                let item = &palette.items[item_idx];
+                let is_selected = slot == palette.selected;
+                let row_rect = Rect::new(rect.x + 8, y, rect.width.saturating_sub(16), line_height);
+
+                if is_selected {
+                    scene.push_quad(row_rect, self.theme.palette.tab_active_background, 1.0);
+                    scene.push_quad(
+                        Rect::new(row_rect.x, row_rect.y, TAB_INDICATOR_WIDTH, row_rect.height),
+                        self.theme.palette.accent,
+                        1.0,
+                    );
+                }
+
+                let shortcut_width = item.shortcut.chars().count() as f32 * self.metrics.width;
+                let reserved = if item.shortcut.is_empty() {
+                    24.0
+                } else {
+                    shortcut_width + 32.0
+                };
+                let left_budget = (row_rect.width as f32 - reserved).max(0.0) as u32;
+                let mut label = format!("[{}] {}", item.category, item.title);
+                if !item.subtitle.is_empty() {
+                    label.push_str("  ·  ");
+                    label.push_str(&item.subtitle);
+                }
+                let fitted = self.fit_label(&label, left_budget);
+                let text_color = if is_selected {
+                    self.theme.palette.tab_active_foreground
+                } else {
+                    self.theme.palette.foreground
+                };
+                let text_y =
+                    y as f32 + (line_height.saturating_sub(self.metrics.height) / 2) as f32;
+                scene.push_text(TextItem::plain(
+                    1_600_100 + display_row as u64,
+                    ((row_rect.x + 10) as f32, text_y),
+                    fitted,
+                    paint::rgba(text_color, 1.0),
+                    row_rect,
+                ));
+
+                if !item.shortcut.is_empty() {
+                    let shortcut_color = if is_selected {
+                        self.theme.palette.accent
+                    } else {
+                        self.theme.palette.tab_inactive_foreground
+                    };
+                    scene.push_text(TextItem::plain(
+                        1_601_000 + display_row as u64,
+                        (
+                            (row_rect.right() as f32 - shortcut_width - 10.0)
+                                .max((row_rect.x + 10) as f32),
+                            text_y,
+                        ),
+                        item.shortcut.clone(),
+                        paint::rgba(shortcut_color, 1.0),
+                        row_rect,
+                    ));
+                }
+            }
+        }
+
+        let footer_y = rect.bottom() - line_height as i32 - 4;
+        scene.push_text(TextItem::plain(
+            1_600_003,
+            (pad_x as f32, footer_y as f32),
+            "enter run  ·  ↑/↓ or ctrl+j/k select  ·  esc cancel".to_owned(),
+            paint::rgba(self.theme.palette.tab_inactive_foreground, 1.0),
+            rect,
+        ));
     }
 
     fn compose_workspaces(&self, scene: &mut Scene, ws: &WorkspacesOverlay) {
