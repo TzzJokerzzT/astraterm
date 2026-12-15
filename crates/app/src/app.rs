@@ -658,13 +658,19 @@ impl Application {
                 .clipboard_writer
                 .set(ClipboardSelection::Clipboard, &text);
         }
+        // Drain and answer kitty `a=q` probes before writing VT parser replies (`DA1`,
+        // `DSR`, `CPR`). Clients such as `ratatui-image` (`fist`) send the kitty query
+        // followed by `CSI c` / `CSI 6 n` in one write and use the trailing `DA1`/`CPR`
+        // reply as the end-of-probe sentinel; writing `DA1`/`CPR` first makes them miss
+        // the `OK` answer and conclude the terminal has no kitty graphics support.
+        self.intake_images();
         for (session, bytes) in report.replies {
             self.sessions.reply(session, &bytes);
         }
         for event in self.sessions.drain_events() {
             self.handle_session_event(event);
         }
-        self.intake_images();
+        self.prune_closed_images();
         if report.bytes_processed > 0 || report.exits > 0 {
             for ui in self.windows.values_mut() {
                 ui.window.request_redraw();
@@ -672,6 +678,18 @@ impl Application {
                 // here instead of on a poll.
                 ui.sync_ime_area(&self.sessions, false);
             }
+        }
+    }
+
+    /// Drops decoded pixel stores for sessions that have closed.
+    fn prune_closed_images(&mut self) {
+        // A closed session must not keep its decoded pixels alive. Session ids are
+        // never reused, so a stale entry can never become live again. The map is
+        // only walked when it holds something, which is never the case while the
+        // option is off.
+        if !self.images.is_empty() {
+            let live: Vec<SessionId> = self.sessions.iter().map(|session| session.id).collect();
+            self.images.retain(|id, _| live.contains(id));
         }
     }
 
@@ -4232,5 +4250,80 @@ mod motion_report_tests {
             cell.changed((PaneId::from_raw(2), 3, 4)),
             "a press forgets the cell, so the first motion of the gesture is always sent"
         );
+    }
+}
+
+#[cfg(test)]
+mod image_probe_reply_order_tests {
+    use astraterm_core::{CellMetrics, SessionId};
+    use astraterm_terminal::{EngineOptions, TerminalEngine, TerminalEvent};
+
+    use crate::ui::SessionImages;
+
+    /// Simulates the exact reply ordering `App::pump` produces for a capability-probe
+    /// read: `intake_images` (kitty `a=q` replies) runs before `report.replies` (VT
+    /// parser `DA1`/`DSR`/`CPR` replies).
+    fn collect_pump_replies(probe: &[u8], images_enabled: bool) -> Vec<Vec<u8>> {
+        let mut engine = TerminalEngine::new(EngineOptions::default());
+        let mut images = SessionImages::new(SessionId::from_raw(1), engine.line_range().0);
+        engine.process(probe);
+
+        let vt_replies: Vec<Vec<u8>> = engine
+            .drain_events()
+            .into_iter()
+            .filter_map(|event| match event {
+                TerminalEvent::PtyReply(bytes) => Some(bytes),
+                _ => None,
+            })
+            .collect();
+
+        images.intake(&mut engine, CellMetrics::default(), images_enabled);
+        let mut out = images.take_replies();
+        out.extend(vt_replies);
+        out
+    }
+
+    #[test]
+    fn kitty_query_reply_precedes_trailing_da1_and_cpr_sentinel() {
+        // Exact capability probe sequence sent by `ratatui-image` (`fist`).
+        let probe = b"\x1b_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\\x1b[c\x1b[16t\x1b[5n\x1b[6n";
+        let replies = collect_pump_replies(probe, true);
+        let stream: Vec<u8> = replies.concat();
+
+        let ok_pos = stream
+            .windows(b"\x1b_Gi=31;OK\x1b\\".len())
+            .position(|w| w == b"\x1b_Gi=31;OK\x1b\\")
+            .expect("kitty OK reply must be emitted");
+        let da1_pos = stream
+            .windows(b"\x1b[?6c".len())
+            .position(|w| w == b"\x1b[?6c")
+            .expect("DA1 reply must be emitted");
+        let dsr_pos = stream
+            .windows(b"\x1b[0n".len())
+            .position(|w| w == b"\x1b[0n")
+            .expect("DSR reply must be emitted");
+        let cpr_pos = stream
+            .windows(b"\x1b[1;1R".len())
+            .position(|w| w == b"\x1b[1;1R")
+            .expect("CPR reply must be emitted");
+
+        assert!(
+            ok_pos < da1_pos && ok_pos < dsr_pos && ok_pos < cpr_pos,
+            "kitty OK reply must precede DA1/DSR/CPR sentinel replies; stream={:?}",
+            String::from_utf8_lossy(&stream)
+        );
+    }
+
+    #[test]
+    fn probe_with_images_disabled_emits_only_vt_replies() {
+        let probe = b"\x1b_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\\x1b[c\x1b[16t\x1b[5n\x1b[6n";
+        let stream: Vec<u8> = collect_pump_replies(probe, false).concat();
+        assert!(
+            !stream.windows(4).any(|w| w == b"\x1b_Gi"),
+            "disabled images must not answer kitty queries"
+        );
+        assert!(stream.windows(5).any(|w| w == b"\x1b[?6c"));
+        assert!(stream.windows(4).any(|w| w == b"\x1b[0n"));
+        assert!(stream.windows(6).any(|w| w == b"\x1b[1;1R"));
     }
 }

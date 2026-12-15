@@ -3106,6 +3106,25 @@ impl SessionImages {
             let Some(pixels) = ImagePixels::new(width, height, image.rgba) else {
                 continue;
             };
+            // Combined transmit + virtual placement (`a=T, U=1`): `ratatui-image`
+            // (used by `fist`) transmits pixel chunks and declares the virtual
+            // placement in the same command instead of sending `a=t` followed by
+            // `a=p, U=1`. Register/update the pixels without anchoring, then record the
+            // virtual placement (which also supersedes any prior anchored placements
+            // of that image).
+            if image.virtual_placement {
+                let Some(image_id) = image.image_id else {
+                    self.dropped += 1;
+                    continue;
+                };
+                let pixels = Arc::new(pixels);
+                let registered = self.replace_pixels(image_id, Arc::clone(&pixels))
+                    || self.store_without_placement(Some(image_id), pixels);
+                if !registered || !self.record_virtual(image_id, image.hints) {
+                    self.dropped += 1;
+                }
+                continue;
+            }
             // S9.1: `a=t` transmits without drawing. The image is registered with its
             // pixels and no placement, so the cursor cell stays clean and a later
             // `a=p` draws it exactly once. A re-transmission under the same id still
@@ -5478,6 +5497,96 @@ mod tests {
             1,
             "the anchored image is still there beside the grid"
         );
+    }
+
+    #[test]
+    fn a_combined_transfer_virtual_placement_registers_and_draws_via_placeholders() {
+        // `ratatui-image` (`fist`) transmits chunked `a=T,U=1` with a 32-bit `i=` and
+        // immediately writes `U+10EEEE` cells with 24-bit fg + 3rd diacritic MSB +
+        // left-to-right inheritance.
+        let mut engine = image_engine();
+        let mut images = SessionImages::new(SessionId::from_raw(90), engine.line_range().0);
+
+        // First anchor an older copy of the same 32-bit id (`0x51878ECD` = 1367837389).
+        engine.process(&kitty_zeros(16, 32, "i=1367837389"));
+        assert_eq!(images.intake(&mut engine, image_metrics(), true), 1);
+        assert_eq!(images.items().count(), 1);
+
+        // Now re-transmit via chunked `a=T,U=1` (`q=2`, closing chunk omits `i=`).
+        // 16x32 RGBA = 2048 bytes = 682*3 + 2 -> 682*"AAAA" + "AAA=".
+        let mut payload = "AAAA".repeat(16 * 32 * 4 / 3);
+        payload.push_str("AAA=");
+        let (first, rest) = payload.split_at(payload.len() / 2);
+        engine.process(
+            format!("\x1b_Gq=2,i=1367837389,a=T,U=1,f=32,t=d,s=16,v=32,m=1;{first}\x1b\\")
+                .as_bytes(),
+        );
+        engine.process(format!("\x1b_Gq=2,m=0;{rest}\x1b\\").as_bytes());
+
+        assert_eq!(
+            images.intake(&mut engine, image_metrics(), true),
+            0,
+            "a combined virtual placement anchors nothing"
+        );
+        assert_eq!(
+            images.items().count(),
+            0,
+            "the prior anchored placement of the same image was superseded"
+        );
+        assert_eq!(images.dropped_anchors(), 1);
+        assert_eq!(
+            images.virtual_placements(),
+            [VirtualPlacement {
+                image_id: 1367837389,
+                placement_id: None,
+                columns: None,
+                rows: None,
+            }]
+        );
+
+        let truecolor_placeholder = |id: u32, diacritics: &[usize]| -> String {
+            let r = (id >> 16) & 0xff;
+            let g = (id >> 8) & 0xff;
+            let b = id & 0xff;
+            let mut text = format!("\x1b[38;2;{r};{g};{b}m\u{10EEEE}");
+            for &index in diacritics {
+                text.push(kitty_diacritics::diacritic_at(index).expect("a table entry"));
+            }
+            text
+        };
+        let text = format!(
+            "{}{}\r\n{}{}",
+            truecolor_placeholder(1367837389, &[0, 0, 0x51]),
+            truecolor_placeholder(1367837389, &[]),
+            truecolor_placeholder(1367837389, &[1, 0, 0x51]),
+            truecolor_placeholder(1367837389, &[]),
+        );
+        engine.process(text.as_bytes());
+        let snapshot = engine.snapshot();
+        let items = placeholder_items(&snapshot, &images, image_grid());
+        assert_eq!(
+            items.len(),
+            4,
+            "all four placeholder cells draw slices of the 32-bit image id"
+        );
+        assert_eq!(items[0].uv, [0.0, 0.0, 0.5, 0.5]);
+        assert_eq!(items[1].uv, [0.5, 0.0, 1.0, 0.5]);
+        assert_eq!(items[2].uv, [0.0, 0.5, 0.5, 1.0]);
+        assert_eq!(items[3].uv, [0.5, 0.5, 1.0, 1.0]);
+    }
+
+    #[test]
+    fn an_oversized_combined_transfer_virtual_placement_is_dropped_without_virtual_record() {
+        let mut engine = image_engine();
+        // Tiny budget (16 bytes) so a 16x16 RGBA image (1024 bytes) fails registration.
+        let mut images =
+            SessionImages::with_budget(SessionId::from_raw(91), engine.line_range().0, 16);
+
+        engine.process(&kitty_zeros(16, 16, "U=1,i=7"));
+        assert_eq!(images.intake(&mut engine, image_metrics(), true), 0);
+        assert_eq!(images.dropped_anchors(), 1);
+        assert!(images.is_empty());
+        assert!(images.virtual_placements().is_empty());
     }
 
     #[test]
