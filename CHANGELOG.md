@@ -7,6 +7,96 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.7.0] - 2026-12-15
+
+### Added
+
+- **A command palette over everything actionable.** `Ctrl+Shift+P` opens a fuzzy
+  palette listing application actions, the tabs of every open window, saved
+  profiles, themes and named workspaces; typing filters by subsequence,
+  `p`/`k`/`n`/`j` move, `Ctrl+U` clears, and Enter runs the selection. Switching
+  theme applies live and persists, a profile opens either as a tab or as a
+  window, and switching workspace goes through the same auto-saving path as the
+  workspaces overlay.
+- **A floating keyboard shortcuts editor.** `Ctrl+Alt+K` lists every action
+  grouped by category with a plain-language description and its current chord,
+  and lets a chord be recorded for one action, an action be unbound, or the
+  defaults be restored — applied to the running keymap and written to
+  `config.toml` at once, with conflicts reported before a chord is accepted.
+  Binding storage supports removal at last: an action missing from `[keys]` is
+  serialized as `none`, and `Keymap` reads `none` or an empty value as an
+  explicit unbind instead of an invalid chord, so an unbind survives a
+  save/reload cycle.
+- **Scrollback search across the whole buffer, with regular expressions.**
+  Search walks the buffer in buffer coordinates instead of visible rows, so a
+  match above line zero is found and centred like any other, `Alt+C` toggles case
+  sensitivity and `Alt+R` toggles regex through `regex-automata`, and an invalid
+  pattern is reported rather than silently matching nothing. Columns and lengths
+  are character counts, so a match after a multi-byte glyph still highlights its
+  own cells, and each pane remembers its own query, so switching splits or tabs
+  returns to that pane's search.
+- **Vi-style keyboard copy mode.** `Ctrl+Shift+Space` enters copy mode over the
+  buffer: `hjkl` move, `w`/`b`/`e` jump by word, `gg`/`G` reach the oldest line
+  and the bottom, `v`/`V`/`Ctrl+V` select character, line or block spans, `/` and
+  `?` search, and `y` yanks to the clipboard and leaves. The engine gained
+  `set_buffer_selection`, which turns inclusive buffer coordinates into a
+  selection directly, so a selection spans scrollback rows the pointer never
+  touched.
+- **Quick hints.** `Ctrl+Shift+H` overlays keyboard badges on visible URLs,
+  `OSC 8` hyperlinks, file paths and git hashes; typing the badge opens, copies
+  or pastes the target, and `Tab` toggles between the copy/open and paste modes.
+- **Multiplexer pane controls and per-tab input broadcast.** `Ctrl+Shift+J`/`K`
+  swap the focused pane with its neighbour in layout order, `Ctrl+Shift+M`
+  promotes a pane to its own tab (detaching it from its split or from the float),
+  `Ctrl+Shift+Alt+F` moves a pane between the mosaic and the float, and
+  `Ctrl+Shift+B` mirrors keys and pastes to every pane of the active tab, marked
+  `[B]` in the tab strip, `BROADCAST` in the status bar and amber on the pane
+  headers.
+- **A floating terminal that holds tabs.** The float keeps multiple tabs, each
+  with its own split tree and dividers, paints its own tab strip when more than
+  one tab is open, and receives the tab shortcuts — next, previous, select, move
+  and close — while it is visible. A floating split inherits the focused floating
+  pane's live directory like its mosaic counterpart.
+- **Named workspaces.** `Ctrl+Alt+W` saves, lists, switches to and deletes named
+  multi-window layouts under `$XDG_STATE_HOME/astraterm/workspaces/<name>.toml`.
+  Names are sanitised before they reach a path, switching auto-saves the layout
+  being left, and the loaded workspace is named `ws:<name>` in the status bar.
+- **Remote control over a Unix domain socket.** `astraterm msg` drives a running
+  instance over `$ASTRATERM_SOCKET` or `$XDG_RUNTIME_DIR/astraterm/ipc.sock`:
+  `new-tab`, `split`, `new-window`, `send-text`, `set-theme`, `toggle-floating`,
+  `rename-tab`, `reload-config`, `workspace save|switch|list|delete` and
+  `status`. `send-text` reaches the focused pane or every pane of a broadcasting
+  tab, each request is answered on the event loop with a five second deadline, and
+  a refused request prints its reason on stderr and exits non-zero.
+- **Command duration, output copy and editor export from `OSC 133`.** The engine
+  stamps when the active command started and remembers the last command's
+  wall-clock duration, and the status bar shows the elapsed time and the final
+  duration. `Ctrl+Shift+Y` copies the last command's output to the clipboard;
+  `Ctrl+Shift+O` writes that output — or the whole scrollback when no command
+  output is recorded — to a `0o600` file in the temp directory and opens it in a
+  new tab with `$VISUAL`, `$EDITOR` or `nvim`.
+- **Every saved window comes back, in its own directory.** `workspace.toml`
+  holds a list of windows rather than one, each with its saved size and, per
+  pane, the directory that pane was in, so restoring rebuilds every window and
+  starts each shell where it was.
+- **A combined transmit-and-place placeholder is accepted.** `a=T` with `U=1`
+  — the form `ratatui-image` sends, including chunked `m=1` transfers whose
+  closing chunk omits `i=` — registers its pixels and records the virtual
+  placement in one command, while `U=1` without an image id is malformed and
+  `a=t`/`a=q`/`a=d` with `U=1` stay refused.
+
+### Fixed
+
+- **A kitty probe is answered before the VT parser's replies.** `a=q` queries are
+  drained and replied to before `DA1`, `DSR` and `CPR`, so a client that writes
+  the query and `CSI c` in one write reads both answers in the order it expects.
+- **A `cd` right after an output burst is inherited.** The `/proc` working
+  directory throttle dropped from half a second to 200 ms, and an output burst
+  that lands inside the window arms one trailing check instead of dropping the
+  change, so a new tab, a split, the floating terminal and the tab label all see
+  the directory the user is actually in. An explicit `working_directory` still
+  outranks the live directory.
+
 ## [1.6.0] - 2026-12-08
 
 ### Added
