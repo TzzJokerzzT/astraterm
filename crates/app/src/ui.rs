@@ -5,7 +5,7 @@
 //! interaction state. It never owns PTY sessions; those live in the application so
 //! that several windows can share one manager.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -35,7 +35,6 @@ use astraterm_workspace::{LayoutConfig, Pane, Tab, WindowState};
 
 use crate::chrome;
 use crate::ime::{self, CursorCell};
-use crate::prompt;
 use winit::dpi::{PhysicalPosition, PhysicalSize};
 use winit::window::Window;
 
@@ -59,6 +58,9 @@ pub const BELL_FLASH_DURATION: Duration = Duration::from_millis(400);
 
 /// Thickness of the bell's border flash, in device pixels.
 const BELL_FLASH_THICKNESS: u32 = 2;
+
+/// Amber highlight painted across pane headers when input broadcast is active.
+const BROADCAST_ACCENT: Rgb = Rgb::new(0xe5, 0xc0, 0x7b);
 
 /// Scene item id of the input method's composition (S4).
 ///
@@ -283,19 +285,18 @@ pub enum PendingAction {
 
 /// The window's floating terminal.
 ///
-/// It is deliberately *outside* the workspace: the mosaic layout and the reflow
-/// never see it, so the mosaic's splits, zooms and divider drags ignore it, and it
-/// is never persisted (S5). It keeps its own layout, so it can hold several panes
-/// with their own dividers and sizes (S7); several *tabs* inside it are a separate
-/// task (T6).
+/// It lives on the window UI rather than in `WindowState`, so the mosaic's
+/// splits, zooms and divider drags ignore it, and it is never persisted (S5). It
+/// keeps its own [`WindowState`] of tabs and split trees, so each floating tab can
+/// hold several panes with their own dividers and sizes.
 ///
 /// A window owns at most one, and it keeps its own sessions, which survive being
 /// hidden: hiding only flips `visible` and never touches a PTY.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Floating {
-    /// Its own split layout: the focused pane, the zoom and the divider ratios of
-    /// the floating panes. One tab only.
-    pub tab: Tab,
+    /// Its own workspace of tabs: focused pane, zoom and divider ratios of each
+    /// floating tab, outside the mosaic.
+    pub workspace: WindowState,
     /// Session of every floating pane, by pane, which is how the keyboard, paste
     /// and the mouse reach them. A hide/show cycle never replaces a session.
     pub sessions: BTreeMap<PaneId, SessionId>,
@@ -310,7 +311,7 @@ impl Floating {
         let mut sessions = BTreeMap::new();
         sessions.insert(pane, session);
         Self {
-            tab: Tab::new(String::new(), pane),
+            workspace: WindowState::new(WindowId::next(), Tab::new(String::new(), pane)),
             sessions,
             visible: true,
         }
@@ -326,18 +327,62 @@ impl Floating {
         !self.visible
     }
 
-    /// Pane that has the focus inside the floating terminal.
-    pub fn active_pane(&self) -> PaneId {
-        self.tab.zoomed.unwrap_or(self.tab.active_pane)
+    /// Active tab of the floating terminal.
+    pub fn active_tab(&self) -> &Tab {
+        self.workspace
+            .active_tab()
+            .unwrap_or(&self.workspace.tabs[0])
     }
 
-    /// Makes `pane` the floating terminal's focused pane.
+    /// Mutable active tab of the floating terminal.
+    pub fn active_tab_mut(&mut self) -> &mut Tab {
+        let active = self.workspace.active_tab;
+        if let Some(index) = self.workspace.tabs.iter().position(|tab| tab.id == active) {
+            &mut self.workspace.tabs[index]
+        } else {
+            &mut self.workspace.tabs[0]
+        }
+    }
+
+    pub fn active_tab_id(&self) -> TabId {
+        self.workspace.active_tab
+    }
+
+    pub fn tab_count(&self) -> usize {
+        self.workspace.tabs.len()
+    }
+
+    pub fn tab(&self, id: TabId) -> Option<&Tab> {
+        self.workspace.tab(id)
+    }
+
+    pub fn tab_mut(&mut self, id: TabId) -> Option<&mut Tab> {
+        self.workspace.tab_mut(id)
+    }
+
+    /// Pane that has the focus inside the floating terminal.
+    pub fn active_pane(&self) -> PaneId {
+        let tab = self.active_tab();
+        tab.zoomed.unwrap_or(tab.active_pane)
+    }
+
+    /// Makes `pane` the floating terminal's focused pane, switching to its tab if needed.
     ///
     /// Returns `false` for a pane the float does not hold, so no caller can hand the
     /// float's focus to a mosaic pane. Focus survives a hide/show cycle because it
-    /// lives in the float's tab, which hiding never touches.
+    /// lives in the float's workspace, which hiding never touches.
     pub fn focus(&mut self, pane: PaneId) -> bool {
-        self.tab.focus(pane)
+        let Some(tab_id) = self
+            .workspace
+            .tabs
+            .iter()
+            .find(|tab| tab.root.contains(pane))
+            .map(|tab| tab.id)
+        else {
+            return false;
+        };
+        self.workspace.active_tab = tab_id;
+        self.active_tab_mut().focus(pane)
     }
 
     /// Focuses the floating pane under a pointer position.
@@ -352,9 +397,9 @@ impl Floating {
 
     /// Moves the float's focus one pane in `direction`.
     ///
-    /// `rect` is the float's box and `layout` the layout config, exactly as a mosaic
-    /// tab does it, so the traversal is geometric. Returns `false` when nothing lies
-    /// that way: the focus stays inside the float and never jumps to the mosaic
+    /// `rect` is the float's content box and `layout` the layout config, exactly as a
+    /// mosaic tab does it, so the traversal is geometric. Returns `false` when nothing
+    /// lies that way: the focus stays inside the float and never jumps to the mosaic
     /// behind it.
     pub fn focus_direction(
         &mut self,
@@ -362,21 +407,26 @@ impl Floating {
         rect: Rect,
         layout: LayoutConfig,
     ) -> bool {
-        self.tab.focus_direction(direction, rect, layout)
+        self.active_tab_mut()
+            .focus_direction(direction, rect, layout)
     }
 
-    /// Panes of the floating terminal, in layout order.
+    /// Panes across all tabs of the floating terminal.
     pub fn panes(&self) -> Vec<PaneId> {
-        self.tab.panes()
+        self.workspace.tabs.iter().flat_map(Tab::panes).collect()
     }
 
+    /// Pane count of the active floating tab.
     pub fn pane_count(&self) -> usize {
-        self.tab.pane_count()
+        self.active_tab().pane_count()
     }
 
-    /// Whether `pane` belongs to the floating terminal instead of the mosaic.
+    /// Whether `pane` belongs to any tab of the floating terminal instead of the mosaic.
     pub fn contains(&self, pane: PaneId) -> bool {
-        self.tab.root.contains(pane)
+        self.workspace
+            .tabs
+            .iter()
+            .any(|tab| tab.root.contains(pane))
     }
 
     /// Session bound to one floating pane.
@@ -394,28 +444,122 @@ impl Floating {
         self.sessions.values().any(|bound| *bound == session)
     }
 
+    /// Appends a new single-pane tab inside the floating terminal and focuses it.
+    pub fn add_tab(&mut self, pane: PaneId, session: SessionId) -> TabId {
+        let tab = Tab::new(String::new(), pane);
+        let id = tab.id;
+        self.sessions.insert(pane, session);
+        self.workspace.add_tab(tab);
+        id
+    }
+
     /// Splits the focused floating pane and binds `session` to the new one.
     ///
     /// Returns `false` when the layout refused the new pane, in which case the
     /// caller must close the session it created.
     pub fn split_active(&mut self, axis: SplitAxis, pane: PaneId, session: SessionId) -> bool {
-        if self.tab.split_focused(axis, pane).is_none() {
+        if self.active_tab_mut().split_focused(axis, pane).is_none() {
             return false;
         }
         self.sessions.insert(pane, session);
         true
     }
 
-    /// Closes one floating pane, leaving the others on screen.
+    /// Closes one floating pane, closing its tab when it was the tab's last pane and
+    /// more than one floating tab remains.
     ///
-    /// Returns `false` for the last pane, which is the caller's cue to destroy the
-    /// floating terminal and its sessions instead.
+    /// Returns `false` for the last pane of the last floating tab, which is the
+    /// caller's cue to destroy the floating terminal and its sessions instead.
     pub fn close_pane(&mut self, pane: PaneId) -> bool {
-        if !self.tab.close_pane(pane) {
+        let Some(tab_id) = self
+            .workspace
+            .tabs
+            .iter()
+            .find(|tab| tab.root.contains(pane))
+            .map(|tab| tab.id)
+        else {
             return false;
+        };
+        let closed_in_tab = self
+            .workspace
+            .tab_mut(tab_id)
+            .is_some_and(|tab| tab.close_pane(pane));
+        if closed_in_tab {
+            self.sessions.remove(&pane);
+            return true;
         }
-        self.sessions.remove(&pane);
-        true
+        if self.workspace.close_tab(tab_id) {
+            self.sessions.remove(&pane);
+            return true;
+        }
+        false
+    }
+
+    /// Closes a floating tab when more than one exists, returning its removed
+    /// `(pane, session)` pairs.
+    ///
+    /// Returns `None` when it is the last floating tab, signalling the caller to
+    /// destroy the floating terminal instead.
+    pub fn close_tab(&mut self, id: TabId) -> Option<Vec<(PaneId, SessionId)>> {
+        if self.workspace.tabs.len() <= 1 {
+            return None;
+        }
+        let panes = self.workspace.tab(id)?.panes();
+        if !self.workspace.close_tab(id) {
+            return None;
+        }
+        let removed = panes
+            .into_iter()
+            .filter_map(|pane| self.sessions.remove(&pane).map(|session| (pane, session)))
+            .collect();
+        Some(removed)
+    }
+
+    pub fn next_tab(&mut self) -> bool {
+        self.workspace.next_tab()
+    }
+
+    pub fn previous_tab(&mut self) -> bool {
+        self.workspace.previous_tab()
+    }
+
+    pub fn select_index(&mut self, index: usize) -> bool {
+        self.workspace.select_index(index)
+    }
+
+    pub fn move_tab(&mut self, from: usize, to: usize) -> bool {
+        self.workspace.move_tab(from, to)
+    }
+
+    pub fn active_index(&self) -> Option<usize> {
+        self.workspace.active_index()
+    }
+
+    /// Detaches `pane` from the floating workspace without closing its session.
+    ///
+    /// Returns `(session, now_empty)` where `now_empty` is `true` when `pane` was
+    /// the last remaining pane in the floating terminal.
+    pub fn detach_pane(&mut self, pane: PaneId) -> Option<(SessionId, bool)> {
+        let tab_id = self
+            .workspace
+            .tabs
+            .iter()
+            .find(|tab| tab.root.contains(pane))
+            .map(|tab| tab.id)?;
+        let closed_in_tab = self
+            .workspace
+            .tab_mut(tab_id)
+            .is_some_and(|tab| tab.close_pane(pane));
+        let mut now_empty = false;
+        if !closed_in_tab {
+            if self.workspace.tabs.len() <= 1 {
+                now_empty = true;
+            } else {
+                let _ = self.workspace.close_tab(tab_id);
+            }
+        }
+        let session = self.sessions.remove(&pane)?;
+        Some((session, now_empty))
     }
 }
 
@@ -709,6 +853,8 @@ pub struct WindowUi {
     pub session_bindings: BTreeMap<PaneId, astraterm_core::SessionId>,
     /// Independent scrollback search state remembered per pane.
     pub searches: BTreeMap<PaneId, SearchOverlay>,
+    /// Tabs currently mirroring keyboard and paste input across all their panes.
+    pub broadcast_tabs: BTreeSet<TabId>,
     /// The floating terminal, if one was opened in this window.
     pub floating: Option<Floating>,
     /// Last rectangle handed to the platform for the input method's candidate window.
@@ -761,6 +907,7 @@ impl WindowUi {
             last_key_text: None,
             session_bindings: BTreeMap::new(),
             searches: BTreeMap::new(),
+            broadcast_tabs: BTreeSet::new(),
             floating: None,
             last_ime_area: None,
             preedit: None,
@@ -860,7 +1007,7 @@ impl WindowUi {
         grid_size_of(&self.config, self.metrics, self.scale, rect)
     }
 
-    /// Pane rectangles of the floating terminal, inside its own box.
+    /// Pane rectangles of the floating terminal, inside its content box.
     ///
     /// Empty while there is no floating terminal or it is hidden: a hidden float
     /// has no on-screen geometry, so nothing is painted, hit-tested or resized
@@ -869,11 +1016,11 @@ impl WindowUi {
         let Some(floating) = self.floating.as_ref() else {
             return Vec::new();
         };
-        let Some(rect) = self.floating_rect() else {
+        let Some(rect) = self.floating_content_rect() else {
             return Vec::new();
         };
         floating
-            .tab
+            .active_tab()
             .layout(rect, self.layout)
             .into_iter()
             .map(|placement| (placement.pane, placement.rect))
@@ -885,10 +1032,59 @@ impl WindowUi {
         let Some(floating) = self.floating.as_ref() else {
             return Vec::new();
         };
-        let Some(rect) = self.floating_rect() else {
+        let Some(rect) = self.floating_content_rect() else {
             return Vec::new();
         };
-        floating.tab.dividers(rect, self.layout)
+        floating.active_tab().dividers(rect, self.layout)
+    }
+
+    /// Rectangle of the floating terminal's tab strip, empty when only one tab exists
+    /// or the float is hidden.
+    pub fn floating_tab_strip_rect(&self) -> Rect {
+        let Some(floating) = self.floating.as_ref() else {
+            return Rect::default();
+        };
+        if floating.tab_count() <= 1 {
+            return Rect::default();
+        }
+        let Some(rect) = self.floating_rect() else {
+            return Rect::default();
+        };
+        let height = (self.metrics.height + CHROME_PADDING).min(rect.height / 2);
+        Rect::new(rect.x, rect.y, rect.width, height)
+    }
+
+    /// Rectangle available to the floating terminal's panes, inset below its tab
+    /// strip when multiple tabs are open.
+    pub fn floating_content_rect(&self) -> Option<Rect> {
+        let rect = self.floating_rect()?;
+        let strip = self.floating_tab_strip_rect();
+        if strip.is_empty() {
+            Some(rect)
+        } else {
+            Some(Rect::new(
+                rect.x,
+                rect.y + strip.height as i32,
+                rect.width,
+                rect.height.saturating_sub(strip.height),
+            ))
+        }
+    }
+
+    /// Tab index at a pointer position inside the floating terminal's tab strip.
+    pub fn floating_tab_at(&self, x: f64, y: f64) -> Option<usize> {
+        let floating = self.floating.as_ref()?;
+        let strip = self.floating_tab_strip_rect();
+        if strip.is_empty() || !strip.contains(x, y) {
+            return None;
+        }
+        let widths: Vec<u32> = floating
+            .workspace
+            .tabs
+            .iter()
+            .map(|tab| self.tab_width(tab))
+            .collect();
+        chrome::horizontal_tab_hit(strip, &widths, x)
     }
 
     /// Pane under a pointer position.
@@ -945,7 +1141,7 @@ impl WindowUi {
     /// mosaic behind it.
     pub fn focus_direction(&mut self, direction: FocusDirection) -> bool {
         let layout = self.layout;
-        if let Some(rect) = self.floating_rect()
+        if let Some(rect) = self.floating_content_rect()
             && let Some(floating) = self.floating.as_mut()
         {
             return floating.focus_direction(direction, rect, layout);
@@ -1105,7 +1301,31 @@ impl WindowUi {
 
     /// Label shown in the tab strip.
     pub fn tab_label(&self, tab: &Tab) -> String {
-        tab_label_of(tab, &self.panes, &self.config.terminal.shell)
+        let mut label = tab_label_of(tab, &self.panes, &self.config.terminal.shell);
+        if self.is_tab_broadcasting(tab.id) {
+            label.push_str(" [B]");
+        }
+        label
+    }
+
+    /// Whether `tab` currently broadcasts input to all of its panes.
+    pub fn is_tab_broadcasting(&self, tab: TabId) -> bool {
+        self.broadcast_tabs.contains(&tab)
+    }
+
+    /// Whether the currently driven tab broadcasts input to all of its panes.
+    pub fn is_broadcasting(&self) -> bool {
+        self.is_tab_broadcasting(self.driven_tab_id())
+    }
+
+    /// Panes that should receive typed keys and pastes right now.
+    pub fn input_target_panes(&self) -> Vec<PaneId> {
+        if self.is_broadcasting()
+            && let Some(tab) = self.driven_tab()
+        {
+            return tab.panes();
+        }
+        self.focused_pane().into_iter().collect()
     }
 
     /// Currently focused pane of the active tab, ignoring the floating terminal.
@@ -1113,11 +1333,11 @@ impl WindowUi {
         tab_parent(&self.workspace)
     }
 
-    /// Layout the keyboard drives: the floating terminal's while it is visible,
-    /// the active mosaic tab otherwise.
+    /// Layout the keyboard drives: the floating terminal's active tab while it is
+    /// visible, the active mosaic tab otherwise.
     pub fn driven_tab(&self) -> Option<&Tab> {
         match self.floating.as_ref() {
-            Some(floating) if floating.visible => Some(&floating.tab),
+            Some(floating) if floating.visible => Some(floating.active_tab()),
             _ => self.workspace.active_tab(),
         }
     }
@@ -1125,9 +1345,37 @@ impl WindowUi {
     /// Mutable form of [`WindowUi::driven_tab`].
     pub fn driven_tab_mut(&mut self) -> Option<&mut Tab> {
         match self.floating.as_mut() {
-            Some(floating) if floating.visible => Some(&mut floating.tab),
+            Some(floating) if floating.visible => Some(floating.active_tab_mut()),
             _ => self.workspace.active_tab_mut(),
         }
+    }
+
+    /// Identifier of the tab that currently receives keyboard shortcuts.
+    pub fn driven_tab_id(&self) -> TabId {
+        match self.floating.as_ref() {
+            Some(floating) if floating.visible => floating.active_tab_id(),
+            _ => self.workspace.active_tab,
+        }
+    }
+
+    /// Looks up a tab by identifier across the floating terminal and the mosaic.
+    pub fn tab(&self, id: TabId) -> Option<&Tab> {
+        self.floating
+            .as_ref()
+            .and_then(|floating| floating.tab(id))
+            .or_else(|| self.workspace.tab(id))
+    }
+
+    /// Mutable lookup of a tab across the floating terminal and the mosaic.
+    pub fn tab_mut(&mut self, id: TabId) -> Option<&mut Tab> {
+        if let Some(tab) = self
+            .floating
+            .as_mut()
+            .and_then(|floating| floating.tab_mut(id))
+        {
+            return Some(tab);
+        }
+        self.workspace.tab_mut(id)
     }
 
     /// Adjusts the ratio of the divider named by its raw identifier.
@@ -1137,11 +1385,11 @@ impl WindowUi {
     /// a floating divider never moves a mosaic pane, and the other way round (S7).
     pub fn adjust_split_ratio(&mut self, split: u64, delta: f32) -> bool {
         let layout = self.layout;
-        if let Some(rect) = self.floating_rect()
+        if let Some(rect) = self.floating_content_rect()
             && let Some(floating) = self.floating.as_mut()
-            && let Some(id) = split_with_raw(&floating.tab, rect, layout, split)
+            && let Some(id) = split_with_raw(floating.active_tab(), rect, layout, split)
         {
-            return floating.tab.root.adjust_ratio(id, delta);
+            return floating.active_tab_mut().root.adjust_ratio(id, delta);
         }
         let rect = self.terminal_rect();
         let Some(tab) = self.workspace.active_tab_mut() else {
@@ -1196,6 +1444,7 @@ impl WindowUi {
         self.compose_tab_strip(&mut scene);
 
         let focused = self.focused_pane();
+        let mosaic_broadcasting = self.is_tab_broadcasting(self.workspace.active_tab);
         let rects = self.pane_rects();
         // A mosaic tab frames its panes only once it is split; the images follow the
         // same decision as the glyphs so an image stays on its cells.
@@ -1241,6 +1490,19 @@ impl WindowUi {
 
             if let Some(search) = search_for_pane(focused, *pane, &self.overlay) {
                 self.paint_search_highlights(&mut scene, *rect, show_border, &snapshot, search);
+            }
+
+            match &self.overlay {
+                _ => {}
+            }
+
+            if mosaic_broadcasting {
+                let inner = if show_border { rect.shrunk(1) } else { *rect };
+                scene.push_quad(
+                    Rect::new(inner.x, inner.y, inner.width, 2),
+                    BROADCAST_ACCENT,
+                    0.95,
+                );
             }
 
             // Both are drawn over the pane's own cells and both belong to the pane that
@@ -1298,7 +1560,9 @@ impl WindowUi {
         let Some(floating) = self.floating.as_ref() else {
             return;
         };
+        self.compose_floating_tab_strip(scene);
         let focused = floating.active_pane();
+        let floating_broadcasting = self.is_tab_broadcasting(floating.active_tab_id());
         // A floating pane is always framed, split or not: the float is a box drawn
         // over the mosaic, so its border is what separates it from the text behind
         // it. The single-pane float painted one before the float could be split, and
@@ -1346,6 +1610,17 @@ impl WindowUi {
             }
             if let Some(search) = search_for_pane(Some(focused), pane, &self.overlay) {
                 self.paint_search_highlights(scene, rect, show_border, &snapshot, search);
+            }
+            match &self.overlay {
+                _ => {}
+            }
+            if floating_broadcasting {
+                let inner = if show_border { rect.shrunk(1) } else { rect };
+                scene.push_quad(
+                    Rect::new(inner.x, inner.y, inner.width, 2),
+                    BROADCAST_ACCENT,
+                    0.95,
+                );
             }
             if focused == pane {
                 self.compose_bell_flash(scene, rect, show_border);
@@ -1511,6 +1786,56 @@ impl WindowUi {
         }
     }
 
+    fn compose_floating_tab_strip(&self, scene: &mut Scene) {
+        let Some(floating) = self.floating.as_ref() else {
+            return;
+        };
+        let strip = self.floating_tab_strip_rect();
+        if strip.is_empty() {
+            return;
+        }
+        scene.push_quad(strip, self.theme.palette.tab_bar_background, 1.0);
+        let active_id = floating.active_tab_id();
+        let mut offset = strip.x + 8;
+        for tab in &floating.workspace.tabs {
+            let active = tab.id == active_id;
+            let width = self.tab_width(tab);
+            let tab_rect = Rect::new(offset, strip.y, width, strip.height);
+            if active {
+                scene.push_quad(tab_rect, self.theme.palette.tab_active_background, 1.0);
+                scene.push_quad(
+                    Rect::new(tab_rect.x, tab_rect.bottom() - 2, tab_rect.width, 2),
+                    self.theme.palette.accent,
+                    1.0,
+                );
+            }
+            let label_text = self.fit_label(&self.tab_label(tab), tab_rect.width.saturating_sub(4));
+            scene.push_text(TextItem::plain(
+                1_400_000 + tab.id.raw(),
+                (
+                    (offset + 8) as f32,
+                    (strip.y + CHROME_PADDING as i32 / 2) as f32,
+                ),
+                label_text,
+                paint::rgba(
+                    if active {
+                        self.theme.palette.tab_active_foreground
+                    } else {
+                        self.theme.palette.tab_inactive_foreground
+                    },
+                    1.0,
+                ),
+                tab_rect,
+            ));
+            offset += tab_rect.width as i32;
+        }
+        scene.push_quad(
+            Rect::new(strip.x, strip.bottom() - 1, strip.width, 1),
+            self.theme.palette.pane_border,
+            1.0,
+        );
+    }
+
     fn compose_tab_strip(&self, scene: &mut Scene) {
         let strip = self.tab_strip_rect();
         if strip.is_empty() {
@@ -1617,15 +1942,15 @@ impl WindowUi {
 
         // Left: what the focused session is doing.
         let mut parts: Vec<String> = Vec::new();
+        if self.is_broadcasting() {
+            parts.push("BROADCAST".to_owned());
+        }
         if let Some(pane) = self.focused_pane()
             && let Some(session) = sessions.for_pane(pane)
         {
             // S1: the shell's own `OSC 133` marks say whether a command is running and
             // what the last one returned. No marks, no segment: a program that never
             // sends the sequence sees exactly today's status bar.
-            if let Some(state) = prompt::prompt_state(session.engine.semantic_marks()) {
-                parts.push(state.label());
-            }
             if let Some(title) = session.title.clone().or_else(|| session.label.clone()) {
                 parts.push(title);
             }
@@ -6503,7 +6828,7 @@ mod floating_tests {
     fn float_rects(float: &Floating) -> Vec<(PaneId, Rect)> {
         let rect = chrome::float_rect(content());
         float
-            .tab
+            .active_tab()
             .layout(rect, config())
             .into_iter()
             .map(|placement| (placement.pane, placement.rect))
@@ -6664,7 +6989,7 @@ mod floating_tests {
         let (float, _, _) = split_floating();
         let rect = chrome::float_rect(content());
         let rects: Vec<(PaneId, Rect)> = float
-            .tab
+            .active_tab()
             .layout(rect, config())
             .into_iter()
             .map(|placement| (placement.pane, placement.rect))
@@ -6680,7 +7005,7 @@ mod floating_tests {
             );
             assert_eq!(pane_at_point(&rects, centre_x, centre_y), Some(*pane));
             assert_eq!(
-                float.tab.pane_rect(*pane, rect, config()),
+                float.active_tab().pane_rect(*pane, rect, config()),
                 Some(*pane_rect),
                 "each pane has its own rectangle, not the whole float"
             );
@@ -6690,7 +7015,7 @@ mod floating_tests {
             );
         }
 
-        let dividers = float.tab.dividers(rect, config());
+        let dividers = float.active_tab().dividers(rect, config());
         assert_eq!(dividers.len(), 1, "one divider for two floating panes");
         let (split, axis, divider) = dividers[0];
         assert_eq!(axis, SplitAxis::Vertical);
@@ -6752,9 +7077,9 @@ mod floating_tests {
     fn a_divider_is_resolved_by_exactly_one_split_tree() {
         let rect = chrome::float_rect(content());
         let (float, _, _) = split_floating();
-        let float_split = float.tab.dividers(rect, config())[0].0;
+        let float_split = float.active_tab().dividers(rect, config())[0].0;
         assert_eq!(
-            split_with_raw(&float.tab, rect, config(), float_split.raw()),
+            split_with_raw(float.active_tab(), rect, config(), float_split.raw()),
             Some(float_split)
         );
 
@@ -6828,6 +7153,87 @@ mod floating_tests {
         );
         assert!(!split_lands_in_floating(None));
         assert!(pane_at_point(&[], 1.0, 1.0).is_none(), "no rects, no hit");
+    }
+
+    #[test]
+    fn floating_supports_multiple_tabs_navigation_reordering_and_close() {
+        let mut float = floating(true);
+        let first_pane = float.active_pane();
+        let first_tab = float.active_tab_id();
+        assert_eq!(float.tab_count(), 1);
+        assert_eq!(float.close_tab(first_tab), None);
+
+        let second_pane = PaneId::from_raw(30);
+        let second_session = SessionId::from_raw(30);
+        let second_tab = float.add_tab(second_pane, second_session);
+        assert_eq!(float.tab_count(), 2);
+        assert_eq!(float.active_tab_id(), second_tab);
+        assert_eq!(float.active_pane(), second_pane);
+        assert!(float.contains(first_pane));
+        assert!(float.contains(second_pane));
+        assert_eq!(float.panes(), vec![first_pane, second_pane]);
+
+        // Switching and reordering tabs inside the float.
+        assert!(float.previous_tab());
+        assert_eq!(float.active_tab_id(), first_tab);
+        assert_eq!(float.active_pane(), first_pane);
+        assert!(float.next_tab());
+        assert_eq!(float.active_tab_id(), second_tab);
+        assert!(float.move_tab(1, 0));
+        assert_eq!(float.active_index(), Some(0));
+        assert!(float.select_index(1));
+        assert_eq!(float.active_tab_id(), first_tab);
+
+        // Focusing a pane from an inactive floating tab brings that tab forward.
+        assert!(float.focus(second_pane));
+        assert_eq!(float.active_tab_id(), second_tab);
+
+        // Closing the active tab removes only its panes/sessions and focuses its neighbour.
+        let removed = float.close_tab(second_tab).expect("non-last tab closes");
+        assert_eq!(removed, vec![(second_pane, second_session)]);
+        assert_eq!(float.tab_count(), 1);
+        assert_eq!(float.active_tab_id(), first_tab);
+        assert!(!float.contains(second_pane));
+        assert_eq!(float.session_of(second_pane), None);
+
+        // Closing the only pane of a tab when another tab exists closes just that tab.
+        let third_pane = PaneId::from_raw(31);
+        let third_session = SessionId::from_raw(31);
+        let _third_tab = float.add_tab(third_pane, third_session);
+        assert_eq!(float.tab_count(), 2);
+        assert!(float.close_pane(third_pane));
+        assert_eq!(float.tab_count(), 1);
+        assert_eq!(float.active_tab_id(), first_tab);
+        assert!(
+            !float.close_pane(first_pane),
+            "last pane of last tab ends float"
+        );
+    }
+
+    #[test]
+    fn detaching_floating_panes_handles_splits_multiple_tabs_and_empty_state() {
+        let (mut float, first, second) = split_floating();
+        let detached = float.detach_pane(second).expect("split pane detaches");
+        assert_eq!(detached, (SessionId::from_raw(22), false));
+        assert_eq!(float.pane_count(), 1);
+        assert_eq!(float.active_pane(), first);
+        assert_eq!(float.session_of(second), None);
+
+        let third = PaneId::from_raw(55);
+        let third_session = SessionId::from_raw(55);
+        float.add_tab(third, third_session);
+        assert_eq!(float.tab_count(), 2);
+
+        let detached_tab = float
+            .detach_pane(third)
+            .expect("tab pane detaches and closes empty tab");
+        assert_eq!(detached_tab, (third_session, false));
+        assert_eq!(float.tab_count(), 1);
+        assert_eq!(float.active_pane(), first);
+
+        let detached_last = float.detach_pane(first).expect("last pane reports empty");
+        assert_eq!(detached_last, (SessionId::from_raw(21), true));
+        assert!(float.sessions.is_empty());
     }
 }
 

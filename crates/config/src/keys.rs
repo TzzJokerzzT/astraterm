@@ -397,11 +397,16 @@ pub enum ActionId {
     NewWindow,
     ToggleFloating,
     SendLiteralNext,
+    SwapPaneNext,
+    SwapPanePrevious,
+    MovePaneToNewTab,
+    TogglePaneFloating,
+    ToggleBroadcast,
     Quit,
 }
 
 impl ActionId {
-    pub const ALL: [ActionId; 50] = [
+    pub const ALL: [ActionId; 55] = [
         ActionId::NewTab,
         ActionId::CloseTab,
         ActionId::RenameTab,
@@ -451,6 +456,11 @@ impl ActionId {
         ActionId::NewWindow,
         ActionId::ToggleFloating,
         ActionId::SendLiteralNext,
+        ActionId::SwapPaneNext,
+        ActionId::SwapPanePrevious,
+        ActionId::MovePaneToNewTab,
+        ActionId::TogglePaneFloating,
+        ActionId::ToggleBroadcast,
         ActionId::Quit,
     ];
 
@@ -506,6 +516,11 @@ impl ActionId {
             ActionId::NewWindow => "new-window",
             ActionId::ToggleFloating => "toggle-floating",
             ActionId::SendLiteralNext => "send-literal-next",
+            ActionId::SwapPaneNext => "swap-pane-next",
+            ActionId::SwapPanePrevious => "swap-pane-previous",
+            ActionId::MovePaneToNewTab => "move-pane-to-new-tab",
+            ActionId::TogglePaneFloating => "toggle-pane-floating",
+            ActionId::ToggleBroadcast => "toggle-broadcast",
             ActionId::Quit => "quit",
         }
     }
@@ -562,9 +577,15 @@ impl ActionId {
             ActionId::NewWindow => "New window",
             ActionId::ToggleFloating => "Show or hide the floating terminal",
             ActionId::SendLiteralNext => "Send next key literally",
+            ActionId::SwapPaneNext => "Swap pane with next",
+            ActionId::SwapPanePrevious => "Swap pane with previous",
+            ActionId::MovePaneToNewTab => "Move pane to new tab",
+            ActionId::TogglePaneFloating => "Move pane between mosaic and floating",
+            ActionId::ToggleBroadcast => "Toggle input broadcast to all panes in tab",
             ActionId::Quit => "Quit",
         }
     }
+
 }
 
 impl fmt::Display for ActionId {
@@ -638,6 +659,11 @@ pub fn default_keybindings() -> BTreeMap<String, String> {
         (NewWindow, "ctrl+shift+n"),
         (ToggleFloating, "ctrl+shift+grave"),
         (SendLiteralNext, "ctrl+shift+enter"),
+        (SwapPaneNext, "ctrl+shift+j"),
+        (SwapPanePrevious, "ctrl+shift+k"),
+        (MovePaneToNewTab, "ctrl+shift+m"),
+        (TogglePaneFloating, "ctrl+shift+alt+f"),
+        (ToggleBroadcast, "ctrl+shift+b"),
         (Quit, "ctrl+shift+q"),
     ];
     entries
@@ -900,6 +926,43 @@ mod tests {
                 defaults.contains_key(action.as_str()),
                 "missing default for {action}"
             );
+        }
+    }
+
+    #[test]
+    fn new_high_priority_actions_bind_and_round_trip() {
+        let keymap = Keymap::build(&default_keybindings());
+        let cases = [
+            ("ctrl+shift+j", ActionId::SwapPaneNext, "swap-pane-next"),
+            (
+                "ctrl+shift+k",
+                ActionId::SwapPanePrevious,
+                "swap-pane-previous",
+            ),
+            (
+                "ctrl+shift+m",
+                ActionId::MovePaneToNewTab,
+                "move-pane-to-new-tab",
+            ),
+            (
+                "ctrl+shift+alt+f",
+                ActionId::TogglePaneFloating,
+                "toggle-pane-floating",
+            ),
+            (
+                "ctrl+shift+b",
+                ActionId::ToggleBroadcast,
+                "toggle-broadcast",
+            ),
+        ];
+        for (chord, action, name) in cases {
+            assert_eq!(
+                keymap.action_for(&chord.parse().unwrap()),
+                Some(action),
+                "{chord}"
+            );
+            assert_eq!(action.as_str(), name);
+            assert_eq!(name.parse::<ActionId>().unwrap(), action);
         }
     }
 }

@@ -1245,7 +1245,13 @@ impl Application {
     fn active_context(&self) -> Option<(WinitWindowId, Option<PaneId>, TabId)> {
         let window_id = self.focused?;
         let ui = self.windows.get(&window_id)?;
-        Some((window_id, ui.focused_pane(), ui.workspace.active_tab))
+        Some((window_id, ui.focused_pane(), ui.driven_tab_id()))
+    }
+
+    fn floating_is_visible(&self, window_id: WinitWindowId) -> bool {
+        self.windows
+            .get(&window_id)
+            .is_some_and(|ui| split_lands_in_floating(ui.floating.as_ref()))
     }
 
     // --- Commands ------------------------------------------------------------
@@ -1265,11 +1271,22 @@ impl Application {
                 }
             }
             AppCommand::NewTab { profile } => {
-                if let Err(error) = self.open_tab(window_id, profile) {
+                let result = if self.floating_is_visible(window_id) {
+                    self.open_floating_tab(window_id, profile)
+                } else {
+                    self.open_tab(window_id, profile)
+                };
+                if let Err(error) = result {
                     tracing::error!(error = %error, "could not create a tab");
                 }
             }
-            AppCommand::CloseTab { .. } => self.request_close_tab(window_id, active_tab),
+            AppCommand::CloseTab { .. } => {
+                if self.floating_is_visible(window_id) {
+                    self.close_floating_tab(window_id, active_tab);
+                } else {
+                    self.request_close_tab(window_id, active_tab);
+                }
+            }
             AppCommand::ClosePane { .. } => {
                 if let Some(pane) = focused_pane {
                     // The floating terminal is not in the split tree, so closing one of
@@ -1335,25 +1352,59 @@ impl Application {
                     ui.focus_direction(direction);
                     ui.window.request_redraw();
                 });
+                self.sync_search_to_focus(window_id);
             }
             AppCommand::NextTab => {
-                self.with_window(window_id, |ui| ui.workspace.next_tab());
+                if self.floating_is_visible(window_id) {
+                    self.with_window(window_id, |ui| {
+                        if let Some(floating) = ui.floating.as_mut() {
+                            floating.next_tab();
+                        }
+                    });
+                } else {
+                    self.with_window(window_id, |ui| ui.workspace.next_tab());
+                }
                 self.after_tab_change(window_id);
             }
             AppCommand::PreviousTab => {
-                self.with_window(window_id, |ui| ui.workspace.previous_tab());
+                if self.floating_is_visible(window_id) {
+                    self.with_window(window_id, |ui| {
+                        if let Some(floating) = ui.floating.as_mut() {
+                            floating.previous_tab();
+                        }
+                    });
+                } else {
+                    self.with_window(window_id, |ui| ui.workspace.previous_tab());
+                }
                 self.after_tab_change(window_id);
             }
             AppCommand::SelectTab { index } => {
-                self.with_window(window_id, |ui| ui.workspace.select_index(index));
+                if self.floating_is_visible(window_id) {
+                    self.with_window(window_id, |ui| {
+                        if let Some(floating) = ui.floating.as_mut() {
+                            floating.select_index(index);
+                        }
+                    });
+                } else {
+                    self.with_window(window_id, |ui| ui.workspace.select_index(index));
+                }
                 self.after_tab_change(window_id);
             }
             AppCommand::MoveTab { from, to } => {
+                let floats = self.floating_is_visible(window_id);
                 self.with_window(window_id, |ui| {
-                    ui.workspace.move_tab(from, to);
+                    if floats {
+                        if let Some(floating) = ui.floating.as_mut() {
+                            floating.move_tab(from, to);
+                        }
+                    } else {
+                        ui.workspace.move_tab(from, to);
+                    }
                     ui.window.request_redraw();
                 });
-                self.persist_workspace();
+                if !floats {
+                    self.persist_workspace();
+                }
             }
             AppCommand::RenameTab { tab, title } => {
                 // An empty title means "ask the user"; a non-empty one is a direct set.
@@ -1361,7 +1412,7 @@ impl Application {
                     let current = self
                         .windows
                         .get(&window_id)
-                        .and_then(|ui| ui.workspace.tab(tab))
+                        .and_then(|ui| ui.tab(tab))
                         .map(|tab| tab.title.clone())
                         .unwrap_or_default();
                     self.with_window(window_id, |ui| {
@@ -1369,28 +1420,50 @@ impl Application {
                         ui.window.request_redraw();
                     });
                 } else {
-                    self.with_window(window_id, |ui| {
-                        if let Some(tab) = ui.workspace.tab_mut(tab) {
-                            tab.title = title;
-                        }
-                        ui.window.request_redraw();
-                    });
+                    let is_mosaic = self
+                        .with_window(window_id, |ui| {
+                            if let Some(target) = ui.tab_mut(tab) {
+                                target.title = title;
+                            }
+                            ui.window.request_redraw();
+                            ui.workspace.tab(tab).is_some()
+                        })
+                        .unwrap_or(false);
+                    if is_mosaic {
+                        self.persist_workspace();
+                    }
                 }
             }
             AppCommand::MoveTabRelative { delta } => {
+                let floats = self.floating_is_visible(window_id);
                 let moved = self
                     .with_window(window_id, |ui| {
-                        let Some(from) = ui.workspace.active_index() else {
+                        let (active, count) = if floats {
+                            let Some(floating) = ui.floating.as_ref() else {
+                                return false;
+                            };
+                            (floating.active_index(), floating.tab_count())
+                        } else {
+                            (ui.workspace.active_index(), ui.workspace.tabs.len())
+                        };
+                        let Some(from) = active else {
                             return false;
                         };
-                        let count = ui.workspace.tabs.len() as i32;
-                        let to = (from as i32 + delta).clamp(0, count - 1) as usize;
-                        ui.workspace.move_tab(from, to)
+                        let to = (from as i32 + delta).clamp(0, count as i32 - 1) as usize;
+                        if floats {
+                            ui.floating
+                                .as_mut()
+                                .is_some_and(|floating| floating.move_tab(from, to))
+                        } else {
+                            ui.workspace.move_tab(from, to)
+                        }
                     })
                     .unwrap_or(false);
                 if moved {
                     self.with_window(window_id, |ui| ui.window.request_redraw());
-                    self.persist_workspace();
+                    if !floats {
+                        self.persist_workspace();
+                    }
                 }
             }
             AppCommand::ResizeDivider {
@@ -1512,6 +1585,10 @@ impl Application {
                     ui.set_status("next key goes to the terminal");
                 });
             }
+            AppCommand::SwapPane { forward } => self.swap_pane(window_id, forward),
+            AppCommand::MovePaneToNewTab => self.move_pane_to_new_tab(window_id),
+            AppCommand::TogglePaneFloating => self.toggle_pane_floating(window_id),
+            AppCommand::ToggleBroadcast => self.toggle_broadcast(window_id),
         }
 
         // Any command can move the focus, the cursor, the split rectangles or the cell
@@ -1551,6 +1628,178 @@ impl Application {
     }
 
     /// Divider the resize shortcuts act on, in the layout the keyboard drives.
+    fn swap_pane(&mut self, window_id: WinitWindowId, forward: bool) {
+        let floats = self.floating_is_visible(window_id);
+        let swapped = self
+            .with_window(window_id, |ui| {
+                let ok = ui
+                    .driven_tab_mut()
+                    .is_some_and(|tab| tab.swap_focused(forward));
+                if ok {
+                    ui.window.request_redraw();
+                }
+                ok
+            })
+            .unwrap_or(false);
+        if swapped {
+            self.sync_sizes(window_id);
+            if !floats {
+                self.persist_workspace();
+            }
+            self.refresh_titles();
+        }
+    }
+
+    fn move_pane_to_new_tab(&mut self, window_id: WinitWindowId) {
+        enum Outcome {
+            Moved(String),
+            Status(&'static str),
+        }
+        let outcome = self.with_window(window_id, |ui| {
+            let Some(pane) = ui.focused_pane() else {
+                return Outcome::Status("no focused pane");
+            };
+            if split_lands_in_floating(ui.floating.as_ref()) {
+                let old_tab = ui.driven_tab_id();
+                let Some((_, now_empty)) = ui
+                    .floating
+                    .as_mut()
+                    .and_then(|floating| floating.detach_pane(pane))
+                else {
+                    return Outcome::Status("could not detach floating pane");
+                };
+                if now_empty {
+                    ui.floating = None;
+                    ui.broadcast_tabs.remove(&old_tab);
+                } else if let Some(floating) = ui.floating.as_mut() {
+                    if floating.tab(old_tab).is_none() {
+                        ui.broadcast_tabs.remove(&old_tab);
+                    }
+                    floating.set_visible(false);
+                }
+                ui.workspace.add_tab(Tab::new(String::new(), pane));
+                ui.window.request_redraw();
+                return Outcome::Moved("moved pane to new tab".to_owned());
+            }
+
+            let Some(tab) = ui.workspace.active_tab_mut() else {
+                return Outcome::Status("no active tab");
+            };
+            if tab.pane_count() <= 1 {
+                return Outcome::Status("pane is already in its own tab");
+            }
+            if !tab.close_pane(pane) {
+                return Outcome::Status("could not detach pane from tab");
+            }
+            ui.workspace.add_tab(Tab::new(String::new(), pane));
+            ui.window.request_redraw();
+            Outcome::Moved("moved pane to new tab".to_owned())
+        });
+        match outcome {
+            Some(Outcome::Moved(message)) => {
+                self.after_tab_change(window_id);
+                self.persist_workspace();
+                self.with_window(window_id, |ui| ui.set_status(message));
+            }
+            Some(Outcome::Status(message)) => {
+                self.with_window(window_id, |ui| ui.set_status(message));
+            }
+            None => {}
+        }
+    }
+
+    fn toggle_pane_floating(&mut self, window_id: WinitWindowId) {
+        enum Outcome {
+            Moved(String),
+            Status(&'static str),
+        }
+        let outcome = self.with_window(window_id, |ui| {
+            let Some(pane) = ui.focused_pane() else {
+                return Outcome::Status("no focused pane");
+            };
+            if split_lands_in_floating(ui.floating.as_ref()) {
+                let old_tab = ui.driven_tab_id();
+                let Some((_, now_empty)) = ui
+                    .floating
+                    .as_mut()
+                    .and_then(|floating| floating.detach_pane(pane))
+                else {
+                    return Outcome::Status("could not detach floating pane");
+                };
+                if now_empty {
+                    ui.floating = None;
+                    ui.broadcast_tabs.remove(&old_tab);
+                } else if let Some(floating) = ui.floating.as_mut() {
+                    if floating.tab(old_tab).is_none() {
+                        ui.broadcast_tabs.remove(&old_tab);
+                    }
+                    floating.set_visible(false);
+                }
+                let attached = ui
+                    .workspace
+                    .active_tab_mut()
+                    .and_then(|tab| tab.split_focused(SplitAxis::Vertical, pane))
+                    .is_some();
+                if !attached {
+                    ui.workspace.add_tab(Tab::new(String::new(), pane));
+                }
+                ui.window.request_redraw();
+                return Outcome::Moved("moved pane to workspace".to_owned());
+            }
+
+            if ui.workspace.pane_count() <= 1 {
+                return Outcome::Status("cannot float the only mosaic pane");
+            }
+            let Some(session_id) = ui.session_bindings.get(&pane).copied() else {
+                return Outcome::Status("pane has no active session");
+            };
+            let tab_id = ui.workspace.active_tab;
+            let detached_from_tab = ui
+                .workspace
+                .active_tab_mut()
+                .is_some_and(|tab| tab.close_pane(pane));
+            if !detached_from_tab {
+                if !ui.workspace.close_tab(tab_id) {
+                    return Outcome::Status("cannot detach the last tab");
+                }
+                ui.broadcast_tabs.remove(&tab_id);
+            }
+            if let Some(floating) = ui.floating.as_mut() {
+                floating.add_tab(pane, session_id);
+                floating.set_visible(true);
+            } else {
+                ui.floating = Some(Floating::new(pane, session_id));
+            }
+            ui.window.request_redraw();
+            Outcome::Moved("moved pane to floating terminal".to_owned())
+        });
+        match outcome {
+            Some(Outcome::Moved(message)) => {
+                self.after_tab_change(window_id);
+                self.persist_workspace();
+                self.with_window(window_id, |ui| ui.set_status(message));
+            }
+            Some(Outcome::Status(message)) => {
+                self.with_window(window_id, |ui| ui.set_status(message));
+            }
+            None => {}
+        }
+    }
+
+    fn toggle_broadcast(&mut self, window_id: WinitWindowId) {
+        self.with_window(window_id, |ui| {
+            let tab_id = ui.driven_tab_id();
+            let pane_count = ui.driven_tab().map_or(0, Tab::pane_count);
+            if ui.broadcast_tabs.remove(&tab_id) {
+                ui.set_status("broadcast disabled");
+            } else {
+                ui.broadcast_tabs.insert(tab_id);
+                ui.set_status(format!("broadcast enabled ({pane_count} pane(s))"));
+            }
+        });
+    }
+
+    /// Divider the resize shortcuts act on, in the layout the keyboard drives.
     fn focused_split(
         &self,
         window_id: WinitWindowId,
@@ -1561,7 +1810,7 @@ impl Application {
         // The dividers live in the rectangle their layout was computed in: the
         // floating box for the float, the terminal area otherwise.
         let rect = if split_lands_in_floating(ui.floating.as_ref()) {
-            ui.floating_rect()?
+            ui.floating_content_rect()?
         } else {
             ui.terminal_rect()
         };
@@ -1735,6 +1984,17 @@ impl Application {
         window_id: WinitWindowId,
         profile: Option<ProfileId>,
     ) -> anyhow::Result<()> {
+        self.open_tab_with_options(window_id, profile, None, None, Vec::new())
+    }
+
+    fn open_tab_with_options(
+        &mut self,
+        window_id: WinitWindowId,
+        profile: Option<ProfileId>,
+        cwd_override: Option<PathBuf>,
+        title_override: Option<String>,
+        command_override: Vec<String>,
+    ) -> anyhow::Result<()> {
         let config = self.config.config().clone();
         let Some((cols, rows, cell, parent, recorded_cwd)) =
             self.windows.get(&window_id).map(|ui| {
@@ -1762,30 +2022,37 @@ impl Application {
         };
 
         // A new tab starts where the active tab's focused pane is now, not where that
-        // pane was created (S3, S4, S6).
-        let live_cwd = self.parent_live_cwd(parent, recorded_cwd);
+        // pane was created (S3, S4, S6), unless the caller specified an explicit directory.
+        let initial_cwd = cwd_override.or_else(|| self.parent_live_cwd(parent, recorded_cwd));
         let profile_ref =
             profile.and_then(|id| config.profiles.get(id.raw().saturating_sub(1) as usize));
-        let spec = astraterm_session::session_spec_inheriting(
+        let mut spec = astraterm_session::session_spec_inheriting(
             &config,
             profile_ref,
             profile,
-            live_cwd,
+            initial_cwd,
             cols,
             rows,
             cell,
         );
+        if !command_override.is_empty() {
+            spec.pty.program = command_override[0].clone();
+            spec.pty.args = command_override[1..].to_vec();
+        }
         let pane = PaneId::next();
         let session = self.sessions.create(pane, &spec, cols, rows)?;
 
         let mut meta = Pane::new(pane);
         meta.profile = profile;
         meta.cwd = spec.pty.cwd.clone();
-        if let Some(label) = spec.label.clone() {
+        if let Some(title) = &title_override {
+            meta.title = title.clone();
+        } else if let Some(label) = spec.label.clone() {
             meta.title = label;
         }
         self.with_window(window_id, |ui| {
-            ui.workspace.add_tab(Tab::new(String::new(), pane));
+            ui.workspace
+                .add_tab(Tab::new(title_override.unwrap_or_default(), pane));
             ui.panes.insert(pane, meta);
             ui.session_bindings.insert(pane, session);
             ui.window.request_redraw();
@@ -1801,6 +2068,17 @@ impl Application {
         window_id: WinitWindowId,
         pane: PaneId,
         axis: SplitAxis,
+    ) -> anyhow::Result<()> {
+        self.split_pane_with_options(window_id, pane, axis, None, Vec::new())
+    }
+
+    fn split_pane_with_options(
+        &mut self,
+        window_id: WinitWindowId,
+        pane: PaneId,
+        axis: SplitAxis,
+        cwd_override: Option<PathBuf>,
+        command_override: Vec<String>,
     ) -> anyhow::Result<()> {
         let config = self.config.config().clone();
         let Some((cols, rows, cell, recorded_cwd, profile_id)) =
@@ -1823,19 +2101,23 @@ impl Application {
             return Ok(());
         };
 
-        let live_cwd = self.parent_live_cwd(Some(pane), recorded_cwd);
+        let initial_cwd = cwd_override.or_else(|| self.parent_live_cwd(Some(pane), recorded_cwd));
         let profile_ref =
             profile_id.and_then(|id| config.profiles.get(id.raw().saturating_sub(1) as usize));
         let new_pane = PaneId::next();
-        let spec = astraterm_session::session_spec_inheriting(
+        let mut spec = astraterm_session::session_spec_inheriting(
             &config,
             profile_ref,
             profile_id,
-            live_cwd,
+            initial_cwd,
             (cols / 2).max(1),
             rows,
             cell,
         );
+        if !command_override.is_empty() {
+            spec.pty.program = command_override[0].clone();
+            spec.pty.args = command_override[1..].to_vec();
+        }
         let session = self
             .sessions
             .create(new_pane, &spec, (cols / 2).max(1), rows)?;
@@ -1986,6 +2268,71 @@ impl Application {
         Ok(())
     }
 
+    /// Opens a new tab inside the visible floating terminal, inheriting the active
+    /// floating pane's live directory.
+    fn open_floating_tab(
+        &mut self,
+        window_id: WinitWindowId,
+        profile: Option<ProfileId>,
+    ) -> anyhow::Result<()> {
+        let config = self.config.config().clone();
+        let Some((cols, rows, cell, parent, recorded_cwd)) =
+            self.windows.get(&window_id).and_then(|ui| {
+                let rect = ui.floating_content_rect()?;
+                let (cols, rows) = ui.grid_size(rect);
+                let parent = ui.floating.as_ref()?.active_pane();
+                let recorded_cwd = ui.panes.get(&parent).and_then(|meta| meta.cwd.clone());
+                Some((
+                    cols,
+                    rows,
+                    (
+                        ui.metrics.width.round().max(1.0) as u16,
+                        ui.metrics.height.max(1) as u16,
+                    ),
+                    parent,
+                    recorded_cwd,
+                ))
+            })
+        else {
+            return Ok(());
+        };
+
+        let live_cwd = self.parent_live_cwd(Some(parent), recorded_cwd);
+        let profile_ref =
+            profile.and_then(|id| config.profiles.get(id.raw().saturating_sub(1) as usize));
+        let spec = astraterm_session::session_spec_inheriting(
+            &config,
+            profile_ref,
+            profile,
+            live_cwd,
+            cols,
+            rows,
+            cell,
+        );
+        let pane = PaneId::next();
+        let session = self.sessions.create(pane, &spec, cols, rows)?;
+
+        let mut meta = Pane::new(pane);
+        meta.profile = profile;
+        meta.cwd = spec.pty.cwd.clone();
+        if let Some(label) = spec.label.clone() {
+            meta.title = label;
+        }
+        self.with_window(window_id, |ui| {
+            if let Some(floating) = ui.floating.as_mut() {
+                floating.add_tab(pane, session);
+                ui.panes.insert(pane, meta);
+                ui.session_bindings.insert(pane, session);
+                ui.window.request_redraw();
+            }
+        });
+        // Adding a second tab introduces the floating tab strip, so existing floating
+        // tabs also shrink slightly to make room for it.
+        self.sync_sizes(window_id);
+        self.refresh_titles();
+        Ok(())
+    }
+
     /// Splits the focused pane of the floating terminal (S7).
     ///
     /// The new pane joins the float's own layout, so the mosaic's pane count, ratios
@@ -1995,7 +2342,7 @@ impl Application {
         let config = self.config.config().clone();
         let Some((cols, rows, cell, parent, recorded_cwd, profile_id)) =
             self.windows.get(&window_id).and_then(|ui| {
-                let rect = ui.floating_rect()?;
+                let rect = ui.floating_content_rect()?;
                 let (cols, rows) = ui.grid_size(rect);
                 let parent = ui.floating.as_ref()?.active_pane();
                 let meta = ui.panes.get(&parent);
@@ -2136,6 +2483,39 @@ impl Application {
             self.last_notification.remove(&session);
         }
         self.sync_sizes(window_id);
+        self.refresh_titles();
+    }
+
+    /// Closes one floating tab, or destroys the floating terminal if it was the last.
+    fn close_floating_tab(&mut self, window_id: WinitWindowId, tab: TabId) {
+        let Some(removed) = self
+            .with_window(window_id, |ui| {
+                let removed = ui
+                    .floating
+                    .as_mut()
+                    .and_then(|floating| floating.close_tab(tab));
+                if let Some(ref pairs) = removed {
+                    ui.broadcast_tabs.remove(&tab);
+                    for (pane, _) in pairs {
+                        ui.panes.remove(pane);
+                        ui.session_bindings.remove(pane);
+                        ui.searches.remove(pane);
+                    }
+                    ui.window.request_redraw();
+                }
+                removed
+            })
+            .flatten()
+        else {
+            self.close_floating(window_id);
+            return;
+        };
+        for (_, session) in removed {
+            self.sessions.close(session);
+            self.last_notification.remove(&session);
+        }
+        self.sync_sizes(window_id);
+        self.refresh_titles();
     }
 
     fn request_close_tab(&mut self, window_id: WinitWindowId, tab: TabId) {
@@ -2192,6 +2572,7 @@ impl Application {
             .filter_map(|pane| self.sessions.for_pane(*pane).map(|session| session.id))
             .collect();
         self.with_window(window_id, |ui| {
+            ui.broadcast_tabs.remove(&tab);
             for pane in &panes {
                 ui.panes.remove(pane);
                 ui.session_bindings.remove(pane);
@@ -2448,25 +2829,40 @@ impl Application {
                 return;
             }
         };
-        let Some(modes) = self
-            .sessions
-            .for_pane(pane)
-            .map(|session| session.engine.modes())
-        else {
-            return;
-        };
-        let encoded = match &payload {
-            ClipboardPaste::Text(text) => paste::encode_pasted_text(text, modes),
-            ClipboardPaste::Image { path } => paste::encode_pasted_image(path, modes),
-        };
-        match encoded {
-            Ok(bytes) => {
-                if let Some(session) = self.sessions.for_pane_mut(pane) {
-                    session.write(&bytes);
+        let targets: Vec<PaneId> = self
+            .windows
+            .get(&window_id)
+            .map(|ui| {
+                let targets = ui.input_target_panes();
+                if targets.contains(&pane) {
+                    targets
+                } else {
+                    vec![pane]
                 }
-            }
-            Err(error) => {
-                self.with_window(window_id, |ui| ui.set_status(error.message()));
+            })
+            .unwrap_or_else(|| vec![pane]);
+        for target in targets {
+            let Some(modes) = self
+                .sessions
+                .for_pane(target)
+                .map(|session| session.engine.modes())
+            else {
+                continue;
+            };
+            let encoded = match &payload {
+                ClipboardPaste::Text(text) => paste::encode_pasted_text(text, modes),
+                ClipboardPaste::Image { path } => paste::encode_pasted_image(path, modes),
+            };
+            match encoded {
+                Ok(bytes) => {
+                    if let Some(session) = self.sessions.for_pane_mut(target) {
+                        session.write(&bytes);
+                    }
+                }
+                Err(error) => {
+                    self.with_window(window_id, |ui| ui.set_status(error.message()));
+                    break;
+                }
             }
         }
     }
@@ -2591,8 +2987,6 @@ impl Application {
             tracing::warn!(error = %error, "could not persist workspace metadata");
         }
     }
-
-    // --- Input ---------------------------------------------------------------
 
     fn handle_key(
         &mut self,
@@ -2880,13 +3274,18 @@ impl Application {
             })
             .flatten();
         if let Some((tab, title)) = committed {
-            self.with_window(window_id, |ui| {
-                if let Some(tab) = ui.workspace.tab_mut(tab) {
-                    tab.title = title;
-                }
-                ui.window.request_redraw();
-            });
-            self.persist_workspace();
+            let is_mosaic = self
+                .with_window(window_id, |ui| {
+                    if let Some(target) = ui.tab_mut(tab) {
+                        target.title = title;
+                    }
+                    ui.window.request_redraw();
+                    ui.workspace.tab(tab).is_some()
+                })
+                .unwrap_or(false);
+            if is_mosaic {
+                self.persist_workspace();
+            }
         }
     }
 
@@ -3078,29 +3477,36 @@ impl Application {
         }
         self.literal_next = false;
 
-        let Some((pane, modes)) = self.focused_pane_modes(window_id) else {
+        let targets = self.target_panes_with_modes(window_id);
+        if targets.is_empty() {
             return;
-        };
+        }
         let Some(press) = keys::key_press(event, self.mods) else {
             return;
         };
-        // A held key is a repeat only for the Kitty protocol. Everywhere else a
-        // repeat is just another press, exactly as xterm always behaved.
-        let press = if event.repeat && keys::forwards_release(modes) {
-            press.with_event(KeyEventType::Repeat)
-        } else {
-            press
-        };
-        let bytes = encode_key(press, modes);
-        if bytes.is_empty() {
-            return;
-        }
-        if let Some(session) = self.sessions.for_pane_mut(pane) {
-            session.write(&bytes);
+        let is_char_press = matches!(press.key, TermKey::Char(_));
+        let mut wrote_any = false;
+        for (pane, modes) in targets {
+            // A held key is a repeat only for the Kitty protocol. Everywhere else a
+            // repeat is just another press, exactly as xterm always behaved.
+            let pane_press = if event.repeat && keys::forwards_release(modes) {
+                press.with_event(KeyEventType::Repeat)
+            } else {
+                press
+            };
+            let bytes = encode_key(pane_press, modes);
+            if bytes.is_empty() {
+                continue;
+            }
+            if let Some(session) = self.sessions.for_pane_mut(pane) {
+                session.write(&bytes);
+                wrote_any = true;
+            }
         }
         // Remembered so a platform that also commits this character through the
         // input method does not make the PTY insert it twice.
-        if let TermKey::Char(_) = press.key
+        if wrote_any
+            && is_char_press
             && let Some(text) = event.text.as_ref()
         {
             let text = text.to_string();
@@ -3154,9 +3560,10 @@ impl Application {
         if !matches!(ui.overlay, Overlay::None) {
             return;
         }
-        let Some(pane) = ui.focused_pane() else {
+        let targets = ui.input_target_panes();
+        if targets.is_empty() {
             return;
-        };
+        }
         let last = ui
             .last_key_text
             .as_ref()
@@ -3165,8 +3572,10 @@ impl Application {
             return;
         }
         let bytes = text.as_bytes();
-        if let Some(session) = self.sessions.for_pane_mut(pane) {
-            session.write(bytes);
+        for pane in targets {
+            if let Some(session) = self.sessions.for_pane_mut(pane) {
+                session.write(bytes);
+            }
         }
     }
 
@@ -3182,29 +3591,39 @@ impl Application {
         if !matches!(ui.overlay, Overlay::None) {
             return;
         }
-        let Some((pane, modes)) = self.focused_pane_modes(window_id) else {
-            return;
-        };
-        if !keys::forwards_release(modes) {
+        let targets = self.target_panes_with_modes(window_id);
+        if targets.is_empty() {
             return;
         }
         let Some(press) = keys::key_press(event, self.mods) else {
             return;
         };
-        let bytes = encode_key(press.with_event(KeyEventType::Release), modes);
-        if bytes.is_empty() {
-            return;
-        }
-        if let Some(session) = self.sessions.for_pane_mut(pane) {
-            session.write(&bytes);
+        for (pane, modes) in targets {
+            if !keys::forwards_release(modes) {
+                continue;
+            }
+            let bytes = encode_key(press.with_event(KeyEventType::Release), modes);
+            if bytes.is_empty() {
+                continue;
+            }
+            if let Some(session) = self.sessions.for_pane_mut(pane) {
+                session.write(&bytes);
+            }
         }
     }
 
-    /// Focused pane of `window_id` plus the modes of its session.
-    fn focused_pane_modes(&self, window_id: WinitWindowId) -> Option<(PaneId, ModeFlags)> {
-        let pane = self.windows.get(&window_id)?.focused_pane()?;
-        let modes = self.sessions.for_pane(pane)?.engine.modes();
-        Some((pane, modes))
+    fn target_panes_with_modes(&self, window_id: WinitWindowId) -> Vec<(PaneId, ModeFlags)> {
+        let Some(ui) = self.windows.get(&window_id) else {
+            return Vec::new();
+        };
+        ui.input_target_panes()
+            .into_iter()
+            .filter_map(|pane| {
+                self.sessions
+                    .for_pane(pane)
+                    .map(|session| (pane, session.engine.modes()))
+            })
+            .collect()
     }
 
     /// Replaces placeholder identifiers in a mapped command with the focused pane or
@@ -3219,7 +3638,7 @@ impl Application {
             return command;
         };
         let pane = ui.focused_pane().unwrap_or(keys::PaneIdPlaceholder::VALUE);
-        let tab = ui.workspace.active_tab;
+        let tab = ui.driven_tab_id();
         match command {
             AppCommand::SplitPane { axis, .. } => AppCommand::SplitPane { pane, axis },
             AppCommand::ClosePane { .. } => AppCommand::ClosePane { pane },
@@ -3257,16 +3676,28 @@ impl Application {
         let Some(ui) = self.windows.get(&window_id) else {
             return;
         };
-        if matches!(ui.overlay, Overlay::Confirm(_) | Overlay::Settings(_)) {
+        if matches!(
+            ui.overlay,
+            Overlay::Confirm(_)
+                | Overlay::Settings(_)
+        ) {
             return;
         }
-        if state == ElementState::Pressed
-            && button == MouseButton::Left
-            && let Some(index) = ui.tab_at(x, y)
-        {
-            self.with_window(window_id, |ui| ui.workspace.select_index(index));
-            self.after_tab_change(window_id);
-            return;
+        if state == ElementState::Pressed && button == MouseButton::Left {
+            if let Some(index) = ui.floating_tab_at(x, y) {
+                self.with_window(window_id, |ui| {
+                    if let Some(floating) = ui.floating.as_mut() {
+                        floating.select_index(index);
+                    }
+                });
+                self.after_tab_change(window_id);
+                return;
+            }
+            if let Some(index) = ui.tab_at(x, y) {
+                self.with_window(window_id, |ui| ui.workspace.select_index(index));
+                self.after_tab_change(window_id);
+                return;
+            }
         }
 
         // The pointer resolves the pane under the cursor through `click_pane`, so a

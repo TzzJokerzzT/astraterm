@@ -32,6 +32,24 @@ impl Tab {
         }
     }
 
+    /// Swaps the focused pane with its adjacent sibling in layout order.
+    pub fn swap_focused(&mut self, forward: bool) -> bool {
+        let panes = self.root.panes();
+        if panes.len() < 2 {
+            return false;
+        }
+        let Some(index) = panes.iter().position(|pane| *pane == self.active_pane) else {
+            return false;
+        };
+        let target = if forward {
+            (index + 1) % panes.len()
+        } else {
+            (index + panes.len() - 1) % panes.len()
+        };
+        self.zoomed = None;
+        self.root.swap_panes(self.active_pane, panes[target])
+    }
+
     /// Splits the focused pane, returning the identifier of the new split.
     ///
     /// The new pane is created and focused; the caller is responsible for binding
@@ -260,5 +278,33 @@ mod tests {
             tab.pane_rect(PaneId::next(), Rect::new(0, 0, 800, 600), config())
                 .is_none()
         );
+    }
+
+    #[test]
+    fn swap_focused_swaps_neighbor_panes_and_clears_zoom() {
+        let (mut single, _) = tab();
+        assert!(!single.swap_focused(true));
+
+        let (mut multi, first) = tab();
+        let second = PaneId::next();
+        let third = PaneId::next();
+        multi.split_focused(SplitAxis::Vertical, second);
+        multi.split_focused(SplitAxis::Horizontal, third);
+        multi.focus(first);
+        multi.toggle_zoom();
+        assert!(multi.zoomed.is_some());
+
+        assert_eq!(multi.panes(), vec![first, second, third]);
+        assert!(multi.swap_focused(true));
+        assert!(multi.zoomed.is_none());
+        assert_eq!(multi.active_pane, first);
+        assert_eq!(multi.panes(), vec![second, first, third]);
+
+        assert!(multi.swap_focused(false));
+        assert_eq!(multi.panes(), vec![first, second, third]);
+
+        // Wrapping backward from the first pane swaps with the last pane.
+        assert!(multi.swap_focused(false));
+        assert_eq!(multi.panes(), vec![third, second, first]);
     }
 }
