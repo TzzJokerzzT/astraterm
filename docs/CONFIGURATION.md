@@ -203,7 +203,7 @@ The shell, emulation and session behaviour.
 | `kitty_keyboard` | bool | `true` | `true`, `false` | Advertises and honours the Kitty keyboard protocol: `CSI ? u` is answered with the active flags, `CSI = u` / `CSI > u` / `CSI < u` set, push and pop them, and keys are encoded in the kitty form while flags are active. Off, keys use the xterm encodings. Needs a new session. |
 | `images` | bool | `false` | `true`, `false` | Decodes and draws images sent as kitty graphics, iTerm2 `OSC 1337` or sixel, anchored to the grid. Off, the sequences are still captured by the scanner but dropped without being decoded. Read on every output pump, so it applies live; turning it off drops already-decoded images. |
 | `scrollback_lines` | integer | `10000` | 100–1,000,000; outside is an error | History lines kept per session (bounded memory per pane). Fixed when the session is created. |
-| `working_directory` | string | `"home"` | `"home"`, `"current"`, `"inherit"`, `""`, or an absolute path | Directory a new session starts in, in this precedence: an absolute path is used as written and outranks everything; otherwise a pane created from another pane — a new tab or the floating terminal — starts in that pane's live directory, so a `cd` in the parent is inherited; otherwise the policy applies: `home`/`""` = `$HOME`, `current`/`inherit` = the directory of the pane the session is created from (or `--working-directory`). A relative value that is not a policy is an error; a configured directory that does not exist warns and the session falls back to `$HOME`, then to the pane's directory. Needs a new session. |
+| `working_directory` | string | `"home"` | `"home"`, `"current"`, `"inherit"`, `""`, or an absolute path | Directory a new session starts in, in this precedence: an absolute path is used as written and outranks everything; otherwise a pane created from another pane — a new tab, a split (mosaic or floating), or the floating terminal — starts in that pane's live directory, so a `cd` in the parent is inherited; otherwise the policy applies: `home`/`""` = `$HOME`, `current`/`inherit` = the directory of the pane the session is created from (or `--working-directory`). A relative value that is not a policy is an error; a configured directory that does not exist warns and the session falls back to `$HOME`, then to the pane's directory. Needs a new session. |
 | `confirm_on_close` | bool | `true` | `true`, `false` | Asks before closing a pane or tab whose child is still running, and before quitting with live sessions. Read at the moment of the action, so it applies live. |
 | `copy_on_select` | bool | `false` | `true`, `false` | Copies the selection to the system clipboard (the same one `copy` fills) when the selection gesture completes — on the mouse release that ends the drag, not on the pointer motions inside it — and only when the selected text differs from the last one copied, so selecting the same text twice writes once. The write goes through the native clipboard library on a background thread, so a slow or stuck compositor never freezes the window, and a newer selection replaces one that has not started yet. Applies live. |
 | `copy_on_select_target` | string | `"clipboard"` | `"clipboard"`, `"primary"`; any other value is an error | Which selection the copy-on-select gesture writes. `clipboard` is the regular clipboard that `ctrl+shift+c` fills and every application reads; `primary` is the X11/Wayland primary selection that the middle mouse button pastes. Only the gesture follows this key: the explicit copy (`ctrl+shift+c`) always writes the regular clipboard, whatever this says. A middle mouse button click pastes the primary selection — the read runs on the same background thread as the `paste` command, so it never blocks the frame, and an empty primary selection pastes nothing and only reports `the clipboard holds no text or image` in the status bar. Changing the target makes the next gesture write the same text again, because the newly configured selection does not hold it yet. Applies live. |
@@ -260,7 +260,7 @@ What happens on start and when a shell exits.
 
 | Key | Type | Default | Accepted values | Effect |
 |---|---|---|---|---|
-| `restore_on_startup` | bool | `true` | `true`, `false` | Recreates the tabs, split tree, per-pane working directory and profile from `workspace.toml`; every pane starts a fresh shell (processes are never restored). A missing or invalid file, or `false`, starts with one fresh tab. Read when a window is created. |
+| `restore_on_startup` | bool | `true` | `true`, `false` | Recreates all saved windows, their sizes, tabs, split trees, per-pane working directories (when not overridden by an explicit `working_directory` path) and profiles from `workspace.toml`; every pane starts a fresh shell (processes are never restored). A missing or invalid file, or `false`, starts with one fresh tab. Read when starting up. |
 | `close_pane_when_shell_exits` | bool | `true` | `true`, `false` | With `true`, a pane whose child exits is removed and its tab closes when it was the tab's only pane — except the very last pane of the window, which stays on screen with its final output. With `false` every pane keeps its final screen until you close it. Read when the child exits, so it applies live. |
 
 ### `[performance]`
@@ -372,7 +372,7 @@ increase-font-size = "ctrl+=|ctrl+plus"   # either chord triggers the action
 rename-tab = "none"                       # an empty value or "none" unbinds it
 ```
 
-Every accepted action name with its default chord (50 in total):
+Every accepted action name with its default chord (62 in total):
 
 | Action | Default chord | Action | Default chord |
 |---|---|---|---|
@@ -399,10 +399,14 @@ Every accepted action name with its default chord (50 in total):
 | `focus-right` | `alt+right` | `quit` | `ctrl+shift+q` |
 | `focus-up` | `alt+up` | `jump-to-previous-prompt` | `ctrl+shift+up` |
 | `focus-down` | `alt+down` | `jump-to-next-prompt` | `ctrl+shift+down` |
-| `resize-left` | `ctrl+alt+left` | | |
-| `resize-right` | `ctrl+alt+right` | | |
-| `resize-up` | `ctrl+alt+up` | | |
-| `resize-down` | `ctrl+alt+down` | | |
+| `resize-left` | `ctrl+alt+left` | `command-palette` | `ctrl+shift+p` |
+| `resize-right` | `ctrl+alt+right` | `copy-mode` | `ctrl+shift+space` |
+| `resize-up` | `ctrl+alt+up` | `quick-hints` | `ctrl+shift+h` |
+| `resize-down` | `ctrl+alt+down` | `swap-pane-next` | `ctrl+shift+j` |
+| `swap-pane-previous` | `ctrl+shift+k` | `move-pane-to-new-tab` | `ctrl+shift+m` |
+| `toggle-pane-floating` | `ctrl+shift+alt+f` | `toggle-broadcast` | `ctrl+shift+b` |
+| `keyboard-shortcuts` | `ctrl+alt+k` | `copy-last-output` | `ctrl+shift+y` |
+| `edit-scrollback` | `ctrl+shift+o` | `workspaces` | `ctrl+alt+w` |
 
 What each action does is in [Keyboard actions](#keyboard-actions).
 
@@ -449,7 +453,7 @@ Every action is configurable in `[keys]`. Defaults:
 | `increase-font-size` | `ctrl+= or ctrl+plus` | Grows the font by 0.5 pt, live; the level survives a restart |
 | `decrease-font-size` | `ctrl+minus` | Shrinks the font by 0.5 pt, live; the level survives a restart |
 | `reset-font-size` | `ctrl+0` | Returns to `font.size` and forgets the zoom level |
-| `search` | `ctrl+shift+f` | Opens scrollback search for the focused pane |
+| `search` | `ctrl+shift+f` | Opens full-scrollback search for the focused pane (`Alt+C` case, `Alt+R` regex) |
 | `search-next` | `ctrl+g` | Jumps to the next match |
 | `search-previous` | `ctrl+shift+g` | Jumps to the previous match |
 | `copy` | `ctrl+shift+c` | Copies the current selection to the clipboard |
@@ -465,6 +469,18 @@ Every action is configurable in `[keys]`. Defaults:
 | `toggle-status-bar` | `ctrl+shift+s` | Shows/hides the status bar and persists it |
 | `new-window` | `ctrl+shift+n` | Opens another window in the same process |
 | `toggle-floating` | `ctrl+shift+grave` | Creates, hides or shows the window's floating terminal; hiding keeps its shell running |
+| `command-palette` | `ctrl+shift+p` | Opens the fuzzy command palette and quick switcher (actions, open tabs, profiles, themes) |
+| `copy-mode` | `ctrl+shift+space` | Enters vi-style keyboard copy mode (`hjkl`/`w`/`b`/`e`/`v`/`V`/`Ctrl+V`/`/`/`y`) |
+| `quick-hints` | `ctrl+shift+h` | Displays keyboard hint badges for URLs, `OSC 8` links, file paths and git hashes |
+| `swap-pane-next` | `ctrl+shift+j` | Swaps the focused pane with the next pane in layout order |
+| `swap-pane-previous` | `ctrl+shift+k` | Swaps the focused pane with the previous pane in layout order |
+| `move-pane-to-new-tab` | `ctrl+shift+m` | Moves the focused pane out of its split (or floating terminal) into its own workspace tab |
+| `toggle-pane-floating` | `ctrl+shift+alt+f` | Moves the focused pane between the mosaic workspace and the floating terminal |
+| `toggle-broadcast` | `ctrl+shift+b` | Mirrors keyboard input and pastes to every pane in the active tab (`BROADCAST` / `[B]` badge) |
+| `keyboard-shortcuts` | `ctrl+alt+k` | Opens the floating keyboard shortcuts reference and interactive chord editor |
+| `copy-last-output` | `ctrl+shift+y` | Copies the stdout/stderr output of the most recent `OSC 133` command to the clipboard |
+| `edit-scrollback` | `ctrl+shift+o` | Writes the last command output (or full scrollback) to a private temp file and opens it in `$VISUAL`/`$EDITOR` in a new tab |
+| `workspaces` | `ctrl+alt+w` | Opens the floating named workspaces manager to save, switch or delete multi-window layouts |
 | `send-literal-next` | `ctrl+shift+enter` | Sends the next key to the application instead of the keymap |
 | `quit` | `ctrl+shift+q` | Quits, asking first when sessions are running |
 

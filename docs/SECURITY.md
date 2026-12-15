@@ -174,7 +174,8 @@ untrusted as any other terminal output, so the whole path is gated and bounded.
   PNG or raw RGB/RGBA, a kitty action other than the transfer, placement, query and
   delete ones this slice implements (the animation and frame-source actions), a
   kitty header key the decoder does not know, the shared-memory transport (`t=s`), a
-  Unicode placeholder (`U=1`), an iTerm2 `inline=0` download, and a sixel colour
+  Unicode placeholder (`U=1`) on actions other than `a=p`/`a=T`, an iTerm2 `inline=0`
+  download, and a sixel colour
   space other than RGB or HLS all return `DecodeError::Unsupported`. Chunked kitty
   transfers (`m=1`) and sixel HLS are supported, under the bounds above. A known key
   with a value that does not parse (`c=wide`, `z=near`) is `Malformed`, with the key
